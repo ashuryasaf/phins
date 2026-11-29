@@ -113,6 +113,7 @@ def _authorize(application_id: str, body: Dict[str, Any], session: Optional[Dict
         (body or {}).get("resume_code"),
         staff=_is_staff(session),
         customer_id=(session or {}).get("customer_id"),
+        email=(body or {}).get("email"),
     )
 
 
@@ -648,7 +649,11 @@ def dispatch_post(path: str, session: Optional[Dict[str, Any]],
         if session and _role(session) == "customer":
             customer_id = session.get("customer_id")
         if not svc.authorize(
-            application_id, body.get("resume_code"), staff=False, customer_id=customer_id,
+            application_id,
+            body.get("resume_code"),
+            staff=False,
+            customer_id=customer_id,
+            email=body.get("email"),
         ):
             return 403, {"error": "A valid resume code is required"}
         result = svc.edit_answer(application_id, str(body.get("step") or ""), body.get("value"))

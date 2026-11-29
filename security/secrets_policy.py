@@ -202,6 +202,17 @@ def audit_environment_secrets(environ: Optional[dict] = None) -> SecretReport:
             "ALLOW_LEGACY_DEMO_PASSWORDS is enabled in production"
         )
 
+    expose_demo_otp = str(env.get("PHINS_EXPOSE_DEMO_OTP", "")).lower() in (
+        "1",
+        "true",
+        "yes",
+        "y",
+    )
+    if expose_demo_otp and production:
+        report.errors.append(
+            "PHINS_EXPOSE_DEMO_OTP is enabled in production"
+        )
+
     return report
 
 
@@ -217,9 +228,9 @@ def ensure_session_secret_key(
 ) -> Optional[str]:
     """Provision a strong ``SESSION_SECRET_KEY`` into ``environ`` if missing.
 
-    A missing key would otherwise force auth to degrade to insecure legacy v1
-    tokens (or, under the fail-closed startup policy, block boot entirely).
-    Generating a strong random key keeps token signing secure by default.
+    A missing key would otherwise make ``_mint_auth_token`` fail closed and
+    refuse every login (or, under the fail-closed startup policy, block boot).
+    Generating a strong random key keeps token signing available by default.
 
     Only the *absent* case is provisioned: an explicitly configured key (even a
     weak one) is left untouched so the audit can still flag it and fail closed.

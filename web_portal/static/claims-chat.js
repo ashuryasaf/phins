@@ -128,6 +128,7 @@
     function withCode(body) {
         const payload = body || {};
         if (state.resumeCode) payload.resume_code = state.resumeCode;
+        if (state.email) payload.email = state.email;
         return payload;
     }
 

@@ -18265,11 +18265,11 @@ try:
 except Exception:
     _request_sanitizer_enabled = False
 
-# Retained for backward compatibility with legacy v1 tokens minted before the
-# v2 upgrade. New tokens derive their key via ``security.auth_tokens``.
+# Verification material for legacy v1 tokens already in the wild. New sessions
+# are always minted as v2 via ``security.auth_tokens`` (fail closed). The admin
+# password is never used as a signing key.
 _TOKEN_SECRET = (
     os.environ.get('SESSION_SECRET_KEY')
-    or os.environ.get('PHINS_ADMIN_PASSWORD')
     or secrets.token_hex(32)
 )
 
@@ -18280,34 +18280,62 @@ def _mint_auth_token(
     customer_id: str | None,
     expires: datetime,
 ) -> tuple[str, str | None]:
-    """Mint a v2 auth token, falling back to the legacy v1 format on misconfig.
+    """Mint a v2 auth token. Fail closed when signing is unavailable.
 
-    We never want a login request to fail because ``SESSION_SECRET_KEY`` is
-    unset – that would lock every operator out during a bad rollout. When the
-    v2 signer refuses (missing/short secret) we log a loud warning and degrade
-    to the legacy format so the portal keeps working; operators see the error
-    in the startup secret audit and in live warnings.
+    Legacy v1 minting (truncated HMAC) is no longer a silent fallback: a missing
+    or short ``SESSION_SECRET_KEY`` raises ``TokenSecretError`` so login returns
+    503 instead of issuing a forgeable token. Startup still provisions a strong
+    key via ``ensure_session_secret_key``; existing v1 sessions keep verifying
+    until they expire.
     """
     try:
-        try:
-            from services.cyber_crisis import current_session_generation
-            generation = current_session_generation()
-        except Exception:
-            generation = 0
-        token, claims = _auth_tokens.create_token(
+        from services.cyber_crisis import current_session_generation
+        generation = current_session_generation()
+    except Exception:
+        generation = 0
+
+    def _create():
+        return _auth_tokens.create_token(
             username, role, customer_id, expires, generation=generation,
         )
-        return token, claims.jti
-    except TokenSecretError as exc:
-        print(
-            "[AUTH][WARN] v2 token signing unavailable ({err}); "
-            "falling back to legacy v1 token".format(err=exc)
-        )
-        return _create_signed_token_v1(username, role, customer_id, expires), None
+
+    try:
+        token, claims = _create()
+    except TokenSecretError as first_exc:
+        # Prefer provisioning a strong process-local key (same as boot) over
+        # minting a truncated v1 token. Operators should still set a durable
+        # SESSION_SECRET_KEY for multi-instance deploys.
+        try:
+            from security.secrets_policy import ensure_session_secret_key
+            provisioned = ensure_session_secret_key()
+            if provisioned:
+                print(
+                    "[AUTH] SESSION_SECRET_KEY was missing; provisioned a "
+                    "strong process-local key for v2 minting"
+                )
+            token, claims = _create()
+        except TokenSecretError as exc:
+            print(
+                "[AUTH][ERROR] v2 token signing unavailable ({err}); "
+                "refusing to mint a legacy v1 token".format(err=exc)
+            )
+            raise first_exc from exc
+    return token, claims.jti
+
+
+def _auth_signing_unavailable_response() -> Dict[str, str]:
+    """JSON body when login cannot mint a v2 token (fail closed)."""
+    return {
+        'error': 'Authentication service is temporarily unavailable. Configure SESSION_SECRET_KEY.',
+        'code': 'auth_signing_unavailable',
+    }
 
 
 def _create_signed_token_v1(username: str, role: str, customer_id: str | None, expires: datetime) -> str:
-    """Legacy v1 token format retained for fallback & backward compatibility."""
+    """Legacy v1 format kept only for tests that exercise the verifier path.
+
+    Production minting never calls this. Prefer ``_mint_auth_token``.
+    """
     data = f"{username}|{role}|{customer_id or ''}|{expires.isoformat()}"
     data_b64 = base64.urlsafe_b64encode(data.encode()).decode()
     signature = hmac.new(_TOKEN_SECRET.encode(), data_b64.encode(), 'sha256').hexdigest()[:16]
@@ -19081,7 +19109,10 @@ def update_regulator_credentials(session: Dict[str, Any] | None, body: Dict[str,
         _revoke_user_sessions(new_username)
 
     expires = datetime.now() + timedelta(seconds=SESSION_TIMEOUT)
-    token, token_jti = _mint_auth_token(new_username, REGULATOR_ROLE, None, expires)
+    try:
+        token, token_jti = _mint_auth_token(new_username, REGULATOR_ROLE, None, expires)
+    except TokenSecretError:
+        return 503, _auth_signing_unavailable_response()
     session_payload = _stamp_session_payload({
         'username': new_username,
         'expires': expires.isoformat(),
@@ -19595,45 +19626,46 @@ def authorize_customer_data(session: dict[str, str] | None,
             self.wfile.write(json.dumps({'error': error}).encode('utf-8'))
             return
     """
-    # Admin roles that can access any customer's data
-    ADMIN_ROLES = ['admin', 'underwriter', 'claims', 'claims_adjuster', 'accountant']
-    
     # No session - require authentication
     if not session:
         return False, None, 'Authentication required'
-    
-    # Get user info from session
+
+    # Effective role (role-switch aware). Prefer the same helper every other
+    # ownership gate uses so a customer→agent/supplier session cannot be
+    # treated as staff by reading USERS.role alone, and operational staff
+    # (including actuary/compliance) stay aligned with access_hierarchy.
     user = get_session_user(session) or {}
-    user_role = (user.get('role') or session.get('role') or '').lower()
+    user_role = get_effective_role(session)
     session_customer_id = user.get('customer_id') or session.get('customer_id')
     username = session.get('username', 'unknown')
-    
-    # Admin/staff roles can access any customer's data
-    if user_role in ADMIN_ROLES:
+
+    # Operational staff may read any customer's book. Money writes still go
+    # through _enforce_customer_write(allow_staff=...).
+    if is_operational_staff_role(user_role):
         resolved_id = requested_customer_id or session_customer_id
         return True, resolved_id, None
-    
+
     # For customer role, enforce strict data isolation
     if user_role == 'customer':
         # Customer must have a customer_id in their session
         if not session_customer_id:
             print(f"⚠️ ACCESS DENIED: Customer '{username}' has no customer_id in session")
             return False, None, 'Customer session invalid - no customer_id'
-        
+
         # If no specific ID requested, use session's customer_id
         if not requested_customer_id:
             return True, session_customer_id, None
-        
+
         # If specific ID requested, it MUST match session's customer_id
         if requested_customer_id != session_customer_id:
             print(f"⚠️ ACCESS VIOLATION: Customer '{username}' ({session_customer_id}) attempted to access "
                   f"{resource_type} for customer '{requested_customer_id}'")
             return False, None, f'Access denied - you can only access your own {resource_type}'
-        
+
         # Authorized - accessing own data
         return True, session_customer_id, None
-    
-    # Unknown role - default deny
+
+    # Unknown / private-portal role - default deny
     print(f"⚠️ ACCESS DENIED: Unknown role '{user_role}' for user '{username}'")
     return False, None, 'Access denied - invalid role'
 
@@ -25137,9 +25169,16 @@ class PortalHandler(BaseHTTPRequestHandler):
                     )
                 )
                 expires = datetime.now() + timedelta(seconds=SESSION_TIMEOUT)
-                auth_token, token_jti = _mint_auth_token(
-                    matched['username'], matched['role'], matched.get('customer_id'), expires
-                )
+                try:
+                    auth_token, token_jti = _mint_auth_token(
+                        matched['username'], matched['role'], matched.get('customer_id'), expires
+                    )
+                except TokenSecretError:
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps(
+                        _auth_signing_unavailable_response()
+                    ).encode('utf-8'))
+                    return True
                 _session_payload = _stamp_session_payload({
                     'username': matched['username'],
                     'expires': expires.isoformat(),
@@ -48441,12 +48480,18 @@ For claims or questions, please contact:
                     referral_body = {}
                 if not isinstance(referral_body, dict):
                     referral_body = {}
+                _referral_auth = self.headers.get('Authorization', '') or ''
+                _referral_token = (
+                    _referral_auth.replace('Bearer ', '', 1)
+                    if _referral_auth.startswith('Bearer ') else ''
+                )
                 referral_result = api_referral_post(
                     path, session, referral_body,
                     self._inquiry_browser_cookie(),
                     client_ip,
                     self.headers.get('User-Agent', '') or '',
                     self._preview_origin(),
+                    presented_token=_referral_token,
                 )
                 if referral_result is not None:
                     self._finish_referral(referral_result)
@@ -49179,13 +49224,19 @@ For claims or questions, please contact:
                         except Exception:
                             pass
                     
-                    # Generate stateless signed token (works across Railway instances).
-                    # Prefer v2 (full HMAC, revocable jti); v1 is used only as
-                    # a last-resort fallback when SESSION_SECRET_KEY is missing.
+                    # Generate a v2 signed token (full HMAC, revocable jti).
+                    # Missing SESSION_SECRET_KEY fails closed — never mint v1.
                     expires = datetime.now() + timedelta(seconds=SESSION_TIMEOUT)
-                    token, token_jti = _mint_auth_token(
-                        username, role, customer_id, expires
-                    )
+                    try:
+                        token, token_jti = _mint_auth_token(
+                            username, role, customer_id, expires
+                        )
+                    except TokenSecretError:
+                        self._set_json_headers(503)
+                        self.wfile.write(json.dumps(
+                            _auth_signing_unavailable_response()
+                        ).encode('utf-8'))
+                        return
 
                     # Store in local SESSIONS for faster same-instance lookups
                     # and persist to DB so sessions survive container restarts.
@@ -49475,7 +49526,14 @@ For claims or questions, please contact:
                         customer['portal_activated_at'] = datetime.now().isoformat()
 
                 expires = datetime.now() + timedelta(seconds=SESSION_TIMEOUT)
-                token, token_jti = _mint_auth_token(email, 'customer', customer_id, expires)
+                try:
+                    token, token_jti = _mint_auth_token(email, 'customer', customer_id, expires)
+                except TokenSecretError:
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps(
+                        _auth_signing_unavailable_response()
+                    ).encode('utf-8'))
+                    return
                 session_payload = _stamp_session_payload({
                     'username': email,
                     'role': 'customer',
@@ -51355,12 +51413,19 @@ For claims or questions, please contact:
                 
                 supplier_info = supplier_service.authenticate_supplier(email, password)
                 
-                # Create session token for supplier
+                # Create session token for supplier (v2 only; fail closed).
                 expires = datetime.now() + timedelta(hours=24)
-                token, token_jti = _mint_auth_token(
-                    supplier_info['id'], 'supplier', None, expires
-                )
-                
+                try:
+                    token, token_jti = _mint_auth_token(
+                        supplier_info['id'], 'supplier', None, expires
+                    )
+                except TokenSecretError:
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps(
+                        _auth_signing_unavailable_response()
+                    ).encode('utf-8'))
+                    return
+
                 # Store in SESSIONS and persist to DB for restart survival.
                 _supplier_session = _stamp_session_payload({
                     'username': supplier_info['id'],

@@ -1160,7 +1160,11 @@ def dispatch_post(path: str, session: Optional[Dict[str, Any]],
     application_id, tail = match.group(1), (match.group(2) or "")
 
     if tail == "/edit":
-        if not svc.authorize_applicant(application_id, body.get("resume_code")):
+        if not svc.authorize_applicant(
+            application_id,
+            body.get("resume_code"),
+            email=body.get("email"),
+        ):
             return 403, {"error": "A valid resume code is required"}
         result = svc.edit_answer(application_id, str(body.get("step") or ""), body.get("value"))
         _pop_and_write_events(result)

@@ -1175,11 +1175,13 @@
         clearDock();
         addBubble('user', richText(displayText !== undefined ? displayText : String(value)));
         try {
-            const { status, data } = await api('POST', `/${state.appId}/edit`, {
+            const editBody = {
                 step: editing.id,
                 value,
                 resume_code: state.resumeCode,
-            });
+            };
+            if (state.email) editBody.email = state.email;
+            const { status, data } = await api('POST', `/${state.appId}/edit`, editBody);
             rememberEditable(data.editable);
             setProgress(data.progress);
             await playMessages(data.messages);

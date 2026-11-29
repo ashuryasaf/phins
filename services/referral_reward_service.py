@@ -5049,9 +5049,11 @@ def _sales_commission(agent_id: str) -> Dict[str, Any]:
 def supplier_shell_open(session: Optional[Dict[str, Any]]) -> bool:
     """Whether this session may see the supplier portal shell.
 
-    A supplier session may. A customer or agent session may when it owns
-    that supplier or an approved agent grant. The check does not refresh
-    or write either book, and it does not reopen a closed supplier.
+    A supplier session may. A customer or agent session may when that
+    account has an *approved* and portal-active supplier (same bar as
+    ``supplier_access`` / desk ``writes_open``), or an approved agent
+    grant. Pending, rejected, suspended, terminated, or closed suppliers
+    do not open the shell. The check does not refresh or write either book.
     """
     if not isinstance(session, dict):
         return False
@@ -5071,7 +5073,10 @@ def supplier_shell_open(session: Optional[Dict[str, Any]]) -> bool:
             supplier = None
         agent_grant = _approved_request(customer_id, "agent")
     if isinstance(supplier, dict) and supplier.get("id"):
-        return True
+        status = str(supplier.get("status") or "").strip().lower()
+        closed = status in set(_CLOSED_SUPPLIER_STATUSES) | {"closed"}
+        if status == "approved" and supplier.get("portal_active") and not closed:
+            return True
     return bool(isinstance(agent_grant, dict) and agent_grant.get("agent_id"))
 
 
