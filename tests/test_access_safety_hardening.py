@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -81,6 +82,35 @@ def test_authorize_applicant_requires_email_once_on_file():
     assert svc.authorize_applicant(app_id, resume, email="other@example.com") is False
     assert svc.authorize_applicant(app_id, resume, email="dana@example.com") is True
     assert svc.authorize_applicant(app_id, "WRONG", email="dana@example.com") is False
+
+
+def test_apply_chat_email_edit_refreshes_the_address_later_edits_send():
+    """A successful email edit must replace the address the next /edit sends.
+
+    authorize_applicant denies a body whose email no longer matches the
+    contact on file. submitAnswer stamps state.email; submitEdit has to
+    do the same after the edit is accepted, or every later edit is a 403.
+    """
+    text = (
+        Path(__file__).resolve().parents[1] / "web_portal" / "static" / "apply-chat.js"
+    ).read_text(encoding="utf-8")
+    edit = text.split("async function submitEdit", 1)[1].split(
+        "async function submitAnswer", 1
+    )[0]
+    answer = text.split("async function submitAnswer", 1)[1].split(
+        "async function finalize", 1
+    )[0]
+    answer_stamp = "state.email = String(value).toLowerCase()"
+    edit_stamp = "state.email = String(value).trim().toLowerCase()"
+    assert answer_stamp in answer
+    assert "editing.id === 'email'" in edit
+    assert edit_stamp in edit
+    # The current request still presents the previous address. The stamp
+    # runs only after that request is accepted.
+    assert edit.index("if (state.email) editBody.email = state.email") < edit.index(
+        "status >= 400"
+    )
+    assert edit.index("status >= 400") < edit.index(edit_stamp)
 
 
 def test_supplier_shell_open_requires_approved_portal_active(monkeypatch):
