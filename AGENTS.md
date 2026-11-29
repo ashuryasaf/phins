@@ -1155,6 +1155,16 @@ Environment variables commonly used:
  dashboard **Staff · Share links**. A deck link is always `nda_required` and
  freezes the saved factor set the way a plan link does. A share viewer gets
  `can_assign: false`. The lab and the write routes stay admin or media.
+ An addressed deck link opens a reading copy in both languages
+ (`confidential_access.investor_deck_share_html`,
+ `data-phins-share-view="investor-deck"`): the language switch, Previous,
+ Next, and Present (`INVESTOR_DECK_READER_CONTROLS`). The server removes
+ the `data-phins-staff-only` blocks (combine-video selector, media,
+ watermark and slide-look editor, filmed-scene picker, editing note) and
+ the pitch-dashboard address before the page leaves. Any other control in
+ the page markup closes the link with the error page. Staff who open the
+ `?share=` address get that same page; the deck without it keeps the
+ editor. Mark a new editing control on that page `data-phins-staff-only`.
  The Swiss Re Israel script sheet (`/reinsurer-deck.html?sheet=1`, Hebrew
  on `/reinsurer-deck.he.html`) films each open scene, or the whole sheet,
  through that same 15-second send (`POST /api/admin/media/reinsurer-deck/send`)
