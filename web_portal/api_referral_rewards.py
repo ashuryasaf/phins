@@ -113,6 +113,96 @@ def _call(fn, *args, **kwargs) -> Tuple[int, Dict[str, Any]]:
     return 200, payload
 
 
+def _revoke_presented_session(session: Dict[str, Any], presented_token: str = "") -> None:
+    """Drop the bearer that just authorized a role-switch.
+
+    The new role token is minted only after the prior bearer is proven dead.
+    A failed revoke refuses the switch (503) instead of leaving both tokens
+    live. Books are never rewritten here. A missing presented token still
+    revokes by session ``jti`` when present.
+    """
+    portal = _portal()
+    if portal is None:
+        raise RewardError(
+            "Portal session store is unavailable",
+            status=503,
+            code="portal_unavailable",
+        )
+    token = str(presented_token or "").strip()
+    jti = str((session or {}).get("jti") or "").strip()
+
+    revoke_fn = getattr(portal, "_revoke_presented_token", None)
+    try:
+        if callable(revoke_fn) and token:
+            revoke_fn(token)
+        else:
+            if jti:
+                from security import auth_tokens
+                timeout = int(getattr(portal, "SESSION_TIMEOUT", 3600) or 3600)
+                auth_tokens.revoke_token(jti, __import__("time").time() + timeout)
+            if token:
+                sessions = getattr(portal, "SESSIONS", None)
+                lock = getattr(portal, "STATE_LOCK", None)
+                if isinstance(sessions, dict):
+                    if lock is not None:
+                        with lock:
+                            sessions.pop(token, None)
+                    else:
+                        sessions.pop(token, None)
+                delete = getattr(portal, "_delete_session_from_db", None)
+                if callable(delete):
+                    delete(token)
+    except RewardError:
+        raise
+    except Exception as exc:
+        raise RewardError(
+            "Could not close the prior session before switching roles",
+            status=503,
+            code="session_revoke_failed",
+        ) from exc
+
+    # Fail closed when the presented bearer still validates.
+    if token:
+        validate = getattr(portal, "validate_session", None)
+        still_live = False
+        if callable(validate):
+            try:
+                still_live = validate(token) is not None
+            except Exception:
+                still_live = True
+        else:
+            sessions = getattr(portal, "SESSIONS", None)
+            still_live = isinstance(sessions, dict) and token in sessions
+        if still_live:
+            raise RewardError(
+                "Could not close the prior session before switching roles",
+                status=503,
+                code="session_revoke_failed",
+            )
+
+    # Also prove jti is on the revocation registry when we had one.
+    if jti:
+        try:
+            from security import auth_tokens
+            if not auth_tokens.is_revoked(jti):
+                timeout = int(getattr(portal, "SESSION_TIMEOUT", 3600) or 3600)
+                auth_tokens.revoke_token(jti, __import__("time").time() + timeout)
+            if not auth_tokens.is_revoked(jti):
+                raise RewardError(
+                    "Could not close the prior session before switching roles",
+                    status=503,
+                    code="session_revoke_failed",
+                )
+        except RewardError:
+            raise
+        except Exception as exc:
+            raise RewardError(
+                "Could not close the prior session before switching roles",
+                status=503,
+                code="session_revoke_failed",
+            ) from exc
+
+
 def _mint(session: Dict[str, Any], role: str, username: str,
           supplier_id: Optional[str] = None) -> Dict[str, Any]:
     portal = _portal()
@@ -121,7 +211,15 @@ def _mint(session: Dict[str, Any], role: str, username: str,
     customer_id = _customer_id(session)
     timeout = int(getattr(portal, "SESSION_TIMEOUT", 3600) or 3600)
     expires = datetime.now() + timedelta(seconds=timeout)
-    token, token_jti = portal._mint_auth_token(username, role, customer_id or None, expires)
+    try:
+        token, token_jti = portal._mint_auth_token(username, role, customer_id or None, expires)
+    except Exception as exc:
+        # TokenSecretError and any mint failure stay fail-closed.
+        raise RewardError(
+            "Authentication service is temporarily unavailable",
+            status=503,
+            code="auth_signing_unavailable",
+        ) from exc
     payload = {
         "username": username,
         "expires": expires.isoformat(),
@@ -130,6 +228,9 @@ def _mint(session: Dict[str, Any], role: str, username: str,
         "ip_address": session.get("ip_address"),
         "jti": token_jti,
     }
+    stamp = getattr(portal, "_stamp_session_payload", None)
+    if callable(stamp):
+        payload = stamp(payload)
     if supplier_id:
         payload["supplier_id"] = supplier_id
     lock = getattr(portal, "STATE_LOCK", None)
@@ -153,7 +254,8 @@ def _mint(session: Dict[str, Any], role: str, username: str,
     }
 
 
-def _switch(session: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
+def _switch(session: Dict[str, Any], body: Dict[str, Any],
+            presented_token: str = "") -> Dict[str, Any]:
     role = str((body or {}).get("role") or "").strip().lower()
     if role not in ("customer", "agent", "supplier"):
         raise RewardError("Role must be customer, agent, or supplier")
@@ -162,20 +264,26 @@ def _switch(session: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
     customers = getattr(portal, "CUSTOMERS", {}) if portal else {}
     rec = customers.get(customer_id) if hasattr(customers, "get") else None
     email = str((rec or {}).get("email") or "").strip()
+    # Resolve the target username / grant *before* revoking the presented
+    # bearer, so a refused switch does not lock the caller out.
     if role == "customer":
         username = email or str(session.get("username") or customer_id)
-        return _mint(session, "customer", username)
-    if role == "agent":
+        supplier_id = None
+    elif role == "agent":
         grant = rewards.grant_for(customer_id, "agent")
         if not grant or not grant.get("agent_id"):
             raise RewardError("The agent role is not open for this customer", status=403, code="role_closed")
         username = str(grant.get("login_username") or email or customer_id)
-        return _mint(session, "agent", username)
-    grant = rewards.supplier_access(customer_id)
-    supplier_id = str((grant or {}).get("supplier_id") or "")
-    if not supplier_id:
-        raise RewardError("The supplier role is not open for this customer", status=403, code="role_closed")
-    return _mint(session, "supplier", supplier_id, supplier_id=supplier_id)
+        supplier_id = None
+    else:
+        grant = rewards.supplier_access(customer_id)
+        supplier_id = str((grant or {}).get("supplier_id") or "")
+        if not supplier_id:
+            raise RewardError("The supplier role is not open for this customer", status=403, code="role_closed")
+        username = supplier_id
+    # Drop the prior token so a stolen session cannot keep both roles.
+    _revoke_presented_session(session, presented_token)
+    return _mint(session, role, username, supplier_id=supplier_id)
 
 
 def _inquiry_cookie_jar(cookies: Any) -> Dict[str, str]:
@@ -371,7 +479,7 @@ def dispatch_get(path: str, session: Optional[Dict[str, Any]], query: Dict[str, 
 
 def dispatch_post(path: str, session: Optional[Dict[str, Any]], body: Dict[str, Any],
                   inquiry_cookie: Any = None, client_ip: str = "", user_agent: str = "",
-                  public_origin: str = "") -> Result:
+                  public_origin: str = "", presented_token: str = "") -> Result:
     body = body if isinstance(body, dict) else {}
     if path == "/api/customer/referral-rewards/accept":
         denied = _own(session)
@@ -404,7 +512,7 @@ def dispatch_post(path: str, session: Optional[Dict[str, Any]], body: Dict[str, 
         denied = _own(session)
         if denied:
             return denied
-        return _call(_switch, session, body)
+        return _call(_switch, session, body, presented_token)
     if path == "/api/admin/referral-rewards/config":
         denied = _admin(session)
         if denied:

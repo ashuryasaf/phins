@@ -128,6 +128,7 @@
     function withCode(body) {
         const payload = body || {};
         if (state.resumeCode) payload.resume_code = state.resumeCode;
+        if (state.email) payload.email = state.email;
         return payload;
     }
 
@@ -587,6 +588,17 @@
                 beginEdit(editing);
                 dockError(data.error || 'That change was not saved.');
                 return;
+            }
+            // Auth for later /edit calls needs the on-file email. When this
+            // edit changed the email step, refresh local state to the new one.
+            if (editing.id === 'email') {
+                const nextEmail = (typeof value === 'string')
+                    ? value
+                    : (value && value.email);
+                if (nextEmail) {
+                    state.email = String(nextEmail).trim().toLowerCase();
+                    saveLocal();
+                }
             }
             state.editing = null;
             if (data.otp_required) {

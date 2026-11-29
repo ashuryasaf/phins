@@ -63,10 +63,18 @@ def _answer(app_id, value, resume_code, token=None, expect=200):
     return body
 
 
-def _edit(app_id, step, value, resume_code=None, token=None):
+def _edit(app_id, step, value, resume_code=None, token=None, email=None):
     payload = {"step": step, "value": value}
     if resume_code is not None:
         payload["resume_code"] = resume_code
+    if email is None and resume_code is not None:
+        from services.chat_application_service import get_chat_application_service
+        sess = get_chat_application_service()._sessions.get(app_id) or {}
+        contact = sess.get("contact") if isinstance(sess.get("contact"), dict) else {}
+        answers = sess.get("answers") if isinstance(sess.get("answers"), dict) else {}
+        email = (contact or {}).get("email") or answers.get("email")
+    if email:
+        payload["email"] = email
     return _post(f"/api/chat-application/{app_id}/edit", payload, token)
 
 
@@ -716,7 +724,12 @@ def test_claim_edits_record_rebind_and_stay_staff_only():
     assert status == 200, profiled
     status, rebound = _post(
         f"/api/claims-chat/{ext_id}/edit",
-        {"step": "claimant", "value": other_email, "resume_code": ext_resume},
+        {
+            "step": "claimant",
+            "value": other_email,
+            "resume_code": ext_resume,
+            "email": email,
+        },
     )
     assert status == 200, rebound
     from services.claims_chat_service import get_claims_chat_service

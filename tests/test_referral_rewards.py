@@ -396,7 +396,8 @@ def test_professional_agent_opens_a_switchable_portal_and_raises_the_cap():
     me, status = _get("/api/agent/me", token=switched["token"])
     assert status == 200, me
     assert me["agent"]["id"] == reviewed["agent_id"]
-    desk, status = _post("/api/customer/role-switch", {"role": "supplier"}, token=token)
+    # Prior customer token is revoked on switch; use the new bearer.
+    desk, status = _post("/api/customer/role-switch", {"role": "supplier"}, token=switched["token"])
     assert status == 200, desk
     assert desk["supplier_id"] == reviewed["supplier_id"]
 
@@ -661,12 +662,6 @@ def test_referral_invitation_is_the_same_record_on_every_view():
         "id": saved["id"], "decision": "approve",
     }, token=admin)
     assert status == 200, reviewed
-    switched, status = _post("/api/customer/role-switch", {"role": "agent"}, token=token)
-    assert status == 200, switched
-    agent_token = switched["token"]
-    assert switched["role"] == "agent"
-    assert switched["customer_id"] == referrer
-
     issued, status = _post("/api/customer/invitations/generate", {}, token=token)
     assert status == 201, issued
     code = issued["invitation"]["code"]
@@ -676,6 +671,15 @@ def test_referral_invitation_is_the_same_record_on_every_view():
     checksum = issued["invitation"]["checksum"]
     assert checksum and "national_id" not in issued["invitation"]
     assert "email" not in issued["invitation"]
+
+    switched, status = _post("/api/customer/role-switch", {"role": "agent"}, token=token)
+    assert status == 200, switched
+    agent_token = switched["token"]
+    assert switched["role"] == "agent"
+    assert switched["customer_id"] == referrer
+    # Role-switch revokes the presented bearer. A fresh customer login keeps
+    # a parallel customer session so both views stay live.
+    token, _role = _login(email, "secure123456")
 
     def _views():
         admin_list, admin_status = _get("/api/invitations", token=admin)
@@ -3883,12 +3887,6 @@ def test_one_supplier_login_reconciles_sales_and_the_supplier_desk(monkeypatch):
 
     switched, status = _post("/api/customer/role-switch", {"role": "supplier"}, token=token)
     assert status == 200, switched
-    agent_session, status = _post("/api/customer/role-switch", {"role": "agent"}, token=token)
-    assert status == 200, agent_session
-    logged, status = _post("/api/supplier/login", {"email": email, "password": "DeskPass123!"})
-    assert status == 200, logged
-    assert logged["role"] == "supplier"
-    assert logged["supplier_id"] == supplier_id
 
     writes = {"refresh": 0, "save": 0}
 
@@ -3903,10 +3901,18 @@ def test_one_supplier_login_reconciles_sales_and_the_supplier_desk(monkeypatch):
     status_before = supplier["status"]
     active_before = supplier["portal_active"]
     checksum_before = reward["checksum"]
+    # Read the supplier-switch desk while that bearer is still live.
     by_switch, status = _get("/api/supplier/desk", token=switched["token"])
+    assert status == 200, by_switch
+    # Prior supplier token is revoked on the next switch; use the new bearer.
+    agent_session, status = _post("/api/customer/role-switch", {"role": "agent"}, token=switched["token"])
+    assert status == 200, agent_session
+    logged, status = _post("/api/supplier/login", {"email": email, "password": "DeskPass123!"})
+    assert status == 200, logged
+    assert logged["role"] == "supplier"
+    assert logged["supplier_id"] == supplier_id
     by_login, login_status = _get("/api/supplier/desk", token=logged["token"])
     by_agent, agent_status = _get("/api/supplier/desk", token=agent_session["token"])
-    assert status == 200, by_switch
     assert login_status == 200, by_login
     assert agent_status == 200, by_agent
     assert writes == {"refresh": 0, "save": 0}

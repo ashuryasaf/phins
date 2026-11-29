@@ -867,8 +867,10 @@ class ChatPolicyApplicationService:
 
     def _generate_ids(self) -> Tuple[str, str]:
         app_id = f"CHAPP-{datetime.now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(3).upper()}"
+        # 128-bit resume codes: possession is the applicant bearer for /edit
+        # until filing. Short hex codes were guessable relative to that use.
         while True:
-            resume_code = f"PHINS-CHAT-{secrets.token_hex(4).upper()}"
+            resume_code = f"PHINS-CHAT-{secrets.token_hex(16).upper()}"
             if resume_code not in self._resume_index:
                 break
         return app_id, resume_code
@@ -2221,12 +2223,37 @@ class ChatPolicyApplicationService:
                 logger.warning("Chat media read-back failed for %s: %s", doc_id, exc)
         return item.get("data_b64")
 
-    def authorize_applicant(self, application_id: str, resume_code: Optional[str]) -> bool:
-        """Resume-code possession. A staff session does not rewrite answers."""
+    def authorize_applicant(
+        self,
+        application_id: str,
+        resume_code: Optional[str],
+        email: Optional[str] = None,
+    ) -> bool:
+        """Resume-code possession. A staff session does not rewrite answers.
+
+        When a contact email is already on the session, the caller must also
+        present that same email so a leaked or guessed resume code alone is
+        not enough to rewrite answers.
+        """
         session = self._get(application_id)
         if not session:
             return False
-        return bool(resume_code) and str(resume_code).strip().upper() == session["resume_code"]
+        if not resume_code:
+            return False
+        if str(resume_code).strip().upper() != str(session.get("resume_code") or "").upper():
+            return False
+        contact = session.get("contact") if isinstance(session.get("contact"), dict) else {}
+        answers = session.get("answers") if isinstance(session.get("answers"), dict) else {}
+        on_file = str(
+            (contact or {}).get("email")
+            or answers.get("email")
+            or ""
+        ).strip().lower()
+        if on_file:
+            presented = str(email or "").strip().lower()
+            if not presented or presented != on_file:
+                return False
+        return True
 
     def edit_answer(self, application_id: str, step_id: str, value: Any) -> Dict[str, Any]:
         """Replace one committed answer and keep the previous one on the chain."""

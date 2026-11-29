@@ -562,16 +562,20 @@ class ClaimsChatService:
         self._resume_index: Dict[str, str] = {}
 
     def _generate_ids(self) -> Tuple[str, str]:
-        return (
-            f"CLCHAT-{secrets.token_hex(4).upper()}",
-            f"PHINS-CLAIM-{secrets.token_hex(4).upper()}",
-        )
+        app_id = f"CLCHAT-{secrets.token_hex(4).upper()}"
+        # 128-bit resume codes — same bar as policy chat intake.
+        while True:
+            resume_code = f"PHINS-CLAIM-{secrets.token_hex(16).upper()}"
+            if resume_code not in self._resume_index:
+                break
+        return app_id, resume_code
 
     def _get(self, application_id: str) -> Optional[Dict[str, Any]]:
         return self._sessions.get(application_id)
 
     def authorize(self, application_id: str, resume_code: Any, *,
-                  staff: bool = False, customer_id: Optional[str] = None) -> bool:
+                  staff: bool = False, customer_id: Optional[str] = None,
+                  email: Optional[str] = None) -> bool:
         session = self._get(application_id)
         if not session:
             return False
@@ -579,7 +583,22 @@ class ClaimsChatService:
             return True
         if customer_id and session.get("customer_id") and str(customer_id) == str(session["customer_id"]):
             return True
-        return _codes_match(resume_code, session.get("resume_code"))
+        if not _codes_match(resume_code, session.get("resume_code")):
+            return False
+        # After a contact email is on file, require it with the resume code
+        # for unauthenticated (public) edits so a leaked code alone is not enough.
+        contact = session.get("contact") if isinstance(session.get("contact"), dict) else {}
+        answers = session.get("answers") if isinstance(session.get("answers"), dict) else {}
+        on_file = str(
+            (contact or {}).get("email")
+            or (answers.get("profile") or {}).get("email")
+            or ""
+        ).strip().lower()
+        if on_file:
+            presented = str(email or "").strip().lower()
+            if not presented or presented != on_file:
+                return False
+        return True
 
     def _steps_for(self, session: Dict[str, Any]) -> List[Dict[str, Any]]:
         steps: List[Dict[str, Any]] = []
