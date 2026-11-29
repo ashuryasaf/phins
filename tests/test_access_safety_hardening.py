@@ -157,6 +157,51 @@ def test_role_switch_revokes_prior_jti(monkeypatch):
     portal.CUSTOMERS.pop(customer_id, None)
 
 
+def test_role_switch_refuses_when_prior_bearer_stays_live(monkeypatch):
+    import web_portal.api_referral_rewards as api
+    import web_portal.server as portal
+    from services.referral_reward_service import RewardError
+
+    monkeypatch.setenv("SESSION_SECRET_KEY", "s" * 48)
+    auth_tokens.set_secret_provider_for_tests(None)
+
+    customer_id = "CUST-SWITCH-STUCK"
+    email = "switch.stuck@example.com"
+    portal.CUSTOMERS[customer_id] = {"id": customer_id, "email": email, "name": "Stuck"}
+
+    expires = datetime.now() + timedelta(hours=1)
+    old_token, old_jti = portal._mint_auth_token(email, "customer", customer_id, expires)
+    old_session = portal._stamp_session_payload({
+        "username": email,
+        "role": "customer",
+        "customer_id": customer_id,
+        "expires": expires.isoformat(),
+        "jti": old_jti,
+    })
+    with portal.STATE_LOCK:
+        portal.SESSIONS[old_token] = old_session
+
+    monkeypatch.setattr(rewards, "grant_for", lambda *_a, **_k: {
+        "agent_id": "AGT-STUCK",
+        "login_username": email,
+    })
+    # Simulate a revoke that leaves the prior bearer validating.
+    monkeypatch.setattr(portal, "_revoke_presented_token", lambda _t: False)
+    monkeypatch.setattr(portal, "validate_session", lambda _t: old_session)
+
+    with pytest.raises(RewardError) as raised:
+        api._switch(old_session, {"role": "agent"}, presented_token=old_token)
+    assert raised.value.status == 503
+    assert raised.value.code == "session_revoke_failed"
+    # No new session should have been minted into the store under a new key
+    # as a side effect of the refused switch.
+    with portal.STATE_LOCK:
+        assert old_token in portal.SESSIONS
+
+    portal.SESSIONS.pop(old_token, None)
+    portal.CUSTOMERS.pop(customer_id, None)
+
+
 def test_customer_book_read_roles_are_explicit_and_include_actuary():
     import web_portal.server as portal
     from security.access_hierarchy import OPERATIONAL_STAFF_ROLES

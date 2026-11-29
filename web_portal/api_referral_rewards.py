@@ -116,39 +116,91 @@ def _call(fn, *args, **kwargs) -> Tuple[int, Dict[str, Any]]:
 def _revoke_presented_session(session: Dict[str, Any], presented_token: str = "") -> None:
     """Drop the bearer that just authorized a role-switch.
 
-    The new role token is minted next. Leaving the prior token live would
-    keep a stolen customer session valid after the switch. Revocation is
-    best-effort: a missing jti or store still allows the switch so the
-    desk is not bricked, and books are never rewritten here.
+    The new role token is minted only after the prior bearer is proven dead.
+    A failed revoke refuses the switch (503) instead of leaving both tokens
+    live. Books are never rewritten here. A missing presented token still
+    revokes by session ``jti`` when present.
     """
     portal = _portal()
     if portal is None:
-        return
+        raise RewardError(
+            "Portal session store is unavailable",
+            status=503,
+            code="portal_unavailable",
+        )
+    token = str(presented_token or "").strip()
     jti = str((session or {}).get("jti") or "").strip()
+
+    revoke_fn = getattr(portal, "_revoke_presented_token", None)
+    try:
+        if callable(revoke_fn) and token:
+            revoke_fn(token)
+        else:
+            if jti:
+                from security import auth_tokens
+                timeout = int(getattr(portal, "SESSION_TIMEOUT", 3600) or 3600)
+                auth_tokens.revoke_token(jti, __import__("time").time() + timeout)
+            if token:
+                sessions = getattr(portal, "SESSIONS", None)
+                lock = getattr(portal, "STATE_LOCK", None)
+                if isinstance(sessions, dict):
+                    if lock is not None:
+                        with lock:
+                            sessions.pop(token, None)
+                    else:
+                        sessions.pop(token, None)
+                delete = getattr(portal, "_delete_session_from_db", None)
+                if callable(delete):
+                    delete(token)
+    except RewardError:
+        raise
+    except Exception as exc:
+        raise RewardError(
+            "Could not close the prior session before switching roles",
+            status=503,
+            code="session_revoke_failed",
+        ) from exc
+
+    # Fail closed when the presented bearer still validates.
+    if token:
+        validate = getattr(portal, "validate_session", None)
+        still_live = False
+        if callable(validate):
+            try:
+                still_live = validate(token) is not None
+            except Exception:
+                still_live = True
+        else:
+            sessions = getattr(portal, "SESSIONS", None)
+            still_live = isinstance(sessions, dict) and token in sessions
+        if still_live:
+            raise RewardError(
+                "Could not close the prior session before switching roles",
+                status=503,
+                code="session_revoke_failed",
+            )
+
+    # Also prove jti is on the revocation registry when we had one.
     if jti:
         try:
             from security import auth_tokens
-            timeout = int(getattr(portal, "SESSION_TIMEOUT", 3600) or 3600)
-            auth_tokens.revoke_token(jti, __import__("time").time() + timeout)
-        except Exception:
-            pass
-    token = str(presented_token or "").strip()
-    if not token:
-        return
-    sessions = getattr(portal, "SESSIONS", None)
-    lock = getattr(portal, "STATE_LOCK", None)
-    if isinstance(sessions, dict):
-        if lock is not None:
-            with lock:
-                sessions.pop(token, None)
-        else:
-            sessions.pop(token, None)
-    delete = getattr(portal, "_delete_session_from_db", None)
-    if callable(delete):
-        try:
-            delete(token)
-        except Exception:
-            pass
+            if not auth_tokens.is_revoked(jti):
+                timeout = int(getattr(portal, "SESSION_TIMEOUT", 3600) or 3600)
+                auth_tokens.revoke_token(jti, __import__("time").time() + timeout)
+            if not auth_tokens.is_revoked(jti):
+                raise RewardError(
+                    "Could not close the prior session before switching roles",
+                    status=503,
+                    code="session_revoke_failed",
+                )
+        except RewardError:
+            raise
+        except Exception as exc:
+            raise RewardError(
+                "Could not close the prior session before switching roles",
+                status=503,
+                code="session_revoke_failed",
+            ) from exc
 
 
 def _mint(session: Dict[str, Any], role: str, username: str,
