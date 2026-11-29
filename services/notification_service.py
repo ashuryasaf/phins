@@ -3433,6 +3433,55 @@ Open this chat to confirm your details, identity, a company only if you add one,
 <p>{{ chat_url }}</p>
 <p>- PHINS</p>''',
             },
+            # Customer settlement approval: same NotificationService path as
+            # otp_email / professional_inquiry_chat. Link must stay on phins.ai.
+            'settlement_approval': {
+                'subject': 'Approve or dispute this PHINS settlement — {{ order_id }}',
+                'body': '''Hello {{ name }},
+
+Your supplier asked you to approve or dispute a PHINS settlement for {{ item_name }} (order {{ order_id }}).
+
+Settlement code: {{ settlement_code }}
+
+Open this PHINS page to approve delivery or raise a dispute before any payout is released:
+{{ approval_url }}
+
+- PHINS''',
+                'html_body': '''<div style="font-family:Arial,Helvetica,sans-serif;color:#122033;line-height:1.5;max-width:560px">
+<p>Hello {{ name }},</p>
+<p>Your supplier asked you to <strong>approve or dispute this PHINS settlement</strong> for <strong>{{ item_name }}</strong> (order {{ order_id }}).</p>
+<p>Settlement code: <strong>{{ settlement_code }}</strong></p>
+<p><a href="{{ approval_url }}" style="display:inline-block;background:#060d1f;color:#f7e2a0;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:600">Approve or dispute this PHINS settlement</a></p>
+<p style="font-size:13px;color:#5f6c80">Or open: <a href="{{ approval_url }}">{{ approval_url }}</a></p>
+<p style="margin-top:18px"><img src="{{ qr_image_url }}" alt="PHINS settlement QR" width="180" height="180" style="border:1px solid #d7deea;border-radius:12px"/></p>
+<p>- PHINS</p>
+</div>''',
+            },
+            'delivery_dispatch_notice': {
+                'subject': 'Your PHINS delivery is preparing to dispatch — {{ order_id }}',
+                'body': '''Hello {{ name }},
+
+Your PHINS order {{ item_name }} ({{ order_id }}) is preparing to leave for delivery.
+
+Destination: {{ destination_label }}
+Method: {{ delivery_method }}
+Estimated arrival: {{ estimated_delivery }}
+
+Track this delivery on PHINS before the courier is dispatched:
+{{ tracking_url }}
+
+- PHINS''',
+                'html_body': '''<div style="font-family:Arial,Helvetica,sans-serif;color:#122033;line-height:1.5;max-width:560px">
+<p>Hello {{ name }},</p>
+<p>Your PHINS order <strong>{{ item_name }}</strong> (<strong>{{ order_id }}</strong>) is preparing to leave for delivery.</p>
+<p>Destination: <strong>{{ destination_label }}</strong><br/>
+Method: <strong>{{ delivery_method }}</strong><br/>
+Estimated arrival: <strong>{{ estimated_delivery }}</strong></p>
+<p><a href="{{ tracking_url }}" style="display:inline-block;background:#060d1f;color:#f7e2a0;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:600">Track this delivery</a></p>
+<p style="font-size:13px;color:#5f6c80">Or open: <a href="{{ tracking_url }}">{{ tracking_url }}</a></p>
+<p>- PHINS</p>
+</div>''',
+            },
             'password_reset': {
                 'subject': 'PHINS Password Reset Request',
                 'body': '''Hello {{ name }},
@@ -4129,12 +4178,15 @@ def _select_sms_provider_type() -> str:
 
     detected = _detect_configured_sms_provider()
     if detected and detected != configured:
-        logger.warning(
-            "SMS_PROVIDER='%s' cannot deliver (missing credentials/SDK); "
-            "auto-selecting configured provider '%s' for SMS delivery.",
-            configured,
-            detected,
-        )
+        # An unset SMS_PROVIDER is only the 'twilio' default, not a
+        # misconfiguration: the caller logs the selection at INFO.
+        if (os.environ.get('SMS_PROVIDER') or '').strip():
+            logger.warning(
+                "SMS_PROVIDER='%s' cannot deliver (missing credentials/SDK); "
+                "auto-selecting configured provider '%s' for SMS delivery.",
+                configured,
+                detected,
+            )
         return detected
 
     return configured
@@ -4194,9 +4246,11 @@ def create_notification_service(
             provider_type = _select_email_provider_type()
             if provider_type != configured_provider:
                 logger.info(
-                    "Auto-selected email provider '%s' (configured '%s')",
+                    "Auto-selected email provider '%s' (%s)",
                     provider_type,
-                    configured_provider
+                    f"configured '{configured_provider}'"
+                    if (os.environ.get('EMAIL_PROVIDER') or '').strip()
+                    else "EMAIL_PROVIDER not set",
                 )
             email = _build_email_provider(provider_type)
         
@@ -4208,9 +4262,11 @@ def create_notification_service(
             provider_type = _select_sms_provider_type()
             if provider_type != configured_provider:
                 logger.info(
-                    "Auto-selected SMS provider '%s' (configured '%s')",
+                    "Auto-selected SMS provider '%s' (%s)",
                     provider_type,
-                    configured_provider,
+                    f"configured '{configured_provider}'"
+                    if (os.environ.get('SMS_PROVIDER') or '').strip()
+                    else "SMS_PROVIDER not set",
                 )
             if provider_type == 'sns':
                 sms = AWSSNSProvider()

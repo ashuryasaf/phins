@@ -26,6 +26,10 @@ from .models import Base
 # `Base.metadata.create_all` includes them. The import is intentionally
 # side-effect only.
 from . import marketplace_models  # noqa: F401
+# Fiduciary money tables (U2): health wallets, withdrawals, NFT, investments, BS.
+from . import fiduciary_models  # noqa: F401
+# Durable accounting journal (U5).
+from . import accounting_models  # noqa: F401
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -249,6 +253,12 @@ _UPGRADE_NEW_COLUMNS = [
     ('customers', 'identity_history', 'TEXT', None),
     # PhinSafe and later endorsements, keyed by product id.
     ('policies', 'riders', 'TEXT', None),
+    # Issued kernel decomposition, sealed JSON. Without it a stored policy
+    # loses its risk / savings / loading pins and every premium books as risk.
+    ('policies', 'kernel_pin', 'TEXT', None),
+    # U13 multi-entity / binder tenancy — historical rows default to platform.
+    ('policies', 'binder_id', 'VARCHAR(80)', "'PHINS-DEFAULT'"),
+    ('policies', 'entity_id', 'VARCHAR(80)', "'PHINS-PLATFORM'"),
     # Agent ecosystem §C: per-renewal period + payout sweep on commissions.
     ('agent_commissions', 'period', 'VARCHAR(40)', "''"),
     ('agent_commissions', 'payout_id', 'VARCHAR(80)', None),
@@ -281,6 +291,13 @@ _UPGRADE_NEW_COLUMNS = [
     ('referral_rewards', 'release_at', 'VARCHAR(40)', None),
     # Professional inquiry lives on the same request row. The raw link token is not stored.
     ('professional_requests', 'inquiry_json', 'TEXT', None),
+    # U3 dual-path overlay: non-column keys sealed beside the row so
+    # DatabaseDict matches the in-memory dict shape under USE_DATABASE=true.
+    ('customers', 'extra', 'TEXT', None),
+    ('policies', 'extra', 'TEXT', None),
+    ('claims', 'extra', 'TEXT', None),
+    ('underwriting_applications', 'extra', 'TEXT', None),
+    ('bills', 'extra', 'TEXT', None),
 ]
 # Columns whose declared type must be widened on existing databases
 # (table_name, column_name, new_type).
@@ -295,6 +312,9 @@ _UPGRADE_NEW_INDEXES = [
     # are distinct on both SQLite and PostgreSQL, so customers without an
     # identity yet do not collide.
     ('customers', 'ux_customers_identity', ('nationality', 'national_id_hash'), True),
+    # U13 binder / entity tenancy filters on policies.
+    ('policies', 'ix_policies_binder_id', ('binder_id',), False),
+    ('policies', 'ix_policies_entity_id', ('entity_id',), False),
 ]
 # Columns that were NOT NULL and are now nullable (table_name, column_name).
 # PostgreSQL: ``ALTER COLUMN ... DROP NOT NULL``. SQLite cannot alter a

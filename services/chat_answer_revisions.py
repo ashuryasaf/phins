@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+logger = logging.getLogger("phins.chat_process_review")
 
 POLICY_CATEGORIES = {
     "name": "identity",
@@ -854,16 +857,27 @@ def review_from_seal(seal: Mapping[str, Any], books: Optional[Mapping[str, Any]]
     return review
 
 
+def _sequence_no(entry: Mapping[str, Any]) -> Optional[int]:
+    try:
+        return int(entry.get("sequence_no"))
+    except (TypeError, ValueError):
+        return None
+
+
 def latest_seal(entries: Iterable[Mapping[str, Any]], application_id: str,
                 event_type: str) -> Optional[Dict[str, Any]]:
     """Return the newest process seal for one chat.
 
     ``append_event`` stores the event payload as the ledger row itself, so the
     seal usually sits on the entry. A nested ``payload.seal`` is accepted too.
+    A higher ``sequence_no`` wins. Rows without one keep the previous last-match
+    order. The entries are not modified.
     """
     found = None
+    found_seq: Optional[int] = None
+    found_pos = -1
     wanted = str(application_id or "")
-    for entry in entries or []:
+    for pos, entry in enumerate(entries or []):
         if not isinstance(entry, Mapping):
             continue
         if str(entry.get("event_type") or entry.get("type") or "") != event_type:
@@ -877,8 +891,27 @@ def latest_seal(entries: Iterable[Mapping[str, Any]], application_id: str,
         if wanted not in linked:
             continue
         seal = payload.get("seal") if isinstance(payload.get("seal"), dict) else entry.get("seal")
-        if isinstance(seal, dict):
+        if not isinstance(seal, dict):
+            continue
+        seq = _sequence_no(entry)
+        if seq is None and payload:
+            seq = _sequence_no(payload)
+        if found is None:
+            newer = True
+        elif seq is None and found_seq is None:
+            newer = pos >= found_pos
+        elif seq is None:
+            newer = False
+        elif found_seq is None or seq > found_seq:
+            newer = True
+        elif seq == found_seq:
+            newer = pos >= found_pos
+        else:
+            newer = False
+        if newer:
             found = seal
+            found_seq = seq
+            found_pos = pos
     return found
 
 
@@ -904,3 +937,1171 @@ def load_books() -> Dict[str, Dict[str, Any]]:
         "claims": _copy("CLAIMS"),
         "customers": _copy("CUSTOMERS"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Staff review presentation. Controls and the AI note are response-only.
+# ---------------------------------------------------------------------------
+
+REVIEW_VIEWS = ("quick", "full", "both")
+QUICK_REVIEW_SECTIONS = ("identity", "health", "billing", "coverage", "edits", "prior")
+FULL_REVIEW_SECTIONS = ("intention", "revisions", "contradictions", "rejected", "prior")
+ALL_REVIEW_SECTIONS = (
+    "identity", "health", "billing", "coverage", "edits", "prior",
+    "intention", "revisions", "contradictions", "rejected", "ai",
+)
+_QUICK_FIELDS = {
+    "identity": "personal",
+    "health": "health",
+    "billing": "billing",
+    "coverage": "coverage",
+    "edits": "edits",
+    "prior": "prior",
+}
+_FULL_FIELDS = {
+    "intention": "intention",
+    "revisions": "revisions",
+    "contradictions": "contradictions",
+    "rejected": "rejected_edits",
+    "prior": "prior",
+}
+_HIDDEN_REVIEW_KEYS = frozenset({
+    "card_number", "cvv", "id_number", "national_id", "signature_data", "data_b64",
+})
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_LONG_DIGITS = re.compile(r"\d{13,}")
+_AI_DISCLAIMER = (
+    "Advisory explanation of the sealed chat record. It does not underwrite, "
+    "decide a claim, change billing, or pay a reward."
+)
+
+
+def _query_value(query: Optional[Mapping[str, Any]], name: str) -> Optional[str]:
+    if not query:
+        return None
+    value = query.get(name)
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if value is None:
+        return None
+    return str(value)
+
+
+def _sections_for_view(view: str) -> List[str]:
+    if view == "quick":
+        return list(QUICK_REVIEW_SECTIONS) + ["ai"]
+    if view == "full":
+        return list(FULL_REVIEW_SECTIONS) + ["ai"]
+    return list(ALL_REVIEW_SECTIONS)
+
+
+def parse_review_controls(query: Optional[Mapping[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, str]]]:
+    """Read view, sections, ask, and narrate. Nothing here is stored."""
+    view = (_query_value(query, "view") or "both").strip().lower()
+    if view not in REVIEW_VIEWS:
+        return None, {"error": "view must be quick, full, or both"}
+    raw = _query_value(query, "sections")
+    if raw is None or not raw.strip():
+        sections = _sections_for_view(view)
+    else:
+        sections = []
+        for piece in raw.split(","):
+            name = piece.strip().lower()
+            if name and name not in sections:
+                sections.append(name)
+        if not sections:
+            sections = _sections_for_view(view)
+        else:
+            unknown = [name for name in sections if name not in ALL_REVIEW_SECTIONS]
+            if unknown:
+                return None, {"error": "Unknown review section"}
+    ask = (_query_value(query, "ask") or "").strip()
+    if len(ask) > 500:
+        return None, {"error": "ask is too long"}
+    narrate = (_query_value(query, "narrate") or "").strip().lower() in {"1", "true", "yes", "on"}
+    return {"view": view, "sections": sections, "ask": ask, "narrate": narrate}, None
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            str(key): _plain(item)
+            for key, item in value.items()
+            if str(key) not in _HIDDEN_REVIEW_KEYS
+        }
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    return value
+
+
+def _project_review(review: Mapping[str, Any], sections: Sequence[str],
+                    integrity: Mapping[str, Any], view: str = "both") -> Dict[str, Any]:
+    selected = set(sections)
+    # ``prior`` is the one section on both panes. A quick or full view keeps
+    # it on that pane, so the shared name does not open the other one.
+    quick_selected = selected - {"prior"} if view == "full" else selected
+    full_selected = selected - {"prior"} if view == "quick" else selected
+    quick_src = review.get("quick") if isinstance(review.get("quick"), Mapping) else {}
+    full_src = review.get("full") if isinstance(review.get("full"), Mapping) else {}
+    quick: Dict[str, Any] = {}
+    for section, key in _QUICK_FIELDS.items():
+        if section in quick_selected and key in quick_src:
+            quick[key] = _plain(quick_src.get(key))
+    full: Dict[str, Any] = {}
+    for section, key in _FULL_FIELDS.items():
+        if section in full_selected and key in full_src:
+            full[key] = _plain(full_src.get(key))
+    if full:
+        full["integrity"] = {
+            "ok": bool(integrity.get("ok")),
+            "reason": integrity.get("reason") or "",
+            "head": integrity.get("head"),
+            "revision_count": integrity.get("revision_count"),
+        }
+    shown: Dict[str, Any] = {}
+    if quick:
+        shown["quick"] = quick
+    if full:
+        shown["full"] = full
+    return shown
+
+
+def _norm_num(token: str) -> str:
+    text = str(token).replace(",", "")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _numbers_in(value: Any) -> set:
+    if isinstance(value, str):
+        blob = value
+    else:
+        blob = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return {_norm_num(token) for token in _NUMBER.findall(blob)}
+
+
+def _narrative_template():
+    import os
+
+    from prompts import get_prompt
+
+    pinned = os.environ.get("PHINS_ASSESSMENT_NARRATIVE_PROMPT_VERSION", "").strip()
+    version = int(pinned) if pinned.isdigit() else None
+    return get_prompt("narrative", version=version)
+
+
+def _add_evidence(lines: List[Dict[str, str]], label: str, value: Any) -> None:
+    if value is None or value == "" or value == [] or value == {}:
+        return
+    if isinstance(value, bool):
+        text = "yes" if value else "no"
+    else:
+        text = str(value).strip()
+    if not text:
+        return
+    if len(re.sub(r"\D", "", text)) >= 13:
+        return
+    lines.append({"label": label, "value": text[:500]})
+
+
+def sealed_evidence(review: Mapping[str, Any]) -> List[Dict[str, str]]:
+    """Facts the note may repeat. Last4 and nationality only; no full ID or PAN."""
+    quick = review.get("quick") if isinstance(review.get("quick"), Mapping) else {}
+    full = review.get("full") if isinstance(review.get("full"), Mapping) else {}
+    lines: List[Dict[str, str]] = []
+    _add_evidence(lines, "kind", review.get("kind"))
+    _add_evidence(lines, "application", review.get("application_id"))
+    _add_evidence(lines, "status", review.get("status"))
+    integrity = review.get("integrity") if isinstance(review.get("integrity"), Mapping) else {}
+    _add_evidence(lines, "answer chain", "intact" if integrity.get("ok") else "failed")
+    personal = quick.get("personal") if isinstance(quick.get("personal"), Mapping) else {}
+    for key in (
+        "name", "email", "phone", "dob", "gender", "occupation", "city", "country",
+        "nationality", "national_id_last4",
+    ):
+        _add_evidence(lines, key.replace("_", " "), personal.get(key))
+    health = quick.get("health") if isinstance(quick.get("health"), Mapping) else {}
+    for key, value in health.items():
+        _add_evidence(lines, str(key).replace("_", " "), value)
+    billing = quick.get("billing") if isinstance(quick.get("billing"), Mapping) else {}
+    for key in (
+        "billing_frequency", "auto_pay", "card_last4", "cardholder_name",
+        "expiry_month", "expiry_year", "policy_id", "claimed_amount",
+    ):
+        _add_evidence(lines, str(key).replace("_", " "), billing.get(key))
+    coverage = quick.get("coverage") if isinstance(quick.get("coverage"), Mapping) else {}
+    for key, value in coverage.items():
+        _add_evidence(lines, str(key).replace("_", " "), value)
+    edits = quick.get("edits") if isinstance(quick.get("edits"), Mapping) else {}
+    for key in ("identity", "health", "billing", "coverage", "other", "total"):
+        if key in edits:
+            label = "edit total" if key == "total" else f"{key} edits"
+            _add_evidence(lines, label, edits.get(key))
+    _add_evidence(lines, "last edit", edits.get("last_edited_at"))
+    for row in full.get("intention") or []:
+        if not isinstance(row, Mapping):
+            continue
+        label = row.get("label") or row.get("step_id") or "answer"
+        if row.get("withdrawn"):
+            _add_evidence(lines, f"intention {label}", f"from {row.get('from') or 'empty'} withdrawn")
+        else:
+            _add_evidence(
+                lines, f"intention {label}",
+                f"from {row.get('from') or 'empty'} to {row.get('to') or 'empty'}",
+            )
+    return lines[:40]
+
+
+def _deterministic_explanation(evidence: Sequence[Mapping[str, str]], ask_received: bool) -> str:
+    if evidence:
+        body = " ".join(f"{item['label']}: {item['value']}." for item in evidence)
+    else:
+        body = "No sealed facts were available for this review."
+    focus = ""
+    if ask_received:
+        focus = (
+            " A staff question was applied as focus only; figures in that "
+            "question are not treated as facts."
+        )
+    return (
+        body + focus + " This note explains the sealed record. It does not "
+        "underwrite, decide a claim, change billing, or pay a reward."
+    ).strip()
+
+
+def _ai_base(template) -> Dict[str, Any]:
+    schema = template.response_schema or {}
+    return {
+        "source": "assessment_ai",
+        "mode": "deterministic",
+        "advisory": True,
+        "needs_review": True,
+        "decides": False,
+        "summary_text": "",
+        "key_points": [],
+        "review_flags": [],
+        "evidence": [],
+        **template.provenance(),
+        "schema_id": schema.get("$id"),
+        "disclaimer": _AI_DISCLAIMER,
+    }
+
+
+def explain_sealed_review(review: Mapping[str, Any], *, ask: str = "",
+                          narrate: bool = False, provider: Any = None) -> Dict[str, Any]:
+    """Explain the sealed facts. Does not persist a narrative or a decision.
+
+    The live model is used only when ``narrate`` is set. A schema failure, an
+    unavailable model, or a figure that is not on the seal keeps the
+    deterministic note.
+    """
+    template = _narrative_template()
+    report = _ai_base(template)
+    integrity = review.get("integrity") if isinstance(review.get("integrity"), Mapping) else {}
+    if review.get("withheld") or not integrity.get("ok"):
+        report["source"] = "withheld"
+        report["fallback_reason"] = "checksum_failed"
+        return report
+    evidence = sealed_evidence(review)
+    report["evidence"] = evidence
+    report["summary_text"] = _deterministic_explanation(evidence, bool(str(ask or "").strip()))
+    if not narrate:
+        return report
+    schema = template.response_schema
+    try:
+        from services.llm_providers import (
+            LLMUnavailableError,
+            LLMValidationError,
+            get_llm_provider,
+            validate_json_schema,
+        )
+    except Exception:
+        report["fallback_reason"] = "llm_unavailable"
+        return report
+    if provider is None:
+        provider = get_llm_provider()
+    user = json.dumps({
+        "instruction": (
+            "Explain only the evidence. Do not invent a number, an identifier, "
+            "or a condition. Do not decide underwriting, a claim, billing, or a "
+            "reward. needs_review must be true. A staff question is focus, not a fact."
+        ),
+        "staff_question": str(ask or "").strip() or None,
+        "evidence": evidence,
+    }, ensure_ascii=False)
+    try:
+        if schema is None:
+            text = provider.completion(template.system_prompt, user)
+            result = {
+                "summary_text": str(text or "").strip(),
+                "key_points": [],
+                "review_flags": [],
+                "needs_review": True,
+            }
+            if not result["summary_text"]:
+                raise ValueError("empty")
+        else:
+            result = provider.structured_completion(template.system_prompt, user, schema)
+    except LLMUnavailableError:
+        report["fallback_reason"] = "llm_unavailable"
+        return report
+    except LLMValidationError:
+        report["fallback_reason"] = "schema_invalid"
+        return report
+    except Exception:
+        report["fallback_reason"] = "llm_failed"
+        return report
+    if not isinstance(result, dict):
+        report["fallback_reason"] = "schema_invalid"
+        return report
+    if schema is not None:
+        errors = validate_json_schema(result, schema)
+        if errors or result.get("needs_review") is not True:
+            report["fallback_reason"] = "schema_invalid"
+            return report
+    points = list(result.get("key_points") or [])
+    for point in points:
+        if not isinstance(point, Mapping):
+            report["fallback_reason"] = "schema_invalid"
+            return report
+        index = point.get("evidence_index")
+        if index is None:
+            continue
+        if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < len(evidence)):
+            report["fallback_reason"] = "schema_invalid"
+            return report
+    model_text = " ".join([
+        str(result.get("summary_text") or ""),
+        " ".join(str((point or {}).get("point") or "") for point in points),
+        " ".join(str(flag) for flag in (result.get("review_flags") or [])),
+    ])
+    extra = _numbers_in(model_text) - _numbers_in(evidence)
+    if extra or _LONG_DIGITS.search(model_text):
+        report["fallback_reason"] = "narrative_introduced_numbers"
+        short = sorted(token for token in extra if len(token) <= 6)
+        if short and len(short) == len(extra):
+            report["rejected_numbers"] = short
+        return report
+    report["mode"] = "llm"
+    report["summary_text"] = str(result.get("summary_text") or "").strip()
+    report["key_points"] = [dict(point) for point in points]
+    report["review_flags"] = [str(flag) for flag in (result.get("review_flags") or [])]
+    return report
+
+
+def present_process_review(review: Mapping[str, Any], *, view: str = "both",
+                           sections: Optional[Sequence[str]] = None, ask: str = "",
+                           narrate: bool = False, provider: Any = None) -> Dict[str, Any]:
+    """Copy the review down to the requested sections. The source is not written."""
+    view_name = str(view or "both").strip().lower()
+    if view_name not in REVIEW_VIEWS:
+        view_name = "both"
+    selected = list(sections) if sections is not None else _sections_for_view(view_name)
+    integrity = review.get("integrity") if isinstance(review.get("integrity"), Mapping) else {}
+    withheld = not bool(integrity.get("ok"))
+    shown: Dict[str, Any] = {
+        "kind": review.get("kind"),
+        "application_id": review.get("application_id"),
+        "status": review.get("status"),
+        "secret": True,
+        "source": review.get("source"),
+        "integrity": {
+            "ok": bool(integrity.get("ok")),
+            "reason": integrity.get("reason") or "",
+            "withheld": withheld,
+            "head": None if withheld else integrity.get("head"),
+            "revision_count": integrity.get("revision_count"),
+        },
+        "controls": {
+            "view": view_name,
+            "sections": list(selected),
+            "ask": str(ask or "").strip() or None,
+            "narrate": bool(narrate),
+        },
+    }
+    if withheld:
+        shown["withheld"] = True
+        if "ai" in selected:
+            shown["ai_report"] = explain_sealed_review(
+                {"withheld": True, "integrity": {"ok": False}},
+                ask=ask, narrate=False,
+            )
+        return shown
+    shown.update(_project_review(review, selected, integrity, view_name))
+    if "ai" in selected:
+        shown["ai_report"] = explain_sealed_review(
+            review, ask=ask, narrate=narrate, provider=provider,
+        )
+    return shown
+
+
+def memory_ledger_entries() -> List[Dict[str, Any]]:
+    try:
+        try:
+            from web_portal import server as portal
+        except ImportError:
+            import server as portal  # type: ignore
+        raw = getattr(portal, "TRANSACTION_LEDGER", {}) or {}
+        return [entry for entry in raw.values() if isinstance(entry, dict)]
+    except Exception as exc:
+        logger.warning("Process review ledger scan failed: %s", type(exc).__name__)
+        return []
+
+
+def database_seal_entries(application_id: str, event_type: str) -> List[Dict[str, Any]]:
+    """Read one chat's seal rows. Does not copy them into the memory ledger."""
+    try:
+        try:
+            from web_portal import server as portal
+        except ImportError:
+            import server as portal  # type: ignore
+    except Exception:
+        return []
+    if not (getattr(portal, "USE_DATABASE", False) and getattr(portal, "database_enabled", False)):
+        return []
+    try:
+        from database.manager import DatabaseManager
+
+        with DatabaseManager() as db:
+            rows = db.platform_ledger.get_by_entity_event(application_id, event_type, limit=5)
+            copied = [row.to_dict() for row in rows or [] if row is not None]
+            db.rollback()
+            return copied
+    except Exception as exc:
+        logger.warning(
+            "Process review database seal read failed for %s: %s",
+            application_id, type(exc).__name__,
+        )
+        return []
+
+
+def serve_process_review(session_review: Mapping[str, Any], application_id: str,
+                         event_type: str, query: Optional[Mapping[str, Any]] = None, *,
+                         provider: Any = None,
+                         memory_entries: Optional[Sequence[Mapping[str, Any]]] = None,
+                         db_entries: Optional[Sequence[Mapping[str, Any]]] = None,
+                         ) -> Tuple[int, Dict[str, Any]]:
+    """One staff read of a policy chat or a claim chat.
+
+    The in-memory session wins while it exists. After it is gone the seal is
+    read from the memory ledger, then from the database row. A bad checksum is
+    withheld. This function does not write either store.
+    """
+    controls, error = parse_review_controls(query)
+    if error:
+        return 400, error
+    assert controls is not None
+    if session_review.get("ok"):
+        review: Mapping[str, Any] = session_review
+    else:
+        memory = list(memory_entries) if memory_entries is not None else memory_ledger_entries()
+        seal = latest_seal(memory, application_id, event_type)
+        if seal is None:
+            rows = list(db_entries) if db_entries is not None else database_seal_entries(
+                application_id, event_type,
+            )
+            seal = latest_seal(rows, application_id, event_type)
+        if seal is None:
+            return int(session_review.get("status_code") or 404), {
+                "error": session_review.get("error") or "Application not found",
+            }
+        review = review_from_seal(seal, load_books())
+    shown = present_process_review(
+        review,
+        view=controls["view"],
+        sections=controls["sections"],
+        ask=controls["ask"],
+        narrate=controls["narrate"],
+        provider=provider,
+    )
+    return 200, shown
+
+
+# ---------------------------------------------------------------------------
+# Staff catalog: every discoverable chat for process review (read-only)
+# ---------------------------------------------------------------------------
+
+PROCESS_SEAL_EVENT_TYPES = ("chat.process_sealed", "claims_chat.process_sealed")
+_CATALOG_PAGE_DEFAULT = 50
+_CATALOG_PAGE_MAX = 200
+_DB_SEAL_SCAN_LIMIT = 2000
+
+
+def _is_suspended(customer_id: Any) -> bool:
+    if not customer_id:
+        return False
+    try:
+        try:
+            from web_portal import server as portal
+        except ImportError:
+            import server as portal  # type: ignore
+        checker = getattr(portal, "is_suspended_account", None)
+        if callable(checker):
+            return bool(checker(str(customer_id)))
+    except Exception:
+        return False
+    return False
+
+
+def _seal_payload(entry: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    payload = entry.get("payload") if isinstance(entry.get("payload"), Mapping) else {}
+    seal = payload.get("seal") if isinstance(payload.get("seal"), dict) else entry.get("seal")
+    return seal if isinstance(seal, dict) else None
+
+
+def _entry_application_id(entry: Mapping[str, Any], seal: Mapping[str, Any]) -> str:
+    payload = entry.get("payload") if isinstance(entry.get("payload"), Mapping) else {}
+    for candidate in (
+        seal.get("application_id"),
+        entry.get("application_id"),
+        entry.get("entity_id"),
+        payload.get("application_id"),
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def database_process_seal_entries(limit: int = _DB_SEAL_SCAN_LIMIT) -> List[Dict[str, Any]]:
+    """All recent process-seal ledger rows. Does not copy them into memory."""
+    try:
+        try:
+            from web_portal import server as portal
+        except ImportError:
+            import server as portal  # type: ignore
+    except Exception:
+        return []
+    if not (getattr(portal, "USE_DATABASE", False) and getattr(portal, "database_enabled", False)):
+        return []
+    try:
+        from database.manager import DatabaseManager
+
+        with DatabaseManager() as db:
+            rows = db.platform_ledger.get_by_event_types(
+                list(PROCESS_SEAL_EVENT_TYPES), limit=limit,
+            )
+            copied = [row.to_dict() for row in rows or [] if row is not None]
+            db.rollback()
+            return copied
+    except Exception as exc:
+        logger.warning("Process review seal catalog DB scan failed: %s", type(exc).__name__)
+        return []
+
+
+def _latest_seals_by_id(
+    entries: Sequence[Mapping[str, Any]], *, source: str,
+) -> Dict[str, Dict[str, Any]]:
+    """One newest seal per application id. Entries are not modified."""
+    found: Dict[str, Dict[str, Any]] = {}
+    for pos, entry in enumerate(entries or []):
+        if not isinstance(entry, Mapping):
+            continue
+        event_type = str(entry.get("event_type") or entry.get("type") or "")
+        if event_type not in PROCESS_SEAL_EVENT_TYPES:
+            continue
+        seal = _seal_payload(entry)
+        if seal is None:
+            continue
+        app_id = _entry_application_id(entry, seal)
+        if not app_id:
+            continue
+        seq = _sequence_no(entry)
+        payload = entry.get("payload") if isinstance(entry.get("payload"), Mapping) else {}
+        if seq is None and payload:
+            seq = _sequence_no(payload)
+        stamp = str(
+            entry.get("timestamp")
+            or payload.get("timestamp")
+            or seal.get("sealed_at")
+            or ""
+        )
+        prior = found.get(app_id)
+        if prior is None:
+            newer = True
+        else:
+            prior_seq = prior.get("_seq")
+            if seq is None and prior_seq is None:
+                newer = pos >= int(prior.get("_pos") or -1)
+            elif seq is None:
+                newer = False
+            elif prior_seq is None or seq > prior_seq:
+                newer = True
+            elif seq == prior_seq:
+                newer = pos >= int(prior.get("_pos") or -1)
+            else:
+                newer = False
+        if not newer:
+            continue
+        found[app_id] = {
+            "application_id": app_id,
+            "seal": seal,
+            "event_type": event_type,
+            "source": source,
+            "timestamp": stamp,
+            "_seq": seq,
+            "_pos": pos,
+        }
+    return found
+
+
+def _verify_seal_integrity(seal: Mapping[str, Any]) -> Tuple[bool, str, Optional[str], int]:
+    revisions = list(seal.get("revisions") or [])
+    ok, reason = verify_revisions(revisions)
+    # Prefer live verification over a stale integrity_ok flag; never repair.
+    if seal.get("integrity_ok") is False and ok:
+        ok = False
+        reason = str(seal.get("integrity_reason") or reason or _INTEGRITY_ERROR)
+    head = revisions[-1]["checksum"] if revisions else seal.get("revision_head")
+    return ok, reason, head if isinstance(head, str) else None, len(revisions)
+
+
+def _row_base(**fields: Any) -> Dict[str, Any]:
+    row = {
+        "application_id": None,
+        "kind": None,
+        "status": None,
+        "source": None,
+        "sealed": False,
+        "reviewable": False,
+        "integrity_ok": None,
+        "withheld": False,
+        "revision_count": 0,
+        "edit_count": 0,
+        "revision_head": None,
+        "customer_id": None,
+        "customer_name": None,
+        "customer_email": None,
+        "linked_underwriting_id": None,
+        "linked_policy_id": None,
+        "linked_claim_id": None,
+        "has_report": False,
+        "report_url": None,
+        "created_at": None,
+        "updated_at": None,
+        "review_url": None,
+        "desk_url": None,
+        "flags": [],
+    }
+    row.update(fields)
+    return row
+
+
+def _summary_from_seal(bundle: Mapping[str, Any]) -> Dict[str, Any]:
+    seal = bundle.get("seal") or {}
+    app_id = str(bundle.get("application_id") or seal.get("application_id") or "")
+    event_type = str(bundle.get("event_type") or "")
+    kind = "claim" if event_type == "claims_chat.process_sealed" or seal.get("kind") == "claim" else "policy_application"
+    ok, reason, head, revision_count = _verify_seal_integrity(seal)
+    subject = seal.get("subject") if isinstance(seal.get("subject"), Mapping) else {}
+    counts = seal.get("counts") if isinstance(seal.get("counts"), Mapping) else {}
+    flags = []
+    if not ok:
+        flags.append("withheld")
+    row = _row_base(
+        application_id=app_id,
+        kind=kind,
+        status=str(seal.get("status") or "submitted"),
+        source=str(bundle.get("source") or "ledger"),
+        sealed=True,
+        reviewable=True,
+        integrity_ok=ok,
+        withheld=not ok,
+        revision_count=revision_count,
+        edit_count=int(seal.get("edit_count") or counts.get("total") or 0),
+        revision_head=None if not ok else head,
+        customer_id=subject.get("customer_id"),
+        customer_name=subject.get("name"),
+        customer_email=subject.get("email"),
+        created_at=bundle.get("timestamp"),
+        updated_at=bundle.get("timestamp") or counts.get("last_edited_at"),
+        review_url=f"/chat-process-review.html?id={app_id}" if app_id else None,
+        flags=flags,
+        integrity_reason="" if ok else (reason or _INTEGRITY_ERROR),
+    )
+    return row
+
+
+def _summary_from_live(session_row: Mapping[str, Any], *, kind: str,
+                       source: str) -> Dict[str, Any]:
+    app_id = str(session_row.get("application_id") or session_row.get("id") or "")
+    revisions = list(session_row.get("revisions") or [])
+    if revisions:
+        ok, reason = verify_revisions(revisions)
+        head = revisions[-1].get("checksum")
+        revision_count = len(revisions)
+        edit_count = edit_counts(revisions).get("total") or 0
+    else:
+        ok, reason = True, ""
+        head = session_row.get("revision_head")
+        revision_count = 0
+        edit_count = 0
+    flags = ["live_session"]
+    if not ok:
+        flags.append("withheld")
+    status = str(session_row.get("status") or "in_progress")
+    if status == "referred_senior_uw":
+        flags.append("senior_referral")
+    return _row_base(
+        application_id=app_id,
+        kind=kind,
+        status=status,
+        source=source,
+        sealed=False,
+        reviewable=True,
+        integrity_ok=ok,
+        withheld=not ok,
+        revision_count=revision_count,
+        edit_count=int(edit_count or 0),
+        revision_head=None if not ok else head,
+        customer_id=session_row.get("customer_id"),
+        customer_name=session_row.get("customer_name") or (session_row.get("contact") or {}).get("name"),
+        customer_email=session_row.get("customer_email") or (session_row.get("contact") or {}).get("email"),
+        linked_underwriting_id=session_row.get("senior_underwriting_id") or (
+            (session_row.get("submission") or {}).get("underwriting_id")
+        ),
+        linked_policy_id=(session_row.get("submission") or {}).get("policy_id") or session_row.get("policy_id"),
+        linked_claim_id=session_row.get("claim_id") or (session_row.get("submission") or {}).get("claim_id"),
+        created_at=session_row.get("created_at") or session_row.get("created_date"),
+        updated_at=session_row.get("updated_at") or session_row.get("created_at") or session_row.get("created_date"),
+        review_url=f"/chat-process-review.html?id={app_id}" if app_id else None,
+        flags=flags,
+        integrity_reason="" if ok else (reason or _INTEGRITY_ERROR),
+    )
+
+
+def _attach_book_links(row: Dict[str, Any], books: Mapping[str, Any]) -> None:
+    app_id = str(row.get("application_id") or "")
+    if not app_id:
+        return
+    applications = books.get("applications") or {}
+    claims = books.get("claims") or {}
+    for uw_id, app in list(applications.items()):
+        if not isinstance(app, dict):
+            continue
+        if str(app.get("chat_application_id") or "") != app_id and str(uw_id) != app_id:
+            continue
+        row["linked_underwriting_id"] = row.get("linked_underwriting_id") or uw_id
+        row["linked_policy_id"] = row.get("linked_policy_id") or app.get("policy_id")
+        row["has_report"] = True
+        row["report_url"] = f"/risk-assessment-viewer.html?id={uw_id}"
+        if not row.get("customer_name"):
+            row["customer_name"] = app.get("customer_name")
+        if not row.get("customer_email"):
+            row["customer_email"] = app.get("customer_email")
+        if not row.get("customer_id"):
+            row["customer_id"] = app.get("customer_id")
+        break
+    for claim_id, claim in list(claims.items()):
+        if not isinstance(claim, dict):
+            continue
+        if str(claim.get("claims_chat_id") or "") != app_id:
+            continue
+        row["linked_claim_id"] = row.get("linked_claim_id") or claim_id
+        if not row.get("customer_id"):
+            row["customer_id"] = claim.get("customer_id")
+        break
+
+
+def _pointer_rows(books: Mapping[str, Any], known: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """UW / claim rows that name a chat id with no live session or seal yet."""
+    rows: List[Dict[str, Any]] = []
+    applications = books.get("applications") or {}
+    claims = books.get("claims") or {}
+    for uw_id, app in list(applications.items()):
+        if not isinstance(app, dict):
+            continue
+        chat_id = str(app.get("chat_application_id") or "").strip()
+        if not chat_id or chat_id in known:
+            continue
+        if _is_suspended(app.get("customer_id")):
+            continue
+        flags = ["pointer_without_seal"]
+        if str(app.get("source") or "") == "chat_adl_referral":
+            flags.append("adl_referral")
+        rows.append(_row_base(
+            application_id=chat_id,
+            kind="policy_application",
+            status=str(app.get("status") or "referred"),
+            source="underwriting_pointer",
+            sealed=False,
+            reviewable=False,
+            integrity_ok=None,
+            withheld=False,
+            customer_id=app.get("customer_id"),
+            customer_name=app.get("customer_name"),
+            customer_email=app.get("customer_email"),
+            linked_underwriting_id=uw_id,
+            linked_policy_id=app.get("policy_id"),
+            has_report=True,
+            report_url=f"/risk-assessment-viewer.html?id={uw_id}",
+            created_at=app.get("created_date") or app.get("submitted_date"),
+            updated_at=app.get("updated_date") or app.get("submitted_date") or app.get("created_date"),
+            review_url=f"/chat-process-review.html?id={chat_id}",
+            desk_url="/underwriter-dashboard.html",
+            flags=flags,
+            note="Chat session and seal are gone; open the linked risk report or underwriting file.",
+        ))
+    for claim_id, claim in list(claims.items()):
+        if not isinstance(claim, dict):
+            continue
+        chat_id = str(claim.get("claims_chat_id") or "").strip()
+        if not chat_id or chat_id in known:
+            continue
+        if _is_suspended(claim.get("customer_id")):
+            continue
+        rows.append(_row_base(
+            application_id=chat_id,
+            kind="claim",
+            status=str(claim.get("status") or "filed"),
+            source="claim_pointer",
+            sealed=False,
+            reviewable=False,
+            integrity_ok=None,
+            withheld=False,
+            customer_id=claim.get("customer_id"),
+            customer_name=claim.get("customer_name") or claim.get("claimant_name"),
+            customer_email=claim.get("customer_email") or claim.get("email"),
+            linked_claim_id=claim_id,
+            linked_policy_id=claim.get("policy_id"),
+            created_at=claim.get("created_date") or claim.get("filed_date"),
+            updated_at=claim.get("updated_date") or claim.get("created_date"),
+            review_url=f"/chat-process-review.html?id={chat_id}",
+            desk_url="/claims-adjuster-dashboard.html",
+            flags=["pointer_without_seal"],
+            note="Claim chat seal was not found; the claim row still names this chat id.",
+        ))
+    return rows
+
+
+def _inquiry_rows() -> List[Dict[str, Any]]:
+    try:
+        from services.referral_reward_service import list_requests
+        requests = list_requests()
+    except Exception as exc:
+        logger.warning("Process review inquiry catalog failed: %s", type(exc).__name__)
+        return []
+    rows: List[Dict[str, Any]] = []
+    for item in requests or []:
+        if not isinstance(item, dict):
+            continue
+        if _is_suspended(item.get("customer_id")):
+            continue
+        req_id = str(item.get("id") or "")
+        rows.append(_row_base(
+            application_id=req_id,
+            kind="professional_inquiry",
+            status=str(item.get("status") or "open"),
+            source="referral_request",
+            sealed=False,
+            reviewable=False,
+            integrity_ok=None,
+            customer_id=item.get("customer_id"),
+            customer_name=item.get("applicant_name") or item.get("company_name"),
+            customer_email=None,
+            created_at=item.get("created_at"),
+            updated_at=item.get("updated_at") or item.get("created_at"),
+            desk_url=f"/professional-inquiry-chat.html?r={req_id}" if req_id else "/customer-management.html",
+            flags=["professional_inquiry"],
+            note="Professional role inquiry — separate from answer-chain process review.",
+            requested_role=item.get("requested_role"),
+        ))
+    return rows
+
+
+def _catalog_health(items: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    health = {
+        "live_apply_sessions": 0,
+        "live_claims_sessions": 0,
+        "sealed_apply": 0,
+        "sealed_claims": 0,
+        "pointers_without_seal": 0,
+        "withheld": 0,
+        "professional_inquiries": 0,
+        "reviewable": 0,
+        "with_risk_report": 0,
+        "total": len(items),
+    }
+    by_status: Dict[str, int] = {}
+    by_kind: Dict[str, int] = {}
+    for item in items:
+        kind = str(item.get("kind") or "other")
+        status = str(item.get("status") or "unknown")
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+        if item.get("reviewable"):
+            health["reviewable"] += 1
+        if item.get("withheld"):
+            health["withheld"] += 1
+        if item.get("has_report") or item.get("report_url"):
+            health["with_risk_report"] += 1
+        source = str(item.get("source") or "")
+        if source in ("session", "apply_chat", "funnel") and kind == "policy_application":
+            health["live_apply_sessions"] += 1
+        elif source in ("session", "claims_chat") and kind == "claim":
+            health["live_claims_sessions"] += 1
+        if item.get("sealed") and kind == "policy_application":
+            health["sealed_apply"] += 1
+        if item.get("sealed") and kind == "claim":
+            health["sealed_claims"] += 1
+        if "pointer_without_seal" in (item.get("flags") or []):
+            health["pointers_without_seal"] += 1
+        if kind == "professional_inquiry":
+            health["professional_inquiries"] += 1
+    return {
+        **health,
+        "by_kind": by_kind,
+        "by_status": by_status,
+        "integrity": {
+            "intact": sum(1 for i in items if i.get("integrity_ok") is True),
+            "withheld": health["withheld"],
+            "unsealed_pointers": health["pointers_without_seal"],
+            "unknown": sum(1 for i in items if i.get("integrity_ok") is None),
+        },
+    }
+
+
+def build_process_review_catalog(
+    *,
+    page: int = 1,
+    page_size: int = _CATALOG_PAGE_DEFAULT,
+    kind: Optional[str] = None,
+    q: Optional[str] = None,
+    filter_flag: Optional[str] = None,
+    memory_entries: Optional[Sequence[Mapping[str, Any]]] = None,
+    db_entries: Optional[Sequence[Mapping[str, Any]]] = None,
+    include_inquiries: bool = True,
+) -> Dict[str, Any]:
+    """Read-only roster of every chat staff can open or must chase.
+
+    Merge order (first wins per ``application_id``): live sessions, ledger
+    seals (memory then database), underwriting/claim pointers without a seal,
+    then professional inquiries (separate ids). Never writes a store, never
+    repairs a checksum, never copies database seals into the memory ledger.
+    """
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or _CATALOG_PAGE_DEFAULT), _CATALOG_PAGE_MAX))
+    books = load_books()
+    merged: Dict[str, Dict[str, Any]] = {}
+
+    # 1) Live apply + claims sessions
+    try:
+        from services.chat_application_service import get_chat_application_service
+        funnel = get_chat_application_service().funnel_snapshot()
+        for item in funnel.get("sessions") or []:
+            if not isinstance(item, dict):
+                continue
+            if _is_suspended(item.get("customer_id")):
+                continue
+            app_id = str(item.get("application_id") or "")
+            if not app_id:
+                continue
+            # Need revisions for integrity — pull from live session when present.
+            live = dict(item)
+            try:
+                session = get_chat_application_service()._sessions.get(app_id)
+                if isinstance(session, dict):
+                    live["revisions"] = session.get("revisions") or []
+                    live["contact"] = session.get("contact") or {}
+                    live["submission"] = session.get("submission") or {}
+                    live["revision_head"] = session.get("revision_head")
+            except Exception:
+                pass
+            row = _summary_from_live(live, kind="policy_application", source="session")
+            _attach_book_links(row, books)
+            merged[app_id] = row
+    except Exception as exc:
+        logger.warning("Process review apply catalog failed: %s", type(exc).__name__)
+
+    try:
+        from services.claims_chat_service import get_claims_chat_service
+        for item in get_claims_chat_service().intake_catalog():
+            if not isinstance(item, dict):
+                continue
+            if _is_suspended(item.get("customer_id")):
+                continue
+            app_id = str(item.get("application_id") or "")
+            if not app_id or app_id in merged:
+                continue
+            live = dict(item)
+            try:
+                session = get_claims_chat_service()._sessions.get(app_id)
+                if isinstance(session, dict):
+                    live["revisions"] = session.get("revisions") or []
+                    live["contact"] = session.get("contact") or {}
+                    live["submission"] = session.get("submission") or {}
+                    live["revision_head"] = session.get("revision_head")
+                    live["claim_id"] = session.get("claim_id") or live.get("claim_id")
+            except Exception:
+                pass
+            row = _summary_from_live(live, kind="claim", source="claims_chat")
+            _attach_book_links(row, books)
+            merged[app_id] = row
+    except Exception as exc:
+        logger.warning("Process review claims catalog failed: %s", type(exc).__name__)
+
+    # 2) Seals from memory ledger, then database (DB fills gaps only)
+    memory = list(memory_entries) if memory_entries is not None else memory_ledger_entries()
+    seal_map = _latest_seals_by_id(memory, source="ledger")
+    db_rows = list(db_entries) if db_entries is not None else database_process_seal_entries()
+    for app_id, bundle in _latest_seals_by_id(db_rows, source="database").items():
+        seal_map.setdefault(app_id, bundle)
+
+    for app_id, bundle in seal_map.items():
+        if app_id in merged:
+            # Enrich live row with seal metadata; do not drop the live view.
+            live = merged[app_id]
+            live["sealed"] = True
+            summary = _summary_from_seal(bundle)
+            if summary.get("withheld"):
+                live["withheld"] = True
+                live["integrity_ok"] = False
+                live["flags"] = sorted(set((live.get("flags") or []) + ["withheld"]))
+                live["integrity_reason"] = summary.get("integrity_reason")
+                live["revision_head"] = None
+            else:
+                live["integrity_ok"] = True if live.get("integrity_ok") is not False else False
+            live["source"] = live.get("source") or summary.get("source")
+            _attach_book_links(live, books)
+            continue
+        if _is_suspended((bundle.get("seal") or {}).get("subject", {}).get("customer_id")
+                         if isinstance((bundle.get("seal") or {}).get("subject"), Mapping) else None):
+            continue
+        row = _summary_from_seal(bundle)
+        if _is_suspended(row.get("customer_id")):
+            continue
+        _attach_book_links(row, books)
+        merged[app_id] = row
+
+    # 3) Pointers without seal/session
+    for row in _pointer_rows(books, merged):
+        merged[str(row["application_id"])] = row
+
+    items = list(merged.values())
+    if include_inquiries:
+        items.extend(_inquiry_rows())
+
+    kind_filter = str(kind or "").strip().lower()
+    flag_filter = str(filter_flag or "").strip().lower()
+    query = str(q or "").strip().lower()
+
+    def _match(item: Mapping[str, Any]) -> bool:
+        if kind_filter and kind_filter not in ("all", "*"):
+            if kind_filter in ("policy", "apply", "policy_application"):
+                if item.get("kind") != "policy_application":
+                    return False
+            elif kind_filter in ("claim", "claims"):
+                if item.get("kind") != "claim":
+                    return False
+            elif kind_filter in ("inquiry", "professional", "professional_inquiry"):
+                if item.get("kind") != "professional_inquiry":
+                    return False
+            elif item.get("kind") != kind_filter:
+                return False
+        if flag_filter in ("withheld", "broken"):
+            if not item.get("withheld"):
+                return False
+        elif flag_filter in ("unsealed", "pointer", "pointers_without_seal"):
+            if "pointer_without_seal" not in (item.get("flags") or []):
+                return False
+        elif flag_filter in ("sealed",):
+            if not item.get("sealed"):
+                return False
+        elif flag_filter in ("reviewable", "openable"):
+            if not item.get("reviewable"):
+                return False
+        elif flag_filter in ("report", "reports", "risk"):
+            if not (item.get("has_report") or item.get("report_url")):
+                return False
+        if query:
+            hay = " ".join([
+                str(item.get("application_id") or ""),
+                str(item.get("customer_name") or ""),
+                str(item.get("customer_email") or ""),
+                str(item.get("customer_id") or ""),
+                str(item.get("linked_underwriting_id") or ""),
+                str(item.get("linked_claim_id") or ""),
+                str(item.get("status") or ""),
+            ]).lower()
+            if query not in hay:
+                return False
+        return True
+
+    filtered = [item for item in items if _match(item)]
+    filtered.sort(
+        key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""),
+        reverse=True,
+    )
+    total = len(filtered)
+    start = (page - 1) * page_size
+    page_items = filtered[start:start + page_size]
+    # Strip internal scratch keys before return
+    clean = []
+    for item in page_items:
+        row = {k: v for k, v in item.items() if not str(k).startswith("_")}
+        clean.append(row)
+    health = _catalog_health(filtered)
+    return {
+        "items": clean,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "health": health,
+        "report": {
+            "title": "Chat process review health",
+            "summary": (
+                f"{health['reviewable']} reviewable · "
+                f"{health['integrity']['intact']} intact · "
+                f"{health['withheld']} withheld · "
+                f"{health['pointers_without_seal']} missing seals · "
+                f"{health['with_risk_report']} with risk report"
+            ),
+            "integrity": health["integrity"],
+            "by_kind": health["by_kind"],
+            "by_status": health["by_status"],
+        },
+        "controls": {
+            "kind": kind_filter or "all",
+            "q": query or None,
+            "filter": flag_filter or None,
+        },
+    }
+
+
+def serve_process_review_catalog(session: Optional[Mapping[str, Any]],
+                                 query: Optional[Mapping[str, Any]] = None,
+                                 ) -> Tuple[int, Dict[str, Any]]:
+    """Staff-only catalog endpoint body. Read-only."""
+    role = str((session or {}).get("role") or "").lower()
+    if role not in PROCESS_REVIEW_ROLES:
+        return 403, {"error": "Staff access required"}
+
+    def _qp(name: str, default: Any = None) -> Any:
+        if not query:
+            return default
+        value = query.get(name, default)
+        if isinstance(value, list):
+            return value[0] if value else default
+        return value
+
+    try:
+        page = int(_qp("page", 1) or 1)
+    except (TypeError, ValueError):
+        return 400, {"error": "page must be an integer"}
+    try:
+        page_size = int(_qp("page_size", _CATALOG_PAGE_DEFAULT) or _CATALOG_PAGE_DEFAULT)
+    except (TypeError, ValueError):
+        return 400, {"error": "page_size must be an integer"}
+    include_inquiries = str(_qp("inquiries", "1") or "1").lower() not in ("0", "false", "no")
+    catalog = build_process_review_catalog(
+        page=page,
+        page_size=page_size,
+        kind=_qp("kind"),
+        q=_qp("q"),
+        filter_flag=_qp("filter"),
+        include_inquiries=include_inquiries,
+    )
+    catalog["viewer_role"] = role
+    catalog["secret"] = True
+    return 200, catalog

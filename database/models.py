@@ -10,6 +10,7 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 from datetime import datetime
 import enum
+import hashlib
 import json
 
 Base = declarative_base()
@@ -101,6 +102,10 @@ class Customer(Base):
     identity_source = Column(String(30), nullable=True)      # registration|login_prompt|application|...
     identity_history = Column(Text, nullable=True)           # append-only JSON list of corrections
 
+    # Dual-path overlay: in-memory dict keys that are not columns survive here
+    # so USE_DATABASE=true matches the demo dict shape (U3 financial CI).
+    extra = Column(Text, nullable=True)
+
     __table_args__ = (
         Index('ux_customers_identity', 'nationality', 'national_id_hash', unique=True),
     )
@@ -152,11 +157,138 @@ class Customer(Base):
         if include_auth:
             data['password_hash'] = self.password_hash
             data['password_salt'] = self.password_salt
-        return data
+        return merge_row_extra(data, self.extra, type(self))
     
     def has_portal_access(self) -> bool:
         """Check if customer has portal login configured"""
         return bool(self.password_hash and self.password_salt and self.portal_active)
+
+
+# Issued pricing identity that the cash-flow books read back on every premium.
+# These keys are not columns: they travel together in ``policies.kernel_pin``.
+POLICY_KERNEL_PIN_FIELDS = (
+    'pricing_source',
+    'integrity_hash',
+    'product_id',
+    'tables_version',
+    'config_version',
+    'risk_premium_annual',
+    'mortality_premium_annual',
+    'disability_premium_annual',
+    'savings_premium_annual',
+    'expense_loading_annual',
+    'profit_margin_annual',
+    'savings_rate_used',
+    'savings_formula',
+    'savings_addon',
+    'savings_rate',
+    'allocation_version',
+    'application_channel',
+    'underwriting_loading',
+    'underwriting_fee_annual',
+    'actuarial_annual_premium',
+    'premium_adjustment',
+    'risk_allocation',
+    'savings_allocation',
+    'life_sum_used',
+    'disability_sum_used',
+    'kernel_pin_source',
+    'kernel_pin_restored_at',
+)
+
+
+def _kernel_pin_digest(fields):
+    canonical = json.dumps(fields, sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def policy_kernel_pin_fields(record):
+    """The pin keys a policy record carries. Empty values are not a pin."""
+    if not isinstance(record, dict):
+        return {}
+    return {
+        key: record[key]
+        for key in POLICY_KERNEL_PIN_FIELDS
+        if record.get(key) is not None and record.get(key) != ''
+    }
+
+
+def pack_policy_kernel_pin(fields):
+    """Seal the pin as one JSON document with its SHA-256."""
+    clean = json.loads(json.dumps(policy_kernel_pin_fields(fields), default=str))
+    return json.dumps(
+        {'v': 1, 'fields': clean, 'sha256': _kernel_pin_digest(clean)},
+        sort_keys=True,
+    )
+
+
+def unpack_policy_kernel_pin(raw):
+    """Return ``(fields, intact)``. A pin whose checksum does not match is withheld."""
+    if raw in (None, ''):
+        return {}, True
+    try:
+        document = raw if isinstance(raw, dict) else json.loads(raw)
+        fields = document.get('fields')
+        if not isinstance(fields, dict):
+            return {}, False
+        if _kernel_pin_digest(fields) != str(document.get('sha256') or ''):
+            return {}, False
+        return {key: fields[key] for key in POLICY_KERNEL_PIN_FIELDS if key in fields}, True
+    except Exception:
+        return {}, False
+
+
+_EXTRA_JSON_DICT_KEYS = frozenset({
+    'payment_setup', 'health_wallet', 'billing', 'riders', 'metadata',
+    'additional_data', 'questionnaire_responses', 'data_sources',
+})
+
+
+def orm_relationship_keys(model_class):
+    """SQLAlchemy relationship attribute names on ``model_class`` (never columns)."""
+    try:
+        from sqlalchemy.orm import RelationshipProperty
+        return frozenset(
+            key
+            for key, attr in model_class.__mapper__.attrs.items()
+            if isinstance(attr, RelationshipProperty)
+        )
+    except Exception:
+        return frozenset()
+
+
+def merge_row_extra(record, raw_extra, model_class=None):
+    """Fold the dual-path ``extra`` JSON into a ``to_dict`` record.
+
+    Column and kernel-pin keys already on the record win. A broken extra blob
+    is skipped so a bad overlay never blanks the row. Legacy rows that stored
+    a JSON object as a string inside ``extra`` are coerced back to dicts.
+    Relationship keys (``policies``, ``claims``, …) are never folded back —
+    registration-shaped empty lists must not mask or overwrite real children.
+    """
+    if not record or raw_extra in (None, ''):
+        return record
+    try:
+        extra = raw_extra if isinstance(raw_extra, dict) else json.loads(raw_extra)
+    except Exception:
+        return record
+    if not isinstance(extra, dict):
+        return record
+    skip = {'extra'}
+    if model_class is not None:
+        skip.update(orm_relationship_keys(model_class))
+    for key, value in extra.items():
+        if key in skip:
+            continue
+        if key in _EXTRA_JSON_DICT_KEYS and isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+                if isinstance(parsed, (dict, list)):
+                    value = parsed
+            except Exception:
+                pass
+        record.setdefault(key, value)
+    return record
 
 
 class Policy(Base):
@@ -173,6 +305,9 @@ class Policy(Base):
     status = Column(String(50), default='pending_underwriting')
     underwriting_id = Column(String(50), index=True)
     risk_score = Column(String(20))  # low, medium, high, very_high
+    # U13 multi-entity / binder tenancy — historical rows default to platform.
+    binder_id = Column(String(80), nullable=False, default='PHINS-DEFAULT', index=True)
+    entity_id = Column(String(80), nullable=False, default='PHINS-PLATFORM', index=True)
     start_date = Column(DateTime)
     end_date = Column(DateTime)
     approval_date = Column(DateTime)
@@ -187,6 +322,11 @@ class Policy(Base):
     health_wallet = Column(Text)  # JSON string for health wallet config
     # Attached riders (PhinSafe and later endorsements). JSON object keyed by product id.
     riders = Column(Text)
+    # Issued kernel decomposition (risk, savings add-on, loadings, election),
+    # sealed with its SHA-256. See POLICY_KERNEL_PIN_FIELDS.
+    kernel_pin = Column(Text)
+    # Dual-path overlay for non-column policy keys (adl_level, labels, …).
+    extra = Column(Text, nullable=True)
     
     # Relationships
     customer = relationship("Customer", back_populates="policies")
@@ -206,7 +346,7 @@ class Policy(Base):
             except:
                 return {}
         
-        return {
+        record = {
             'id': self.id,
             'customer_id': self.customer_id,
             'type': self.type,
@@ -217,6 +357,8 @@ class Policy(Base):
             'status': self.status,
             'underwriting_id': self.underwriting_id,
             'risk_score': self.risk_score,
+            'binder_id': self.binder_id or 'PHINS-DEFAULT',
+            'entity_id': self.entity_id or 'PHINS-PLATFORM',
             'start_date': self.start_date.isoformat() if self.start_date else None,
             'end_date': self.end_date.isoformat() if self.end_date else None,
             'approval_date': self.approval_date.isoformat() if self.approval_date else None,
@@ -227,6 +369,12 @@ class Policy(Base):
             'health_wallet': safe_json_loads(self.health_wallet),
             'riders': safe_json_loads(self.riders),
         }
+        pin, intact = unpack_policy_kernel_pin(self.kernel_pin)
+        for key, value in pin.items():
+            record.setdefault(key, value)
+        if not intact:
+            record['kernel_pin_intact'] = False
+        return merge_row_extra(record, self.extra, type(self))
 
 
 class Claim(Base):
@@ -264,6 +412,8 @@ class Claim(Base):
     payment_method = Column(String(50))  # How payment was made
     payment_reference = Column(String(100))  # Payment reference number
     paid_amount = Column(Float)  # Actual amount paid
+    # Dual-path overlay for non-column claim keys.
+    extra = Column(Text, nullable=True)
     
     # Relationships
     policy = relationship("Policy", back_populates="claims")
@@ -272,7 +422,7 @@ class Claim(Base):
     def to_dict(self):
         """Convert model to dictionary"""
         import json as _json
-        return {
+        record = {
             'id': self.id,
             'policy_id': self.policy_id,
             'customer_id': self.customer_id,
@@ -303,6 +453,7 @@ class Claim(Base):
             'payment_reference': self.payment_reference,
             'paid_amount': self.paid_amount
         }
+        return merge_row_extra(record, self.extra, type(self))
 
 
 class UnderwritingApplication(Base):
@@ -374,6 +525,8 @@ class UnderwritingApplication(Base):
     medical_conditions = Column(Text)  # JSON string - array of conditions
     documents = Column(Text)  # JSON string - array of verified documents
     data_sources = Column(Text)  # JSON string - tracking data origins
+    # Dual-path overlay for non-column underwriting keys.
+    extra = Column(Text, nullable=True)
     
     submitted_date = Column(DateTime, default=datetime.utcnow, nullable=False)
     decision_date = Column(DateTime)
@@ -407,7 +560,7 @@ class UnderwritingApplication(Base):
             except:
                 return []
         
-        return {
+        record = {
             'id': self.id,
             'policy_id': self.policy_id,
             'customer_id': self.customer_id,
@@ -464,6 +617,7 @@ class UnderwritingApplication(Base):
             'created_date': self.created_date.isoformat() if self.created_date else None,
             'updated_date': self.updated_date.isoformat() if self.updated_date else None
         }
+        return merge_row_extra(record, self.extra, type(self))
 
 
 class Bill(Base):
@@ -481,16 +635,20 @@ class Bill(Base):
     payment_method = Column(String(50))  # credit_card, debit_card, bank_transfer, check, etc.
     transaction_id = Column(String(100))
     late_fee = Column(Float, default=0.0)
+    # Dual-path overlay for non-column bill keys (amount_due aliases live in to_dict).
+    extra = Column(Text, nullable=True)
     created_date = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_date = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     def to_dict(self):
         """Convert model to dictionary"""
-        return {
+        record = {
             'id': self.id,
             'policy_id': self.policy_id,
             'customer_id': self.customer_id,
             'amount': self.amount,
+            # In-memory bills use amount_due; keep both so dual-path reads match.
+            'amount_due': self.amount,
             'amount_paid': self.amount_paid,
             'status': self.status,
             'due_date': self.due_date.isoformat() if self.due_date else None,
@@ -501,6 +659,7 @@ class Bill(Base):
             'created_date': self.created_date.isoformat() if self.created_date else None,
             'updated_date': self.updated_date.isoformat() if self.updated_date else None
         }
+        return merge_row_extra(record, self.extra, type(self))
 
 
 class User(Base):

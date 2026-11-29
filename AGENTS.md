@@ -8,19 +8,23 @@ override this document.
 
 PHINS is a Python platform built around:
 
-- a large `BaseHTTPRequestHandler` app in `web_portal/server.py` (~65k lines)
+- a large `BaseHTTPRequestHandler` app in `web_portal/server.py` (~69k lines)
 - optional extension routing in `web_portal/api_extensions.py` (~5150 lines)
   and domain-specific API modules (`api_bi_analytics.py`,
   `api_delivery_bidding.py`, `api_agent_ecosystem.py`,
   `api_assessment_center.py`, `api_chat_application.py` (chat-style policy
-  intake / "Phin"), `api_claims_chat.py` (public claims chat), and
-  `api_customer_identity.py` (ID + nationality master))
-- service-layer logic in `services/` (158 top-level modules plus the `automation/`, `customer_agent/`, `jobs/`, `underwriting_bot/`, `pension/` and `risk_reports/` packages)
+  intake / "Phin"), `api_claims_chat.py` (public claims chat),
+  `api_customer_identity.py` (ID + nationality master),
+  `api_admin_ai_bi.py` (Admin AI Mic data desk),
+  `api_admin_desk.py` (admin desk / mailboxes / diary),
+  `api_referral_rewards.py` (referral CAC + professional-role requests), and
+  `api_wallet_withdrawal.py` (health-wallet withdrawal chat + retention desk))
+- service-layer logic in `services/` (165 top-level modules plus the `automation/`, `customer_agent/`, `jobs/`, `underwriting_bot/`, `pension/` and `risk_reports/` packages)
 - database access in `database/`
 - security utilities in `security/`
 - scheduled tasks in `scheduler/`
 - operational scripts in `scripts/`
-- both `tests/test_*.py` (286 files) and root-level `test_*.py` (11 files)
+- both `tests/test_*.py` (296 files) and root-level `test_*.py` (11 files)
 - one generalized job queue (`services/agent_job_queue.py`, table
  `document_processing_jobs`, rows keyed by `subject_type`/`subject_id` and
  `submitted_by`; retries, dead-letter, idempotency keys, handler registry —
@@ -168,18 +172,161 @@ PHINS is a Python platform built around:
  block) and the claim model (`MUTUALLY_EXCLUSIVE` default, `INDEPENDENT`) are
  parameters. Sandbox, simulator, IFRS 17 waterfall and the actuary dashboard
  all reprice through it — never through a parallel path
+- cash-flow integrity (`services/financial_unification_service.py`
+ `resolve_premium_split`, read side `services/premium_flow_reconciliation.py`):
+ kernel risk is filled first and is never credited as savings. Only a savings
+ pin, `savings_addon` (light/balanced/growth), or `savings_rate` is savings;
+ no election means the whole collected premium is risk. Savings destinations
+ stay 30% health wallet / 65% investments / 5% algo. Paid claims stay on the
+ claims book; `POST /api/admin/cashflow/post-claim-transfers` moves an
+ unposted amount from the reserve to the health wallet and does not rewrite
+ the claim or a broken NFT seal. `GET /api/admin/cashflow/monitoring`
+ (admin, accountant, actuary, claims) is the roster on
+ `/cashflow-integrity.html`: standing watch is Asaf Assurance
+ (`CUST-ASAF-001`), Efrat PHINS (`CUST-EFRAT-001`), Asi PHINS
+ (`CUST-ASI-001`), and Shosh PHINS (`CUST-SHOSH-001`), plus anyone else
+ learned from policies, bills, claims, wallets, or NFT seals. Platform ids
+ (`PHINS-CORPORATE`, `SYSTEM`) are not customers. A customer reads only their
+ own picture at `GET /api/customer/premium-picture`. The page is a live
+ dashboard (`data-phins-letterhead="off"`); the return bar stays. A policy
+ is issued with the whole kernel stack pinned (risk, underwriting fee,
+ expense loading, profit, savings), which adds up to the annual premium to
+ the cent. With the database on, those pins are the checksummed
+ `policies.kernel_pin` column (`POLICY_KERNEL_PIN_FIELDS` in
+ `database/models.py`); add a new pin to that tuple or it is dropped on
+ save. A pin whose checksum fails is not applied and is not overwritten.
+ `GET /api/finance/reconcile` reports premium cash by stream
+ (`premium_streams`), counts savings as landed per customer, and lists
+ premium on a policy with no pin under `warnings`. It fails
+ `accounting_book_split_vs_kernel_pins` when the accounting book's risk and
+ savings split differs from the pins now on the policies; the pin restore
+ and `POST /api/finance/repair` re-book that split with a reversal and a
+ new posting (`resplit_accounting_book_premiums`), on the book only.
+ `GET /api/admin/cashflow/kernel-pins` (admin, accountant, actuary) previews
+ and `POST /api/admin/cashflow/restore-kernel-pins` restores a missing pin.
+ The restore reprices the stored application and pins only when exactly one
+ decomposition reproduces the billed premium to the cent; a discount, no
+ match, or two matches is refused and listed. It writes the before/after
+ journal first, does not change a premium, a bill, or a ledger row, and
+ leaves crediting unlanded savings to the claim-transfer repair. The
+ customer dashboard card "Where my premium goes" reads `cash_flow` on the
+ premium picture and writes nothing
+- ADL 3 premium release cost (`services/adl3_release_cost.py`,
+  `GET /api/actuarial/adl3-release-cost` for admin and actuary, the ADL 3
+  Release Cost section of `/actuary-dashboard.html`, `adl3-release-cost.js`):
+  a read-only assumption test. Release cost is the remaining years on the
+  `adl3_disabled_life_expectancy` table at the attained age (`male_years` or
+  `female_years`; `average_years` when the sex is not recorded or the records
+  disagree) times the policy's annual premium, rounded half-up to the cent.
+  `premium_payment_years` (1–110, blank is the whole expectancy) releases
+  only the years a premium is still due, counted from the policy start. The
+  book covers policies in force (`active`, `in_force`, `issued`, `approved`),
+  leaves out suspended accounts, and withholds a policy with no premium, no
+  age, or no table row. Age is the customer's date of birth, else the issue
+  or application age plus full years in force, else the recorded age. The
+  projection uses the active q(x) and i(x) at each attained age with no ADL
+  or demographic multiplier; a missing rate ends that policy's projection.
+  Adjusted risk adds the expected release cost to the pinned
+  `disability_premium_annual` / `risk_premium_annual`, and the release cost to
+  a pinned `disability_sum_used`; a missing pin or a broken seal is not
+  estimated. A customer reads only their own policies at
+  `GET /api/customer/adl3-release-cost` (release cost only), shown on the
+  dashboard card "Premium release cover (actuarial test)". Nothing is
+  written: `post_disability_premium_factor` and every premium, bill, pin,
+  and ledger row stay as they are. Each row and the result carry a SHA-256
+  seal; the table fingerprint is the registry's
+- unified cash flow statement (`services/cashflow_unified_report.py`,
+ `GET /api/admin/cashflow/unified-report`, same four roles, shown on
+ `/cashflow-integrity.html` by `cashflow-unified-report.js`): one read of
+ premiums, claims, customer money, the marketplace, suppliers, agents, and
+ the referral book. It writes nothing. Collected premium is split by the
+ kernel pins on the policy (risk first, then the underwriting fee, expense
+ loading, profit, and the elected savings add-on 30 / 65 / 5). A claim is
+ counted once at the amount the claims book paid; a second line for the same
+ claim on the ledger, wallet, or balance sheet is listed under
+ `claims.repeated_by_book` and fails `claims_counted_once`, and is not added
+ (`claim_cash_books` in `premium_flow_reconciliation.py`). Underwriting
+ surplus is risk premium less those claims. The management fee is an accrual
+ on investments and algo (`management_fee_pct`, default 1%, 0–10) and is not
+ charged. A marketplace bid is the customer price: commission plus supplier
+ payout. Agent commission omits `REF-` rows, which stay on the referral
+ book. `integrity.checks` names every identity that does not tie. Premium
+ on a policy with no kernel pin is held on the risk book, as the writer books
+ it, and is not company income; `kernel_pins_present` still fails for it
+- balance sheet and statement tie (`premium_cash_position` in
+ `financial_unification_service.py`): every premium dollar sits on one
+ balance line — claims reserve (kernel risk, premium with no pin included,
+ less claims paid), operating reserve (underwriting fee, PHINS share of the
+ expense loading, profit), and three held lines (customer savings, carrier
+ share, reinsurance ceding reserve). Own funds plus held equals premium cash
+ less claim cash. `GET /api/admin/balance-sheet` serves the operating
+ reserve restated (stored counter, less the premium rows it took in whole,
+ plus the company's part), `held_for_others`, `total_balance` as own funds,
+ and `net_income` after the held amounts; `premium_position` carries the
+ lines and `stored_operating_reserve` the counter as stored. The GET does
+ not write the stored sheet, and `revenue_breakdown.premium_income` stays
+ the ledger cash. The statement compares itself with those lines under
+ `balance_sheet` and fails `balance_sheet_ties` on a difference (cash totals
+ to the cent, split lines one cent per paid month). Both leave out the same
+ suspended accounts (`is_suspended_account`). The tie-out sheet
+ (`/api/admin/balance-sheet/reconcile`) keeps `net_position` as net cash
+ and adds `own_funds` and `held_for_others` beside it.
+ The same GET carries `accumulated_aum`: credits still in the live health
+ wallet, other than claim postings, split by the written mix on the original
+ application (`health_wallet.written_distribution` or
+ `phins_allocation.distribution` on that application). The current
+ `CUSTOMER_ALLOCATIONS` row is not a source, because a later application
+ replaces it. Create copies a submitted triple onto that
+ health-wallet field and does not replace `phins_allocation`, so approval
+ still reads the protection and savings shares on `CUSTOMER_ALLOCATIONS`.
+ Each percent must be in 0–100 and the three must sum to 100. A missing mix,
+ an invalid mix, and a stored 30/65/5, 15/60/25, or 75/25 template stay
+ unallocated and are named on the row.
+ Retired allocation rows are not added. The block is not added to reserves,
+ income, or Claims Paid, and the GET does not write a ledger row.
+- health wallet withdrawal (`services/wallet_withdrawal_service.py`,
+ `web_portal/api_wallet_withdrawal.py`, `/wallet-withdraw-chat.html`): the
+ Withdraw tile on the customer dashboard opens a chat that starts from the
+ customer record and asks for the amount, the reason, the bank account, an
+ identity document, a portrait cut from it (`services/id_photo_crop.py`,
+ Pillow only; the customer can move the frame), a bank document, and a drawn
+ signature. Filing holds the amount on the wallet (`withdrawal_hold`),
+ anchors the signature through `_legal_doc_sign` (`wallet_withdrawal`,
+ `LGL-<id>`), and mints the wallet NFT `wallet_withdrawal_request` with the
+ document SHA-256; a failed step returns the hold. The document is the
+ letterhead render of that sealed record and is withheld when the seal or a
+ picture checksum does not match. The bank account number is vaulted and
+ shown as its last four; the national ID is the master's reference only. The
+ hold waits `PHINS_WITHDRAWAL_RETENTION_DAYS` (default 3, 0–14). The
+ customer-relations bar on `/customer-management.html`
+ (`withdrawal-retention-bar.js`, `/api/admin/wallet-withdrawals`) lists each
+ flagged customer with the retention methods (call, message, keep / withdraw
+ less / move to savings / use for premiums offers, one extension of up to
+ four days, escalation, note) on a checksummed trail. Only the customer
+ reverses, by cancelling or accepting an offer. Staff do not move the money:
+ admin or accountant release after the window or decline, and a decline
+ returns the hold to the same wallet. Requests persist with the wallet
+ snapshot (`WALLET_WITHDRAWALS`)
 - chat intake (Phin) is a parallel surface to the classic forms.
   Any committed answer on `/apply-chat.html` and `/file-a-claim.html` can be
   edited until filing. Edits are an append-only checksum chain
   (`services/chat_answer_revisions.py`); card numbers and full national IDs
   are not stored. `POST .../edit` needs the resume code (a staff session
-  cannot rewrite the answer). `GET .../process-review` is the staff-only
-  quick and full review (admin, underwriter, claims) of identity, health,
-  billing last4, edit times, and prior files matched by email, name, or
-  identity hash. Filing seals that chain on the ledger
+  cannot rewrite the answer).   `GET .../process-review` is the staff-only
+  review (admin, underwriter, claims) of identity, health, billing last4,
+  edit times, and prior files matched by email, name, or identity hash.
+  `view` (`quick`, `full`, `both`), `sections`, `ask`, and `narrate=1`
+  change only that response. Opening the page does not write the application,
+  the seal, the ledger, the customer master, or the identity vault. A broken
+  answer checksum is withheld and is not repaired. The AI note uses the
+  assessment narrative prompt (provenance, schema check, deterministic
+  fallback) and is dropped when it introduces a figure that is not on the
+  seal. It does not decide underwriting, claims, billing, or rewards.
+  Filing seals the chain on the ledger
   (`chat.process_sealed` / `claims_chat.process_sealed`; the seal sits on
   the ledger row) and refuses a broken chain. After the session is gone the
-  same review is rebuilt from that seal. The page is
+  same review is rebuilt from that seal, including the database row when the
+  in-memory ledger does not have it. The page is
   `/chat-process-review.html`.
   `services/chat_application_service.py` (+ `chat_application_i18n.py`) runs
  the conversational state machine, `web_portal/api_chat_application.py`
@@ -338,7 +485,11 @@ PHINS is a Python platform built around:
  The Go back / Close bar is chrome only (hidden in print and when framed);
  role homes live in `PIPELINE_DOCUMENT_HOMES` and must stay aligned with
  `PHINS_DOCUMENT_HOMES`. Same-origin PDF/Markdown opens in a new tab go
- through `/document-viewer.html` (`phins-doc-open.js`). Do not change
+ through `/document-viewer.html` (`phins-doc-open.js`). Every PHINS
+ wordmark (headers, login, letterheads) is set as `PHINS©` over an
+ "All rights reserved" line tracked to the wordmark width by
+ `phins-brand-mark.js` (loaded by `ui-clarity.js`, inlined into generated
+ documents; `data-phins-mark="off"` opts a subtree out). Do not change
  figures, checksums, or stored records when adding chrome
 
 Runtime defaults are important:
@@ -371,10 +522,27 @@ Preferred file-by-task:
 | Customer identity (ID + nationality) | `services/customer_identity_service.py` (one writer), `web_portal/api_customer_identity.py` |
 | Admin desk (mailboxes, diary, letters, tables, pipeline shares) | `services/admin_desk_service.py`, `services/admin_desk_network.py` (pipeline map, share-to-desk, meeting next move), `services/admin_desk_mail.py`, `web_portal/api_admin_desk.py`, `/admin-desk.html` |
 | Referral CAC / professional roles | `services/referral_reward_service.py`, `web_portal/api_referral_rewards.py`, `database/repositories/referral_reward_repository.py` |
+| Unified cash flow statement | `services/cashflow_unified_report.py`, `services/premium_flow_reconciliation.py` (`claim_cash_books`), `web_portal/static/cashflow-unified-report.js`; tests in `tests/test_cashflow_unified_report.py` |
+| Health wallet withdrawal / retention bar | `services/wallet_withdrawal_service.py`, `services/id_photo_crop.py`, `web_portal/api_wallet_withdrawal.py`, `web_portal/static/wallet-withdraw-chat.{html,js}`, `web_portal/static/withdrawal-retention-bar.js`; tests in `tests/test_wallet_withdrawal.py` |
+| Money Gate / books integrity (U4) | `services/erp/money_gate.py`, `services/jobs/books_integrity_job.py`; wired on withdrawal release, agent commission settle, `POST /api/claims/pay`; env `PHINS_MONEY_GATE`; goldens in `tests/golden/money_gate/`; tests in `tests/test_money_gate.py` |
+| Durable accounting journal (U5) | `services/erp/accounting_journal.py`, `database/accounting_models.py`, `database/repositories/accounting_journal_repository.py`; `AccountingEngine._create_ledger_entry` posts through the journal; boot hydrates journal then ledger reconstruct; env `PHINS_ACCOUNTING_JOURNAL_MODE` (`off`/`dual`/`db`); tests in `tests/test_accounting_journal.py` |
+| Books-tied daily certificate (U6) | `services/erp/books_tied.py`, `services/jobs/books_tied_job.py`; ledger event `finance.books_tied` (`BOOKS-TIED-{utc_day}`); Money Gate freshness on high-value ops; `GET`/`POST /api/admin/cashflow/books-tied`; badge on `/cashflow-integrity.html` (`books-tied-badge.js`); env `PHINS_BOOKS_TIED_REQUIRE`, `PHINS_BOOKS_TIED_MAX_AGE_HOURS`; tests in `tests/test_books_tied_certificate.py` |
+| Agent commission clawback (U7) | `services/agent_ecosystem_service.py` (`apply_clawback`, `clawback_for_policies`, `clawback_coverage`); `services/jobs/commission_clawback_job.py`; Money Gate op `agent_commission.clawback`; `POST /api/admin/agents/commissions/clawback`; integrity AE6 coverage on `GET /api/admin/agents/integrity`; env `PHINS_COMMISSION_CLAWBACK_TICK_SECONDS`; tests in `tests/test_commission_clawback.py` |
+| CoA + period close (U8) | `services/erp/coa.py`, `services/erp/period_close.py`, `services/jobs/period_close_job.py`; natural accounts under Risk/Savings/Reinsurance/Operating; open→soft→hard; hard-closed months refuse GL posts (AE4); `GET`/`POST /api/admin/cashflow/period-close`; badge on `/cashflow-integrity.html` (`period-close-badge.js`); tests in `tests/test_coa.py`, `tests/test_period_close.py` |
+| Remittance + bordereaux (U9) | `services/mga/bordereaux.py`, `services/mga/remittance.py`, `services/jobs/bordereaux_job.py`; sealed binder/period bordereaux from kernel pins + ledger cash (AE5); remittance payable → settle via Money Gate `remittance.settle`; binder default `PHINS-DEFAULT`; never reads `_EXPENSE_WEIGHTS` as cash; `GET`/`POST /api/admin/cashflow/remittance`; badge on `/cashflow-integrity.html` (`remittance-badge.js`); tests in `tests/test_remittance_bordereaux.py` |
+| Trust + RI cession (U10) | `services/mga/trust.py`, `services/mga/cession.py`, `services/jobs/trust_recon_job.py`; trust hold on remittance create / release on settle; Trust Recon flags deficit and never invents cash; treaty cession cash book + `analytical_divergence_report` vs `_EXPENSE_WEIGHTS` (KTD5); `GET /api/admin/cashflow/trust`; badge `trust-badge.js`; tests in `tests/test_trust_cession.py` |
+| Premium tax (U11) | `services/mga/premium_tax.py`; jurisdiction rates; additive accrual on bordereau premium cash; never rewrites billed premium; remittance schedule; `GET /api/admin/cashflow/premium-tax`; tests in `tests/test_premium_tax.py` |
+| Money APIs + UoW (U12) | `web_portal/api_finance.py`, `api_fiduciary.py`, `api_mga.py`; `services/erp/unit_of_work.py`; thin strangler dispatch from `server.py`; tests in `tests/test_money_api_uow.py` |
+| Binder / entity tenancy (U13) | `services/mga/tenancy.py`; `binder_id` / `entity_id` on `database/models.py` Policy (default `PHINS-DEFAULT` / `PHINS-PLATFORM`); single ledger chain; tests in `tests/test_tenant_isolation.py` |
+| Snapshot SLOs + Durability Guard (U14) | incremental shards in `services/ledger_snapshot_store.py`; `AgentJobQueue.slo_report` (pending age + DLQ); `services/jobs/durability_guard_job.py`; tests in `tests/test_ledger_snapshot_slos.py` |
+| ERP/MGA integrity scorecard (58→100) | `services/erp/integrity_scorecard.py`, `scripts/run_erp_integrity_scorecard.py`; plan `docs/plans/2026-11-27-erp-mga-integrity-100.md`; tests in `tests/test_erp_integrity_scorecard.py` |
+| Fiduciary durability (wallets / NFT / BS) | `services/fiduciary/`, `database/fiduciary_models.py`, `database/repositories/fiduciary_repository.py`; tests in `tests/test_fiduciary_store.py` |
 | Customer intro / invitation landing | `web_portal/static/join.html`; films `join_intro_*` on the media Customer relations tab; briefs in `services/solution_video_blueprints.py` (`JOIN_INTRO_OUTLINES`, `JOIN-` campaigns) |
 | Document archive / durability probe | `services/customer_document_vault_service.py`, `services/document_durability_agent.py` |
 | Unified business plan / investor deck (`/business-plan.html`) | `services/business_plan_model.py` (factor register, `compute_plan`, `ROUND_SEED_ILS` / `ROUND_PRE_MONEY_ILS` — the one writer for seed / pre-money; `appraisal.sensitivity` grid), `services/business_plan_document.py` (narrative, placeholders, founder block, HTML/Markdown renderers), `services/business_plan_charts.py` (chart + Gantt specs read from the plan dict; one layout engine → inline SVG for HTML and `?charts=1`, reportlab Drawing for the PDF; Markdown carries `<!-- phins-chart {json} -->` directives plus a data table), `services/business_plan_sources.py` (figure lineage + research registry kept byte-equal with the pitch-dashboard `sourceRegistry`), `services/business_plan_portrait.py` (Pillow-processed founder portrait), `services/investor_deck_video.py` (Part II paragraph scenes; the plan is not written), `web_portal/server.py` (`GET /api/business-plan/model[?charts=1]`, `GET /api/business-plan/founder-portrait`); then `python3 scripts/build_business_plan.py` and `python3 scripts/generate_investor_pdfs.py --only unified-business-plan`; tests in `tests/test_business_plan.py` |
+| ADL 3 premium release cost (hedge test) | `services/adl3_release_cost.py`, `web_portal/server.py` (`build_adl3_release_cost_book`), `web_portal/static/adl3-release-cost.js`; tests in `tests/test_adl3_release_cost.py` |
 | Premium / reserve / simulator pricing | `services/pricing_kernel.py` (sole writer), then `services/actuarial_service.py` and callers; refresh `tests/test_pricing_kernel.py`, `tests/test_actuarial_reserves.py`, `tests/test_ifrs17_waterfall_identities.py` deliberately |
+| Actuarial shadow pricing (dual-run) | `services/pricing_shadow_service.py`; flag `PHINS_PRICING_SHADOW_ENABLED` (default off); fail-open snapshot beside flat billed amounts on `/api/policies/create`; never rewrites billed premium; plan `docs/plans/2026-08-06-actuarial-shadow-pricing-plan.md`; tests in `tests/test_pricing_shadow_service.py`, `tests/test_pricing_shadow_create.py` |
 | Business rule/workflow | `services/`, then the route or engine that calls it |
 | Database/schema/repository | `database/models.py`, `database/manager.py`, `database/repositories/`, `database/config.py` |
 | Billing/accounting behavior | `billing_engine.py`, `accounting_engine.py`, related tests |
@@ -417,6 +585,9 @@ Preferred file-by-task:
 |  |- api_claims_chat.py               # public claims chat (loopback into /api/claims/create)
 |  |- api_customer_identity.py         # ID + nationality master surface
 |  |- api_referral_rewards.py          # referral CAC, accept, professional role, role switch
+|  |- api_wallet_withdrawal.py         # health wallet withdrawal chat + retention desk
+|  |- api_admin_ai_bi.py               # Admin AI Mic data desk (/admin-ai-report.html)
+|  |- api_admin_desk.py                # admin desk / mailboxes / diary / letters / pipeline shares
 |  |- connectors.py
 |  `- static/                           # HTML/JS/CSS dashboards and assets
 |                                        # (includes `static/locales/he.json` Hebrew i18n)
@@ -424,7 +595,7 @@ Preferred file-by-task:
 |- prompts/                             # versioned LLM prompt templates (sha256 provenance)
 |  `- assessment/                       # narrative v1 (free text) + v2 (structured); onboarding/service/termination v1
 |- schemas/                             # JSON schemas for structured LLM output
-|- services/                            # 139 service modules
+|- services/                            # 165 top-level modules + six packages
 |  |- agent_eval.py                     # A6 replay / propose_thresholds / golden sets
 |  |- automation/                       # B2 pure rules: quoting, underwriting_gate, fraud, claims_gate, billing_schedule
 |  |- pricing_kernel.py                 # single writer for premium decomposition (PremiumComponents)
@@ -485,7 +656,7 @@ Preferred file-by-task:
 |- scripts/                             # operational utilities
 |  |- run_agent_eval.py                 # golden sets + decision replay CLI
 |  `- entrypoint.sh                     # container dispatcher (serve/cron/worker/db-init)
-|- tests/                               # 286 test files
+|- tests/                               # 296 test files
 |  `- golden/<agent>/*.json             # frozen agent outputs ({name, input, expected})
 |- docs/
 |  |- platform_data_architecture.md
@@ -585,9 +756,13 @@ When changing or adding an API endpoint:
    `web_portal/api_delivery_bidding.py`, `web_portal/api_agent_ecosystem.py`,
    `web_portal/api_assessment_center.py`,
    `web_portal/api_chat_application.py` (Phin policy intake),
-   `web_portal/api_claims_chat.py` (public claims chat), or
-   `web_portal/api_customer_identity.py` (ID + nationality), or
-   `web_portal/api_referral_rewards.py` (referral CAC and professional roles).
+   `web_portal/api_claims_chat.py` (public claims chat),
+   `web_portal/api_customer_identity.py` (ID + nationality),
+   `web_portal/api_referral_rewards.py` (referral CAC and professional roles),
+   `web_portal/api_admin_ai_bi.py` (Admin AI Mic data desk),
+   `web_portal/api_admin_desk.py` (admin desk / mailboxes / diary), or
+   `web_portal/api_wallet_withdrawal.py` (health-wallet withdrawal chat and
+   retention desk).
 3. Verify the extension is actually wired; `server.py` imports extension
    dispatchers conditionally and can run without them.
 4. Reuse service-layer logic from `services/` instead of embedding new business
@@ -682,14 +857,57 @@ Environment variables commonly used:
 
 - **Database:** `USE_DATABASE`, `DATABASE_URL`, `DATABASE_PUBLIC_URL`,
   `USE_SQLITE`, `SQLITE_PATH`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
-  `DB_PASSWORD`
+  `DB_PASSWORD`, `PHINS_REQUIRE_DATABASE` (defaults **on** in real
+  production via `security/boot_integrity.py` — entrypoint does not
+  export it; unrecognized values fail closed; explicit `false` is the
+  escape hatch; `PHINS_TEST_MODE` and Railway PR previews stay soft;
+  refuse runs in `run_server` / auto-pay CLI / bi-snapshot, not at
+  import, so empty in-memory books are never served or charged as prod)
 - **Server:** `PORT`, `HOST`, `BASE_URL`, `PHINS_ENVIRONMENT`,
   `POPULATE_DEMO_DATA`
 - **Test:** `PHINS_TEST_MODE`, `TEST_BASE_URL`, `TEST_PORT`,
   `PHINS_ACTUARIAL_STATE_PATH`, `PHINS_INVITATION_CODES_PATH`,
   `PHINS_BI_SNAPSHOT_DIR`
 - **Ledger:** `ENABLE_LEDGER_PERSISTENCE`, `LEDGER_PERSISTENCE_VERBOSE`,
-  `LEDGER_PERSISTENCE_LOG_INTERVAL`, `PHINS_LEDGER_DB_AUTOREPAIR`
+  `LEDGER_PERSISTENCE_LOG_INTERVAL`, `PHINS_LEDGER_DB_AUTOREPAIR`,
+  `LEDGER_PERSISTENCE_FILE`, `PHINS_LEDGER_SNAPSHOT_DB_INTERVAL` (default 60),
+  `PHINS_LEDGER_SNAPSHOT_DB_MAX_BYTES` (default 64 MiB),
+  `PHINS_FIDUCIARY_MODE` (`off` / `dual` default when DB is up / `db`).
+  With the database on, health wallets, wallet withdrawals, NFT ledger
+  rows, investment accounts and the PHINS balance-sheet counters are
+  sealed into fiduciary tables (`database/fiduciary_models.py`,
+  `services/fiduciary/`); dual mode writes tables on every
+  `save_ledger_data` and hydrates gaps on boot; `db` omits those keys
+  from the JSON / agent_artifacts snapshot and treats a failed table
+  flush as a durability failure on `save_ledger_data`. Fiduciary flush
+  follows the same dirty gate as the ledger file — a clean periodic
+  tick does not republish process-local dicts over shared Postgres.
+  A checksum mismatch withholds the row and never overwrites it.
+  Migration from a snapshot is journal-first on the platform ledger
+  (`fiduciary.tables_migrated`) and inserts only missing record ids
+  (plus an empty balance-sheet row) so a half-finished boot can resume.
+  The image creates `/data`, so `phins_ledger_data.json` (algo balances,
+  policy documents, and fiduciary keys while dual) is lost on redeploy
+  unless a volume is mounted there; HTTP serve **refuses to start** in
+  real production when the resolved path is under the process tempdir
+  (checked in `run_server`, not at import, so cron/worker/bi-snapshot
+  stay alive; `PHINS_ALLOW_EPHEMERAL_LEDGER=true` is the explicit escape
+  hatch) and still warns when `/data` exists but is not a mount point.
+  With the database on, the server (never a one-shot command) also keeps
+  that snapshot as one checksummed `agent_artifacts` row
+  (`services/ledger_snapshot_store.py`, id `platform-ledger-snapshot`;
+  DB-authoritative stores such as the platform ledger, media, and — when
+  `PHINS_FIDUCIARY_MODE=db` — the fiduciary tables are left out) and
+  restores it when the file is missing, unreadable, or saved earlier
+  than the copy. A checksum mismatch, unknown
+  format, or failed read is not applied and blocks writes for that process,
+  so the row is never overwritten with a fresh state; a snapshot that was
+  only partly applied at boot blocks them too. A snapshot over the cap is
+  not written and leaves the marker row `platform-ledger-snapshot-stale`:
+  a later boot does not apply or overwrite a marked copy unless it restored
+  a whole file that is not older. The marker names the copy it was set
+  against, so one left behind after a newer copy is ignored. `/api/health` `persistence` shows
+  `file_on_volume` and the copy's state
 - **Media:** `MEDIA_PROVIDER_WEBHOOK_SECRET`, `DEFAULT_MEDIA_SUBTITLE_PROVIDER`,
  `DEFAULT_MEDIA_VIDEO_PROVIDER`, `PHINS_MEDIA_INLINE_MAX_BYTES`,
  `PHINS_MAX_MEDIA_UPLOAD_SIZE` (0 = no HTTP cap),
@@ -732,6 +950,33 @@ Environment variables commonly used:
  **Staff · Share links** list (English and Hebrew). NDA stays optional.
  The published rate table stays public. A share of either language opens
  the other through the page's language switch.
+- **Legal & Funding Center link (legal advisers):**
+  `/corporate-legal-dashboard.html` is confidential. A share minted for it
+  (pitch-dashboard **Staff · Share links**, label = the adviser or firm,
+  required) opens the hub and the fifteen `/legal/*.html` pages it lists
+  (`LEGAL_CENTER_DOCUMENTS`, kept equal to the hub's cards) as a reading
+  copy. The cover is one-way (`confidential_access.share_covers`): a share
+  minted for one `/legal/` page still opens only that page. The server marks
+  the page `data-phins-share-view="legal-center"` and removes
+  `data-phins-staff-only` elements (`legal_center_share_html`; a staff link
+  that survives, or a staff-only element it cannot remove whole, closes the
+  page). Only a link that opens the hub is marked
+  `data-phins-share-home`; a reader holding one instrument is not linked or
+  returned to the hub. `legal-docs.js` then shows no signing
+  controls, and `/api/legal-docs/{sign,verify,registry}`, downloads, and
+  every other confidential page stay closed to that link. The link is not a
+  session and adds nothing outside that scope. The NBA Law request for
+  legal services (`investor-docs/nba-law-legal-services-request-22nov2026`)
+  has an English and a Hebrew edition (`.he.md`, right-to-left PDF); each
+  HTML edition is its own share and the PDF and Markdown stay staff-only.
+- **Hebrew PDFs (`scripts/generate_investor_pdfs.py`):** a right-to-left
+  line is wrapped by the script and then reordered, so it must fit the
+  width reportlab lays it in (`_rtl_width_for` allows for the frame's
+  padding). A line that does not fit is wrapped again in visual order and
+  its first words drop to the next row. In Hebrew copy, do not follow a
+  Latin word with a number or a closing bracket (`(NBA Law) · 22 …`): the
+  number joins the Latin run. `tests/test_nba_law_legal_services_request.py`
+  checks both for that document.
 - **Business-plan open links (NDA, protected view, saved factors):**
  `/business-plan.html`, `/business-plan.he.html` and `/api/business-plan/*`
  are one confidential share scope (`confidential_access.share_scope_root`);
@@ -819,7 +1064,15 @@ Environment variables commonly used:
   A browser that is handed the shell continues to the unlock page. The
   title is a known name or the name of a file that exists; an unknown path
   stays `PHINS`. `robots.txt` allows `/link-preview.png` and
-  `/link-preview/`.
+  `/link-preview/`. The pitch-dashboard **Staff · Share links** card shows
+  that card as the banner of a new link, and the new link and each
+  address-book row have **Copy link with banner** (rich text for email:
+  the card image and the link, never the password). The card address is
+  built in the page as `/link-preview` + path + `.png`, the same as
+  `image_path_for`. The Legal & Funding Center hub carries the letterhead
+  banner (`.lc-banner`): its gradient and gold rule are the ones in
+  `phins-document.css`, and the gradient stops are the card's palette
+  (`tests/test_document_branding.py`).
 - **Video agents (B8):** `REPLICATE_API_TOKEN` enables Replicate beside
  Gemini and Kling (Growth Agent and Video Agents). Optional
  `REPLICATE_VIDEO_MODELS` (comma-separated `owner/name`) and
@@ -964,6 +1217,42 @@ Environment variables commonly used:
  `PHINS_CUSTOMER_MESSAGING_CONSENT_ENFORCED` (default on; off skips only the
  consent check for relational copy — an explicit opt-out and the cap still
  apply)
+- **Wallet withdrawal:** `PHINS_WITHDRAWAL_RETENTION_DAYS` (days a filed
+  health wallet withdrawal is held for customer relations before payout,
+  default 3, range 0–14)
+- **Money Gate (U4):** `PHINS_MONEY_GATE` (`1`/`0`; default on outside
+  `PHINS_TEST_MODE`). Withdrawal release, agent commission settle, and
+  `POST /api/claims/pay` refuse with 409 `{error, failed_checks[]}` when
+  critical unified/reconcile checks are red. Admin break-glass needs a
+  reason and a forensic `finance.money_gate_break_glass` ledger event first
+- **Accounting journal (U5):** `PHINS_ACCOUNTING_JOURNAL_MODE`
+  (`off` / `dual` default when DB is up / `db`). Every
+  `AccountingEngine` ledger post inserts a sealed
+  `accounting_journal_entries` row keyed by bill (+ optional `ledger_tx`)
+  with a `:gN` suffix after each reverse so resplit can rebook; allocation
+  ids are content-addressed (engine + cash subject + generation). Sealed
+  payloads omit process-local fields (`entry_no`, running `balance`,
+  timestamps). `post_allocation` rolls back `POSTED` when the journal
+  refuses mid-post. Boot hydrates the journal before ledger-cash
+  reconstruct. `db` mode refuses the memory post when the durable write
+  fails; dual still fails closed on idempotency/checksum clashes
+  (transient `journal_unavailable` only keeps the memory post)
+- **Books-tied certificate (U6):** once per UTC day after Money Gate
+  critical checks are green, append sealed `finance.books_tied`
+  (`BOOKS-TIED-{day}`) via `services/erp/books_tied.py`. Serve boot always
+  issues today's cert (when green) and arms an in-process daily timer
+  (`start_inprocess_daily_clock`); when the agent queue is on,
+  `ensure_daily_clock` also enqueues the durable `books_tied_daily` row.
+  Evidence only — never rewrites books. `PHINS_BOOKS_TIED_REQUIRE`
+  (default on outside `PHINS_TEST_MODE`) folds cert freshness into
+  high-value authorize (`wallet_withdrawal.release`,
+  `agent_commission.settle`, `claim_payout`); a freshness-check crash
+  fails closed like a missing cert. Prefer today's seal; a prior-day
+  seal still counts within `PHINS_BOOKS_TIED_MAX_AGE_HOURS` (default 36)
+  so the UTC midnight→clock gap does not refuse payouts. A failed daily
+  issue retries after `PHINS_BOOKS_TIED_RETRY_SECONDS` (default 300).
+  Accountant badge: `GET`/`POST /api/admin/cashflow/books-tied` on
+  `/cashflow-integrity.html`
 - **Delivery bidding (B11):** `PHINS_DELIVERY_SLA_TICK_SECONDS` (SLA clock
  interval for closing elapsed bidding windows, default 60)
 - **Admin desk:** an admin saves a mailbox password once on
@@ -1022,6 +1311,15 @@ Environment variables commonly used:
   `PHINS_TRADING_GLOBAL_DAILY_LOSS_PCT` (default `0.05` of portfolio),
   `PHINS_TRADING_GLOBAL_DAILY_LOSS_ABS` (currency amount, `0` = off);
   runtime halt/resume/promote via `/api/terminal/autopilot/{halt,resume,promote}`
+- **Trading terminal access:** `TERMINAL_ACCESS_KEY` (legacy
+  `INVESTMENT_AI_ACCESS_KEY`) opens the `/api/terminal/*` read routes, the
+  backtest, and the AutoPilot halt. Every POST that sends an order or a
+  money instruction to the broker, creates, runs or controls a bot, lifts a
+  halt, or promotes a strategy version is in `ADMIN_SESSION_POST_ROUTES`
+  (`services/terminal_access_service.py`) and needs an admin session as
+  well; it is refused (401 no session, 403 not admin) before the key is
+  read. Add a new order route to that set
+  (`tests/test_autopilot_safety_routes.py` compares it with the handlers)
 - **Regulation viewer:** username `regulator`, role `regulator`. Demo
   password `regulator123` works until `PHINS_REGULATOR_PASSWORD` is set or
   the password is changed in the regulation view. `GET /api/regulator/outline`
@@ -1105,13 +1403,33 @@ python3 scripts/run_agent_eval.py golden            # agent golden sets (CI gate
 python3 scripts/run_agent_eval.py golden --update   # deliberate fixture refresh; review the diff
 python3 scripts/run_agent_eval.py replay ai_automation_controller --decisions log.json
 python3 scripts/build_business_plan.py --check   # unified business plan HTML/Markdown up to date?
+
+# U3 DB financial CI (Postgres in GitHub Actions; SQLite locally is an OK proxy)
+USE_DATABASE=true USE_SQLITE=true PHINS_FIDUCIARY_MODE=dual pytest \
+  tests/test_financial_unification.py tests/test_cashflow_unified_report.py \
+  tests/test_balance_sheet_integrity.py tests/test_money_flow_integrity.py \
+  tests/test_wallet_withdrawal.py \
+  tests/test_accounting_engine.py tests/test_premium_flow_reconciliation.py -q
 ```
 
 Important test harness facts:
 
+- **DB financial CI (U3):** `.github/workflows/db_financial_ci.yml` runs the
+  money suites above with `USE_DATABASE=true` against a Postgres service and
+  `PHINS_FIDUCIARY_MODE=dual` (installs `requirements-dev.txt` so pytest is
+  present). Root pytest still defaults to in-memory; both paths must stay
+  green. `DatabaseDict` fills required create defaults only under
+  `PHINS_TEST_MODE`, seeds missing FK parents in that mode so Postgres
+  matches in-memory fixture order, seals non-column keys in `extra` (also
+  listed in `_UPGRADE_NEW_COLUMNS`), write-throughs `store[id][k]=v` (and
+  one nested dict level; rolls nested+parent proxies back if persist
+  fails), and fails closed when a create cannot land. Fiduciary unit
+  tests stay in `tests/test_fiduciary_store.py` (U2), not this job.
 - **Root `conftest.py`** starts an embedded `ThreadingHTTPServer` on
   `127.0.0.1` with `PortalHandler`; sets env defaults
-  (`USE_DATABASE=false`, `USE_SQLITE=true`, `PHINS_TEST_MODE=true`)
+  (`USE_DATABASE=false`, `USE_SQLITE=true`, `PHINS_TEST_MODE=true`). Under
+  `USE_DATABASE=true` it also clears `DatabaseDict` portal stores between
+  tests (claims/billing before policies/customers) so fixed ids do not collide.
 - Port selection: honors a `TEST_PORT` env override, prefers `8000`, and
   falls back to a free kernel-assigned port if `8000` is busy; the bound
   port is published via `TEST_PORT` and `TEST_BASE_URL`, so tests should
@@ -1154,7 +1472,7 @@ Important test harness facts:
   change re-renders them (the page fetches `?charts=1` and swaps the SVG).
   `RESEARCH_SOURCES` must stay identical to the pitch-dashboard
   `sourceRegistry`; the test parses both
-- 286 test files under `tests/`, 11 root-level `test_*.py` files
+- 296 test files under `tests/`, 11 root-level `test_*.py` files
 
 Docs-only changes usually do not need tests, but they do require verifying that
 referenced files, commands, paths, and ports still exist.
@@ -1207,6 +1525,11 @@ referenced files, commands, paths, and ports still exist.
   (`/internal/` investor plans, `/legal/` corporate instruments) goes through
   `security/confidential_access.py`; add new confidential paths there (or via
   `PHINS_CONFIDENTIAL_PATHS`) rather than relying on an obscure filename.
+  The gate reads a path the way the file is named
+  (`normalize_request_path`: a trailing slash, a repeated slash and dot
+  segments are resolved first), and the static handler serves a confidential
+  file only at its own URL, so another spelling is refused (401 or 404). Keep
+  any new path check on `normalize_request_path`, never on the raw path.
 - Never return a live OTP to a caller. `PHINS_EXPOSE_DEMO_OTP` is a
   non-production aid and is refused in production; route any new OTP surface
   through `_demo_otp_exposure_allowed()`.
@@ -1241,7 +1564,10 @@ referenced files, commands, paths, and ports still exist.
   Assessments, reports, billing, documents, and claims review stay shared;
   row scope is still the caller's own customer id unless the role is
   operational staff. `/api/access/surface` is what the injected
-  `ui-clarity.js` consults before it renders a dashboard.
+  `ui-clarity.js` consults before it renders a dashboard. The one exception
+  is `/trading-terminal.html` (`ADMIN_OPEN_CUSTOMER_PAGES`): it trades the
+  platform's broker account and its order routes need an admin session, so
+  admin opens it too. Other staff roles do not.
 - A customer's personal ID number has exactly one writer:
   `services/customer_identity_service.py` (`set_identity` /
   `reconcile_pipeline_identity`). Records, responses, audit rows and ledger
@@ -1277,4 +1603,4 @@ If you update this file again:
 
 ---
 
-Last updated: October 28, 2026
+Last updated: November 25, 2026

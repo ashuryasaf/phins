@@ -46,16 +46,33 @@ import json
 import os
 import secrets
 import uuid
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass, field, asdict
 from enum import Enum
+from html import escape as html_escape
+import logging
 import random
 
 from services.delivery_provider_connectors import (
     create_delivery_provider_connector,
     DeliveryProviderConnectorError,
+)
+
+logger = logging.getLogger(__name__)
+
+# Customer-facing settlement QR / email links always resolve to the live site.
+# Deploy hosts (Railway, Render, …) are common BASE_URL values and must not
+# appear in a customer QR or the "Approve or dispute" email.
+_PUBLIC_SETTLEMENT_ORIGIN = "https://www.phins.ai"
+_PUBLIC_SETTLEMENT_HOSTS = frozenset({"phins.ai", "www.phins.ai"})
+_BLOCKED_SETTLEMENT_HOST_SUFFIXES = (
+    ".railway.app",
+    ".onrender.com",
+    ".herokuapp.com",
+    ".vercel.app",
+    ".netlify.app",
 )
 
 
@@ -197,10 +214,18 @@ class FeeSchedule:
             ]
     
     def calculate_commission(self, amount: float, supplier_type: str, 
-                           monthly_volume: float = 0, promo_code: str = None) -> Dict:
-        """Calculate commission for a transaction"""
-        # Base rate from category
-        base_rate = self.category_adjustments.get(supplier_type, self.base_commission_pct)
+                           monthly_volume: float = 0, promo_code: str = None,
+                           rate_override: Optional[float] = None) -> Dict:
+        """Calculate commission for a transaction.
+
+        ``rate_override`` is a locked supplier percent (e.g. 8.0 for 8%). When
+        set it replaces the category base rate before volume/promo discounts.
+        """
+        # Base rate from category (or the supplier's locked percent).
+        if rate_override is not None:
+            base_rate = max(0.0, float(rate_override))
+        else:
+            base_rate = self.category_adjustments.get(supplier_type, self.base_commission_pct)
         
         # Apply volume discount
         volume_discount = 0
@@ -220,18 +245,25 @@ class FeeSchedule:
         # Calculate final rate
         effective_rate = max(base_rate - volume_discount - promo_discount, 0)
         effective_rate = min(effective_rate, self.maximum_fee_pct)
-        
-        commission = amount * (effective_rate / 100)
-        commission = max(commission, self.minimum_fee)
-        
+
+        # Commission is charged against the supplier bid. It is never
+        # added on top of that bid, and it cannot exceed the bid.
+        gross = round(max(float(amount or 0.0), 0.0), 2)
+        if gross <= 0:
+            commission = 0.0
+        else:
+            commission = gross * (effective_rate / 100.0)
+            commission = max(commission, self.minimum_fee)
+            commission = min(round(commission, 2), gross)
+
         return {
-            "amount": amount,
+            "amount": gross,
             "base_rate_pct": base_rate,
             "volume_discount_pct": volume_discount,
             "promo_discount_pct": promo_discount,
             "effective_rate_pct": effective_rate,
             "commission": round(commission, 2),
-            "supplier_payout": round(amount - commission, 2)
+            "supplier_payout": round(gross - commission, 2)
         }
     
     def to_dict(self) -> Dict:
@@ -486,11 +518,51 @@ class SupplyChainEcosystemService:
         return f"https://api.qrserver.com/v1/create-qr-code/?size=220x220&data={quote(payload, safe='')}"
 
     @staticmethod
-    def _get_public_base_url() -> str:
-        """Resolve the externally reachable PHINS base URL used in QR flows."""
-        return str(
-            os.environ.get("BASE_URL", "https://phins-portal-production.up.railway.app")
-        ).strip().rstrip("/")
+    def _safe_public_origin(value: str) -> str:
+        """Scheme + host for settlement links. Deploy PaaS hosts are refused."""
+        text = str(value or "").strip()
+        if not text or any(ch in text for ch in ("\r", "\n", " ")):
+            return ""
+        if "://" not in text:
+            text = "https://" + text
+        parts = urlsplit(text)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return ""
+        if parts.username or parts.password:
+            return ""
+        host = str(parts.hostname or "").lower().rstrip(".")
+        if not host:
+            return ""
+        if host.endswith(_BLOCKED_SETTLEMENT_HOST_SUFFIXES) or "railway" in host:
+            return ""
+        if host in _PUBLIC_SETTLEMENT_HOSTS:
+            # Keep the canonical customer site; drop any custom port.
+            return f"https://{host}"
+        # Embedded pytest / local smoke only.
+        if host in {"localhost", "127.0.0.1"} or host.endswith(".local"):
+            port = f":{parts.port}" if parts.port else ""
+            return f"{parts.scheme}://{host}{port}"
+        return ""
+
+    @classmethod
+    def _get_public_base_url(cls) -> str:
+        """Customer-facing origin for settlement QR codes and approval emails.
+
+        Prefers ``BASE_URL`` / ``WEBHOOK_BASE_URL`` only when the host is a
+        phins.ai name (or localhost under test). Railway and other deploy
+        hosts are never emitted — fall back to ``https://www.phins.ai``.
+        """
+        for key in ("BASE_URL", "WEBHOOK_BASE_URL"):
+            origin = cls._safe_public_origin(os.environ.get(key, ""))
+            if origin:
+                return origin
+        if str(os.environ.get("PHINS_TEST_MODE", "")).strip().lower() in (
+            "1", "true", "yes", "y",
+        ):
+            origin = cls._safe_public_origin(os.environ.get("TEST_BASE_URL", ""))
+            if origin:
+                return origin
+        return _PUBLIC_SETTLEMENT_ORIGIN
 
     @classmethod
     def _build_settlement_approval_url(cls, order_id: str, qr_token: str) -> str:
@@ -505,12 +577,18 @@ class SupplyChainEcosystemService:
         provided = self._safe_text(token)
         if not provided:
             return False
-        artifacts = self._ensure_settlement_artifacts(order)
+        # Do not mint on validate — recover from stored URL, then compare.
+        # Also accept a full prior approval URL by extracting its token=.
+        artifacts = self._ensure_settlement_artifacts(order, mint=False)
+        provided_token = self._token_from_approval_url(provided) or provided
         return provided in {
             artifacts["settlement_qr_token"],
             artifacts["settlement_code"],
             artifacts["settlement_qr_data"],
             artifacts["settlement_approval_url"],
+        } or provided_token in {
+            artifacts["settlement_qr_token"],
+            artifacts["settlement_code"],
         }
 
     def _remove_pending_settlement_entry(self, supplier_id: Optional[str], order_id: str) -> None:
@@ -659,6 +737,8 @@ class SupplyChainEcosystemService:
 
     def _build_settlement_snapshot(self, order: Dict[str, Any]) -> Dict[str, Any]:
         """Expose a safe settlement-centric view of an order."""
+        # Read path: rewrite origin when a token is recoverable; never mint.
+        artifacts = self._ensure_settlement_artifacts(order, mint=False)
         supplier = self.suppliers.get(order.get("supplier_id"), {}) if isinstance(order.get("supplier_id"), str) else {}
         settlement_request = order.get("settlement_request") if isinstance(order.get("settlement_request"), dict) else {}
         customer_approval = order.get("customer_approval") if isinstance(order.get("customer_approval"), dict) else {}
@@ -678,9 +758,9 @@ class SupplyChainEcosystemService:
             "settlement_phase": order.get("settlement_phase"),
             "amount": round(float(order.get("total_amount", 0) or 0), 2),
             "supplier_payout": round(float(order.get("supplier_payout", 0) or 0), 2),
-            "settlement_code": order.get("settlement_code"),
-            "settlement_qr_image_url": order.get("settlement_qr_image_url"),
-            "settlement_approval_url": order.get("settlement_approval_url"),
+            "settlement_code": artifacts["settlement_code"],
+            "settlement_qr_image_url": artifacts["settlement_qr_image_url"],
+            "settlement_approval_url": artifacts["settlement_approval_url"],
             "settlement_request": settlement_request,
             "customer_approval": customer_approval,
             "delivery_validation": delivery_validation,
@@ -690,10 +770,68 @@ class SupplyChainEcosystemService:
             "updated_date": order.get("updated_date"),
         }
 
-    def _ensure_settlement_artifacts(self, order: Dict[str, Any]) -> Dict[str, str]:
-        """Ensure an order has a stable settlement code and QR assets."""
+    def _token_from_approval_url(self, value: Any) -> str:
+        """Recover a settlement token from a stored approval URL query string."""
+        text = self._safe_text(value)
+        if not text or "token=" not in text:
+            return ""
+        try:
+            query = urlsplit(text).query
+            if not query and "?" in text:
+                query = text.split("?", 1)[1].split("#", 1)[0]
+            recovered = parse_qs(query).get("token") or []
+            if recovered:
+                return self._safe_text(recovered[0])
+        except Exception:
+            return ""
+        return ""
+
+    def _recover_settlement_token(self, order: Dict[str, Any]) -> str:
+        """Prefer the stored token; else recover it from a prior approval URL."""
+        token = self._safe_text(order.get("settlement_qr_token"))
+        if token:
+            return token
+        for key in ("settlement_approval_url", "settlement_qr_data"):
+            recovered = self._token_from_approval_url(order.get(key))
+            if recovered:
+                return recovered
+        settlement_request = order.get("settlement_request")
+        if isinstance(settlement_request, dict):
+            for key in ("settlement_approval_url", "settlement_qr_data", "settlement_qr_token"):
+                if key == "settlement_qr_token":
+                    recovered = self._safe_text(settlement_request.get(key))
+                else:
+                    recovered = self._token_from_approval_url(settlement_request.get(key))
+                if recovered:
+                    return recovered
+        return ""
+
+    def _ensure_settlement_artifacts(
+        self,
+        order: Dict[str, Any],
+        *,
+        mint: bool = True,
+    ) -> Dict[str, str]:
+        """Ensure an order has a stable settlement code and QR assets.
+
+        Token and code stay stable once minted. The approval URL and QR image
+        are always rebuilt from the current public origin so a prior Railway
+        (or other deploy-host) link is rewritten to ``phins.ai`` on the next
+        read, request, or Show QR share. Dashboard reads pass ``mint=False``
+        so a code-only row never receives a brand-new token on list.
+        """
         order_id = str(order.get("id") or "").strip()
-        qr_token = self._safe_text(order.get("settlement_qr_token")) or secrets.token_urlsafe(10)
+        qr_token = self._recover_settlement_token(order)
+        if not qr_token:
+            if not mint:
+                return {
+                    "settlement_qr_token": "",
+                    "settlement_code": self._safe_text(order.get("settlement_code")),
+                    "settlement_qr_data": self._safe_text(order.get("settlement_qr_data")),
+                    "settlement_qr_image_url": self._safe_text(order.get("settlement_qr_image_url")),
+                    "settlement_approval_url": self._safe_text(order.get("settlement_approval_url")),
+                }
+            qr_token = secrets.token_urlsafe(10)
         settlement_code = self._safe_text(order.get("settlement_code")) or f"SET-{qr_token[:8].upper()}"
         approval_url = self._build_settlement_approval_url(order_id, qr_token)
         qr_image_url = self._build_settlement_qr_image_url(approval_url)
@@ -704,6 +842,13 @@ class SupplyChainEcosystemService:
         order["settlement_qr_image_url"] = qr_image_url
         order["settlement_approval_url"] = approval_url
 
+        settlement_request = order.get("settlement_request")
+        if isinstance(settlement_request, dict):
+            settlement_request["settlement_code"] = settlement_code
+            settlement_request["settlement_qr_data"] = approval_url
+            settlement_request["settlement_qr_image_url"] = qr_image_url
+            settlement_request["settlement_approval_url"] = approval_url
+
         return {
             "settlement_qr_token": qr_token,
             "settlement_code": settlement_code,
@@ -711,6 +856,510 @@ class SupplyChainEcosystemService:
             "settlement_qr_image_url": qr_image_url,
             "settlement_approval_url": approval_url,
         }
+
+    @staticmethod
+    def _resolve_customer_contact(customer_id: str) -> Tuple[str, str]:
+        """Resolve the customer's email and display name from the portal book."""
+        cid = str(customer_id or "").strip()
+        if not cid:
+            return "", ""
+        try:
+            from web_portal import server as portal
+            customer = getattr(portal, "CUSTOMERS", {}).get(cid) or {}
+        except Exception:
+            customer = {}
+        if not isinstance(customer, dict):
+            customer = {}
+        email = str(customer.get("email") or "").strip()
+        name = str(
+            customer.get("name")
+            or customer.get("full_name")
+            or customer.get("display_name")
+            or "PHINS Customer"
+        ).strip()
+        return email, name
+
+    def _settlement_email_already_sent(
+        self,
+        order: Dict[str, Any],
+        approval_url: str,
+    ) -> bool:
+        """True when a successful send already covered this approval link.
+
+        Matches the full URL or the same ``token`` after a host rewrite
+        (Railway → phins.ai), so Show QR does not re-mail the customer.
+        """
+        target = self._safe_text(approval_url)
+        if not target:
+            return False
+        target_token = self._token_from_approval_url(target)
+        log = order.get("settlement_email_log")
+        if not isinstance(log, list):
+            return False
+        for row in log:
+            if not isinstance(row, dict) or not row.get("sent"):
+                continue
+            prior = self._safe_text(row.get("approval_url"))
+            if prior == target:
+                return True
+            if target_token and self._token_from_approval_url(prior) == target_token:
+                return True
+        return False
+
+    def _email_customer_settlement_approval(
+        self,
+        order: Dict[str, Any],
+        *,
+        artifacts: Dict[str, str],
+        actor: str = "supplier",
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Email the customer the Approve-or-dispute settlement document link.
+
+        Repeat Show QR calls do not re-mail the same approval URL unless
+        ``force=True`` (explicit resend).
+        """
+        customer_id = self._safe_text(order.get("customer_id"))
+        email, name = self._resolve_customer_contact(customer_id)
+        approval_url = artifacts.get("settlement_approval_url") or ""
+        record: Dict[str, Any] = {
+            "attempted_at": datetime.now(timezone.utc).isoformat(),
+            "customer_id": customer_id,
+            "recipient_present": bool(email),
+            "approval_url": approval_url,
+            "actor": self._safe_text(actor) or "supplier",
+        }
+        if not force and self._settlement_email_already_sent(order, approval_url):
+            record["sent"] = False
+            record["skipped"] = True
+            record["error"] = "already_sent"
+            order.setdefault("settlement_email_log", []).append(record)
+            return record
+        if not email:
+            record["sent"] = False
+            record["error"] = "customer_email_missing"
+            order.setdefault("settlement_email_log", []).append(record)
+            return record
+
+        item_name = self._safe_text(order.get("item_name")) or self._safe_text(order.get("id")) or "your order"
+        order_id = self._safe_text(order.get("id"))
+        settlement_code = artifacts.get("settlement_code") or ""
+        qr_image_url = artifacts.get("settlement_qr_image_url") or ""
+
+        try:
+            from services.notification_service import (
+                NotificationChannel,
+                NotificationPriority,
+                NotificationRequest,
+                TemplateEngine,
+                deliver_notification,
+                get_notification_service,
+            )
+
+            # TemplateEngine does not HTML-escape. Render plain and HTML
+            # separately so the text body stays copy-pasteable while the HTML
+            # body escapes name / item / URLs for attribute and text safety.
+            plain_vars = {
+                "name": name,
+                "order_id": order_id,
+                "item_name": item_name,
+                "settlement_code": settlement_code,
+                "approval_url": approval_url,
+                "qr_image_url": qr_image_url,
+            }
+            html_vars = {
+                key: html_escape(str(value), quote=True)
+                for key, value in plain_vars.items()
+            }
+            tpl = (getattr(get_notification_service(), "_templates", {}) or {}).get(
+                "settlement_approval"
+            ) or {}
+            subject = TemplateEngine.render(
+                tpl.get("subject") or "Approve or dispute this PHINS settlement — {{ order_id }}",
+                plain_vars,
+            )
+            body = TemplateEngine.render(tpl.get("body") or "{{ approval_url }}", plain_vars)
+            html_body = None
+            if tpl.get("html_body"):
+                html_body = TemplateEngine.render(tpl["html_body"], html_vars)
+            result = deliver_notification(NotificationRequest(
+                channel=NotificationChannel.EMAIL,
+                recipient=email,
+                subject=subject,
+                content=body,
+                html_content=html_body,
+                priority=NotificationPriority.HIGH,
+                customer_id=customer_id,
+                metadata={
+                    "purpose": "settlement_approval",
+                    "template": "settlement_approval",
+                    "order_id": order_id,
+                    "settlement_code": settlement_code,
+                    "settlement_approval_url": approval_url,
+                },
+            ))
+            record["sent"] = bool(getattr(result, "success", False))
+            record["notification_id"] = str(getattr(result, "notification_id", "") or "")
+            record["error_code"] = str(getattr(result, "error_code", "") or "") or None
+            if not record["sent"]:
+                record["error"] = record["error_code"] or "SEND_FAILED"
+                logger.warning(
+                    "settlement approval email was not delivered for %s (%s)",
+                    order_id,
+                    record["error"],
+                )
+        except Exception as exc:
+            record["sent"] = False
+            record["error"] = str(exc)
+            logger.warning(
+                "settlement approval email was not handed to the notification service for %s",
+                order_id,
+            )
+
+        order.setdefault("settlement_email_log", []).append(record)
+        self._append_settlement_notification(
+            order,
+            audience="customer",
+            recipient=customer_id or email,
+            subject=f"Approve or dispute PHINS settlement {order_id}",
+            content=(
+                f"Open the PHINS settlement page to approve or dispute {item_name}: {approval_url}"
+            ),
+            customer_id=customer_id,
+            priority="high",
+            metadata={
+                "event_type": "settlement_approval_email",
+                "settlement_approval_url": approval_url,
+                "settlement_code": settlement_code,
+                "email_sent": bool(record.get("sent")),
+            },
+        )
+        return record
+
+    @classmethod
+    def _build_delivery_tracking_url(cls, order_id: str, token: str) -> str:
+        """Customer-facing delivery tracking URL (always phins.ai in production)."""
+        return (
+            f"{cls._get_public_base_url()}/delivery-tracking.html"
+            f"?order_id={quote(order_id, safe='')}&token={quote(token, safe='')}"
+        )
+
+    def _ensure_delivery_tracking_artifacts(self, order: Dict[str, Any]) -> Dict[str, str]:
+        """Stable tracking token + phins.ai link for pre-dispatch customer notice."""
+        order_id = str(order.get("id") or "").strip()
+        token = self._safe_text(order.get("delivery_tracking_token"))
+        if not token:
+            token = self._token_from_approval_url(order.get("delivery_tracking_url")) or secrets.token_urlsafe(10)
+        tracking_url = self._build_delivery_tracking_url(order_id, token)
+        order["delivery_tracking_token"] = token
+        order["delivery_tracking_url"] = tracking_url
+        return {
+            "delivery_tracking_token": token,
+            "delivery_tracking_url": tracking_url,
+        }
+
+    def _location_summary_for_customer(self, order: Dict[str, Any]) -> Dict[str, Any]:
+        """Safe destination summary for the customer tracking page / email."""
+        plan = order.get("delivery_plan") if isinstance(order.get("delivery_plan"), dict) else {}
+        requested = plan.get("requested_location") if isinstance(plan.get("requested_location"), dict) else {}
+        if not requested:
+            requested = self._coerce_location(order.get("delivery_location")) or {}
+        if not requested:
+            requested = self._build_location_from_fields(order.get("delivery_address")) or {}
+        method = self._safe_text(order.get("delivery_method"))
+        recommended = plan.get("recommended_method") if isinstance(plan.get("recommended_method"), dict) else {}
+        if not method:
+            method = self._safe_text(recommended.get("method"))
+        addr = order.get("delivery_address") if isinstance(order.get("delivery_address"), dict) else {}
+        city = self._safe_text(
+            requested.get("city") or requested.get("locality") or addr.get("city")
+        )
+        region = self._safe_text(
+            requested.get("region") or requested.get("state") or addr.get("state")
+        )
+        country = self._safe_text(
+            requested.get("country") or requested.get("country_code") or addr.get("country")
+        )
+        has_coords = requested.get("latitude") is not None and requested.get("longitude") is not None
+        return {
+            "city": city,
+            "region": region,
+            "country": country,
+            "label": ", ".join(part for part in (city, region, country) if part) or (
+                "Destination on file" if has_coords or order.get("delivery_address") else "Destination pending"
+            ),
+            "has_coordinates": bool(has_coords),
+            "distance_km": plan.get("distance_km"),
+            "delivery_method": method or "courier_delivery",
+            "delivery_method_label": self._safe_text(recommended.get("label")) or method or "Delivery",
+            "eta_days": recommended.get("eta_days"),
+            "estimated_delivery": order.get("estimated_delivery"),
+            "service_radius_km": plan.get("service_radius_km"),
+        }
+
+    def _email_customer_delivery_dispatch(
+        self,
+        order: Dict[str, Any],
+        *,
+        artifacts: Dict[str, str],
+        actor: str = "supplier",
+    ) -> Dict[str, Any]:
+        """Email the customer a tracking link before the delivery is dispatched."""
+        customer_id = self._safe_text(order.get("customer_id"))
+        email, name = self._resolve_customer_contact(customer_id)
+        tracking_url = artifacts.get("delivery_tracking_url") or ""
+        location = self._location_summary_for_customer(order)
+        record: Dict[str, Any] = {
+            "attempted_at": datetime.now(timezone.utc).isoformat(),
+            "customer_id": customer_id,
+            "recipient_present": bool(email),
+            "tracking_url": tracking_url,
+            "actor": self._safe_text(actor) or "supplier",
+            "event": "pre_dispatch",
+        }
+        # Idempotent: one pre-dispatch notice per tracking URL.
+        for row in order.get("delivery_email_log") or []:
+            if (
+                isinstance(row, dict)
+                and row.get("sent")
+                and self._safe_text(row.get("tracking_url")) == tracking_url
+            ):
+                record["sent"] = False
+                record["skipped"] = True
+                record["error"] = "already_sent"
+                order.setdefault("delivery_email_log", []).append(record)
+                return record
+        if not email:
+            record["sent"] = False
+            record["error"] = "customer_email_missing"
+            order.setdefault("delivery_email_log", []).append(record)
+            return record
+
+        order_id = self._safe_text(order.get("id"))
+        item_name = self._safe_text(order.get("item_name")) or order_id or "your order"
+        plain_vars = {
+            "name": name,
+            "order_id": order_id,
+            "item_name": item_name,
+            "tracking_url": tracking_url,
+            "destination_label": location.get("label") or "Destination on file",
+            "delivery_method": location.get("delivery_method_label") or "Delivery",
+            "estimated_delivery": self._safe_text(location.get("estimated_delivery")) or "soon",
+        }
+        html_vars = {key: html_escape(str(value), quote=True) for key, value in plain_vars.items()}
+
+        try:
+            from services.notification_service import (
+                NotificationChannel,
+                NotificationPriority,
+                NotificationRequest,
+                TemplateEngine,
+                deliver_notification,
+                get_notification_service,
+            )
+
+            tpl = (getattr(get_notification_service(), "_templates", {}) or {}).get(
+                "delivery_dispatch_notice"
+            ) or {}
+            subject = TemplateEngine.render(
+                tpl.get("subject") or "Your PHINS delivery is preparing to dispatch — {{ order_id }}",
+                plain_vars,
+            )
+            body = TemplateEngine.render(
+                tpl.get("body") or "Track your delivery: {{ tracking_url }}",
+                plain_vars,
+            )
+            html_body = None
+            if tpl.get("html_body"):
+                html_body = TemplateEngine.render(tpl["html_body"], html_vars)
+            result = deliver_notification(NotificationRequest(
+                channel=NotificationChannel.EMAIL,
+                recipient=email,
+                subject=subject,
+                content=body,
+                html_content=html_body,
+                priority=NotificationPriority.HIGH,
+                customer_id=customer_id,
+                metadata={
+                    "purpose": "delivery_dispatch_notice",
+                    "template": "delivery_dispatch_notice",
+                    "order_id": order_id,
+                    "delivery_tracking_url": tracking_url,
+                },
+            ))
+            record["sent"] = bool(getattr(result, "success", False))
+            record["notification_id"] = getattr(result, "notification_id", None)
+            if not record["sent"]:
+                record["error"] = getattr(result, "error_code", None) or "send_failed"
+        except Exception as exc:
+            logger.exception("delivery dispatch email failed for %s", order_id)
+            record["sent"] = False
+            record["error"] = str(exc)[:200]
+
+        order.setdefault("delivery_email_log", []).append(record)
+        order.setdefault("settlement_notifications", []).append({
+            "audience": "customer",
+            "event_type": "delivery_dispatch_notice",
+            "tracking_url": tracking_url,
+            "email_sent": bool(record.get("sent")),
+            "at": record["attempted_at"],
+        })
+        return record
+
+    def notify_customer_before_dispatch(
+        self,
+        *,
+        order_id: str,
+        actor: str,
+        data: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Send the customer a tracking link before courier dispatch leaves.
+
+        Requires a destination on the delivery plan (coordinates or address).
+        Safe to call again — repeats skip the email for the same tracking URL.
+        """
+        if order_id not in self.orders:
+            raise ValueError(f"Order {order_id} not found")
+        order = self.orders[order_id]
+        status = str(order.get("status") or "").strip().lower()
+        if status not in {
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+            OrderStatus.IN_TRANSIT.value,
+        }:
+            raise ValueError("Pre-dispatch notice is only available after the order is confirmed")
+        location = self._location_summary_for_customer(order)
+        method = str(location.get("delivery_method") or "").strip().lower()
+        needs_destination = method in {
+            "courier_delivery",
+            "same_day_priority",
+            "on_site_visit",
+        } or method.startswith("courier")
+        if (
+            needs_destination
+            and not location.get("has_coordinates")
+            and location.get("label") in {"", "Destination pending"}
+        ):
+            raise ValueError(
+                "A delivery destination (address or coordinates) is required before dispatch"
+            )
+        artifacts = self._ensure_delivery_tracking_artifacts(order)
+        email_result = self._email_customer_delivery_dispatch(
+            order, artifacts=artifacts, actor=actor,
+        )
+        order["pre_dispatch_notified_at"] = datetime.now(timezone.utc).isoformat()
+        order["updated_date"] = order["pre_dispatch_notified_at"]
+        if data and data.get("notes"):
+            order["delivery_notes"] = self._safe_text(data.get("notes")) or order.get("delivery_notes")
+        self._record_ledger_entry(
+            entry_type="delivery_pre_dispatch_notice",
+            supplier_id=order.get("supplier_id"),
+            customer_id=order.get("customer_id"),
+            order_id=order_id,
+            amount=order.get("total_amount", 0.0),
+            commission=order.get("commission", 0.0),
+            supplier_payout=order.get("supplier_payout", 0.0),
+            description="Customer notified before delivery dispatch",
+            metadata={
+                "actor": actor,
+                # Do not persist the live tokenised URL on the ledger.
+                "tracking_notified": True,
+                "email_sent": bool(email_result.get("sent")),
+                "destination_label": location.get("label"),
+            },
+        )
+        return {
+            "success": True,
+            "order_id": order_id,
+            "delivery_tracking_url": artifacts["delivery_tracking_url"],
+            "location": location,
+            "customer_email": {
+                "sent": bool(email_result.get("sent")),
+                "skipped": bool(email_result.get("skipped")),
+                "error": email_result.get("error"),
+                "recipient_present": bool(email_result.get("recipient_present")),
+            },
+            "message": f"Pre-dispatch notice ready for order {order_id}",
+        }
+
+    @staticmethod
+    def _safe_http_url(value: Any) -> str:
+        """Allow only http(s) absolute URLs for public customer links."""
+        text = str(value or "").strip()
+        if not text or any(ch in text for ch in ("\r", "\n", " ")):
+            return ""
+        parts = urlsplit(text)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return ""
+        if parts.username or parts.password:
+            return ""
+        return text
+
+    def get_public_delivery_tracking(
+        self,
+        *,
+        order_id: str,
+        token: str,
+    ) -> Dict[str, Any]:
+        """Public read of delivery status for a customer holding the tracking token.
+
+        Never mints a token on this unauthenticated path — a wrong or missing
+        token must not invent a capability secret on the order.
+        """
+        # Same refusal for missing order and bad token — do not probe ids.
+        order = self.orders.get(order_id)
+        provided = self._safe_text(token)
+        stored_token = self._safe_text((order or {}).get("delivery_tracking_token"))
+        if not stored_token and order:
+            stored_token = self._token_from_approval_url(order.get("delivery_tracking_url"))
+        if not order or not provided or not stored_token or provided not in {
+            stored_token,
+            self._safe_text(order.get("delivery_tracking_url")),
+        }:
+            raise ValueError("Invalid tracking token")
+        location = self._location_summary_for_customer(order)
+        return {
+            "success": True,
+            "order_id": order_id,
+            "item_name": order.get("item_name"),
+            "status": order.get("status"),
+            "settlement_status": order.get("settlement_status"),
+            "delivery_method": location.get("delivery_method"),
+            "delivery_method_label": location.get("delivery_method_label"),
+            "destination": {
+                "label": location.get("label"),
+                "city": location.get("city"),
+                "region": location.get("region"),
+                "country": location.get("country"),
+                "has_coordinates": location.get("has_coordinates"),
+            },
+            "estimated_delivery": order.get("estimated_delivery"),
+            "actual_delivery": order.get("actual_delivery"),
+            "tracking_number": order.get("tracking_number"),
+            "carrier_tracking_url": self._safe_http_url(order.get("tracking_url")),
+            "pre_dispatch_notified_at": order.get("pre_dispatch_notified_at"),
+        }
+
+    def _accrue_gmv_commission_for_order(self, order: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Accrue agent GMV commission when a marketplace order is completed."""
+        customer_id = self._safe_text(order.get("customer_id"))
+        order_id = self._safe_text(order.get("id"))
+        base = self._safe_float(order.get("total_amount"), 0.0)
+        if not customer_id or not order_id or base <= 0:
+            return None
+        try:
+            from services import agent_ecosystem_service as agent_svc
+            return agent_svc.accrue_commission(
+                "customer",
+                customer_id,
+                base_amount=base,
+                source_event_id=f"order:{order_id}",
+                source_type="marketplace_order",
+                basis="gmv",
+            )
+        except Exception:
+            logger.exception("GMV commission accrual failed for order %s", order_id)
+            return None
 
     def _validate_customer_settlement_approval(
         self,
@@ -721,7 +1370,7 @@ class SupplyChainEcosystemService:
     ) -> Dict[str, Any]:
         """Validate the customer-side approval that releases an order into settlement."""
         payload = data or {}
-        artifacts = self._ensure_settlement_artifacts(order)
+        artifacts = self._ensure_settlement_artifacts(order, mint=False)
         settlement_request = order.get("settlement_request") if isinstance(order.get("settlement_request"), dict) else {}
         requested_validation_type = str(
             payload.get("validation_type")
@@ -1190,7 +1839,8 @@ class SupplyChainEcosystemService:
             subject=f"Customer approval requested for order {order_id}",
             content=(
                 f"Supplier settlement approval is waiting for customer action on "
-                f"{order.get('item_name') or order_id}."
+                f"{order.get('item_name') or order_id}. "
+                f"Approve or dispute: {artifacts['settlement_approval_url']}"
             ),
             actor=actor,
             priority="normal",
@@ -1198,6 +1848,11 @@ class SupplyChainEcosystemService:
                 "validation_type": validation_type,
                 "settlement_approval_url": artifacts["settlement_approval_url"],
             },
+        )
+        email_result = self._email_customer_settlement_approval(
+            order,
+            artifacts=artifacts,
+            actor=actor,
         )
 
         self._record_ledger_entry(
@@ -1215,14 +1870,106 @@ class SupplyChainEcosystemService:
                 "fulfillment_kind": fulfillment_kind,
                 "settlement_code": artifacts["settlement_code"],
                 "settlement_approval_url": artifacts["settlement_approval_url"],
+                "customer_email_sent": bool(email_result.get("sent")),
             },
         )
 
+        return self._settlement_share_payload(
+            order,
+            artifacts=artifacts,
+            email_result=email_result,
+            message=f"Customer approval requested for order {order_id}",
+        )
+
+    def _settlement_share_payload(
+        self,
+        order: Dict[str, Any],
+        *,
+        artifacts: Dict[str, str],
+        email_result: Optional[Dict[str, Any]] = None,
+        message: str = "",
+    ) -> Dict[str, Any]:
+        """Public share response: snapshot only, never the raw order or token field."""
+        snapshot = self._build_settlement_snapshot(order)
+        order_id = self._safe_text(order.get("id")) or snapshot.get("order_id")
+        # UI expects order.id; keep a thin alias without exposing vaulted fields.
+        public_order = {
+            "id": order_id,
+            "order_id": order_id,
+            "settlement_code": artifacts.get("settlement_code"),
+            "settlement_approval_url": artifacts.get("settlement_approval_url"),
+            "settlement_qr_data": artifacts.get("settlement_qr_data"),
+            "settlement_qr_image_url": artifacts.get("settlement_qr_image_url"),
+            "settlement_status": snapshot.get("settlement_status"),
+            "item_name": snapshot.get("item_name"),
+            "customer_id": snapshot.get("customer_id"),
+            "customer_name": snapshot.get("customer_name"),
+        }
         return {
             "success": True,
-            "order": order,
-            "message": f"Customer approval requested for order {order_id}",
+            "order": public_order,
+            "settlement": snapshot,
+            "settlement_code": artifacts.get("settlement_code"),
+            "settlement_qr_data": artifacts.get("settlement_qr_data"),
+            "settlement_qr_image_url": artifacts.get("settlement_qr_image_url"),
+            "settlement_approval_url": artifacts.get("settlement_approval_url"),
+            "customer_email": email_result or {},
+            "message": message,
         }
+
+    def share_settlement_qr(
+        self,
+        *,
+        order_id: str,
+        actor: str,
+        data: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Regenerate the PHINS QR / approval link and email it to the customer.
+
+        Used by the supplier portal Show QR action during delivery approval.
+        Token and code stay stable; the public URL is rewritten to phins.ai
+        when a deploy-host link was previously stored. Does not start a
+        settlement request — use ``request_settlement_release`` first.
+        """
+        if order_id not in self.orders:
+            raise ValueError(f"Order {order_id} not found")
+
+        payload = data or {}
+        order = self.orders[order_id]
+        settlement_status = str(order.get("settlement_status") or "").strip().lower()
+        if settlement_status not in {"awaiting_customer_approval", "settlement_dispute"}:
+            raise ValueError(
+                "Settlement QR can be shared only while customer approval is pending. "
+                "Request approval first."
+            )
+
+        artifacts = self._ensure_settlement_artifacts(order)
+        order["updated_date"] = datetime.now(timezone.utc).isoformat()
+        self._append_settlement_message(
+            order,
+            author_role="supplier",
+            author_id=actor,
+            message_type="qr_shared",
+            content=self._safe_text(payload.get("notes"))
+            or "Supplier shared the PHINS settlement QR with the customer",
+            metadata={
+                "settlement_code": artifacts["settlement_code"],
+                "settlement_approval_url": artifacts["settlement_approval_url"],
+            },
+        )
+        resend = bool(payload.get("resend_email") or payload.get("force_email"))
+        email_result = self._email_customer_settlement_approval(
+            order,
+            artifacts=artifacts,
+            actor=actor,
+            force=resend,
+        )
+        return self._settlement_share_payload(
+            order,
+            artifacts=artifacts,
+            email_result=email_result,
+            message=f"Settlement QR ready for order {order_id}",
+        )
 
     def approve_order_settlement(
         self,
@@ -1580,7 +2327,7 @@ class SupplyChainEcosystemService:
                 continue
             if str(order.get("settlement_status") or "").strip().lower() != "awaiting_customer_approval":
                 continue
-            artifacts = self._ensure_settlement_artifacts(order)
+            artifacts = self._ensure_settlement_artifacts(order, mint=False)
             settlement_request = order.get("settlement_request") if isinstance(order.get("settlement_request"), dict) else {}
             items.append({
                 "order_id": order.get("id"),
@@ -1618,6 +2365,7 @@ class SupplyChainEcosystemService:
                 continue
             if str(order.get("settlement_status") or "").strip().lower() != "awaiting_customer_approval":
                 continue
+            artifacts = self._ensure_settlement_artifacts(order, mint=False)
             settlement_request = order.get("settlement_request") if isinstance(order.get("settlement_request"), dict) else {}
             items.append({
                 "order_id": order.get("id"),
@@ -1626,8 +2374,9 @@ class SupplyChainEcosystemService:
                 "amount": round(float(order.get("supplier_payout", 0) or 0), 2),
                 "requested_at": settlement_request.get("requested_at"),
                 "validation_type": settlement_request.get("validation_type"),
-                "settlement_code": order.get("settlement_code"),
-                "settlement_approval_url": order.get("settlement_approval_url"),
+                "settlement_code": artifacts["settlement_code"],
+                "settlement_approval_url": artifacts["settlement_approval_url"],
+                "settlement_qr_image_url": artifacts["settlement_qr_image_url"],
                 "settlement_dispute": order.get("settlement_dispute") if isinstance(order.get("settlement_dispute"), dict) else {},
             })
         items.sort(key=lambda x: x.get("requested_at") or "", reverse=True)
@@ -1650,8 +2399,10 @@ class SupplyChainEcosystemService:
 
     def _build_pricing_plan(self, base_amount: float, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
-        Compute pricing components used across wallet/card purchases:
-        expense loading, profit margin, and discounted rate.
+        Decompose a quoted catalog total into expense, profit, and discount.
+
+        Supplier marketplace orders do not call this. A supplier bid is
+        charged as bid minus commission, with no loading added on top.
         """
         payload = overrides or {}
         base = round(max(self._safe_float(base_amount, 0.0), 0.0), 2)
@@ -2519,7 +3270,12 @@ class SupplyChainEcosystemService:
     
     def calculate_order_fees(self, supplier_id: str, amount: float, 
                             promo_code: str = None) -> Dict:
-        """Calculate fees for an order"""
+        """Calculate fees for an order.
+
+        Honours a supplier locked ``commission_rate`` percent when present
+        (invitation / approval snapshot). Legacy fraction rates (0–1] are
+        normalised to percent so both books stay on the same scale.
+        """
         supplier = self.suppliers.get(supplier_id)
         if not supplier:
             raise ValueError(f"Supplier {supplier_id} not found")
@@ -2535,12 +3291,30 @@ class SupplyChainEcosystemService:
         now_dt = datetime.now(created_dt.tzinfo)
         days_active = max(1, (now_dt - created_dt).days)
         monthly_volume = self._safe_float(supplier.get("total_revenue"), 0.0) / max(1, days_active / 30)
+
+        rate_override = None
+        raw_rate = supplier.get("commission_rate")
+        if raw_rate is None:
+            raw_rate = supplier.get("commission_override")
+        if raw_rate is not None and str(raw_rate).strip() != "":
+            try:
+                rate_f = float(raw_rate)
+            except (TypeError, ValueError):
+                rate_f = None
+            if rate_f is not None and rate_f > 0:
+                # Supply-chain locks are percents (8.0 = 8%). Legacy fraction
+                # rows are (0, 1) exclusive — never rescale exactly 1.0, or a
+                # deliberate 1% lock would become a 100% fee.
+                if 0.0 < rate_f < 1.0:
+                    rate_f = rate_f * 100.0
+                rate_override = rate_f
         
         return self.fee_schedule.calculate_commission(
             amount=amount,
             supplier_type=supplier_type,
             monthly_volume=monthly_volume,
-            promo_code=promo_code
+            promo_code=promo_code,
+            rate_override=rate_override,
         )
     
     # =========================================================================
@@ -2592,16 +3366,34 @@ class SupplyChainEcosystemService:
         if max_qty and quantity > max_qty:
             raise ValueError(f"Maximum quantity is {max_qty}")
 
-        # Pricing plan: base + expense loading + profit margin - discounted rate
+        # The supplier bid is the customer price. Commission is charged
+        # out of that bid. Expense loading and profit sit on the premium
+        # kernel; they are not a markup on a marketplace offer. Client
+        # loading, margin, and discount fields cannot raise the price.
         unit_price = round(max(self._safe_float(offer.get("price"), 0.0), 0.0), 2)
         base_amount = round(unit_price * quantity, 2)
-        pricing_plan = self._build_pricing_plan(base_amount, data)
-        total_amount = pricing_plan["final_customer_amount"]
-
-        # Calculate commission and payout against final customer charge
-        fee_calc = self.calculate_order_fees(supplier_id, total_amount, data.get("promo_code"))
-        commission = fee_calc["commission"]
-        supplier_payout = fee_calc["supplier_payout"]
+        fee_calc = self.calculate_order_fees(supplier_id, base_amount, data.get("promo_code"))
+        commission = round(min(max(self._safe_float(fee_calc.get("commission"), 0.0), 0.0), base_amount), 2)
+        supplier_payout = round(base_amount - commission, 2)
+        fee_calc["amount"] = base_amount
+        fee_calc["commission"] = commission
+        fee_calc["supplier_payout"] = supplier_payout
+        pricing_plan = {
+            "base_amount": base_amount,
+            "expense_loading_pct": 0.0,
+            "expense_loading_amount": 0.0,
+            "profit_margin_pct": 0.0,
+            "profit_margin_amount": 0.0,
+            "discounted_rate_pct": 0.0,
+            "discounted_rate_amount": 0.0,
+            "gross_before_discount": base_amount,
+            "final_customer_amount": base_amount,
+            "commission": commission,
+            "supplier_payout": supplier_payout,
+            "price_source": "supplier_bid",
+            "markup_applied": False,
+        }
+        total_amount = base_amount
 
         payment_method = self._normalize_payment_method(data.get("payment_method", "health_wallet"))
         wallet_deduction = 0.0
@@ -2702,6 +3494,7 @@ class SupplyChainEcosystemService:
             "discounted_rate_amount": pricing_plan["discounted_rate_amount"],
             "gross_before_discount": pricing_plan["gross_before_discount"],
             "commission": commission,
+            "platform_fee": commission,
             "commission_rate_pct": fee_calc["effective_rate_pct"],
             "supplier_payout": supplier_payout,
             "payment_method": payment_method,
@@ -2949,11 +3742,18 @@ class SupplyChainEcosystemService:
             description=f"Order completed: {order['item_name']}",
             metadata={"completed_by": completed_by}
         )
+
+        # Agent GMV affiliations accrue once when the marketplace order settles
+        # into the admin payout queue (customer-approved / completed).
+        gmv_commission = self._accrue_gmv_commission_for_order(order)
+        if gmv_commission:
+            order["agent_gmv_commission_id"] = gmv_commission.get("id")
         
         return {
             "success": True,
             "order": order,
-            "message": f"Order {order_id} completed"
+            "message": f"Order {order_id} completed",
+            "agent_gmv_commission": gmv_commission,
         }
 
     def update_order_status(
@@ -3032,6 +3832,18 @@ class SupplyChainEcosystemService:
                 f"Invalid status transition from {current_status or 'unknown'} to {normalized_status}"
             )
 
+        dispatch_notice = None
+        if (
+            normalized_status == OrderStatus.IN_TRANSIT.value
+            and current_status != OrderStatus.IN_TRANSIT.value
+        ):
+            # Customer must receive the tracking link before the delivery leaves.
+            dispatch_notice = self.notify_customer_before_dispatch(
+                order_id=order_id,
+                actor=updated_by,
+                data={"notes": notes} if notes else None,
+            )
+
         now = datetime.now(timezone.utc).isoformat()
         order["status"] = normalized_status
         order["updated_date"] = now
@@ -3055,14 +3867,20 @@ class SupplyChainEcosystemService:
                 "previous_status": current_status,
                 "new_status": normalized_status,
                 "notes": notes,
+                "pre_dispatch_notified": bool(
+                    dispatch_notice and dispatch_notice.get("success")
+                ),
             }
         )
 
-        return {
+        result = {
             "success": True,
             "order": order,
             "message": f"Order {order_id} updated to {normalized_status}"
         }
+        if dispatch_notice:
+            result["pre_dispatch_notice"] = dispatch_notice
+        return result
     
     # =========================================================================
     # SETTLEMENT AND PAYOUTS
@@ -3260,7 +4078,12 @@ class SupplyChainEcosystemService:
         actor: str,
         data: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Create an external shipment via Wolt/UPS/FedEx style delivery connectors."""
+        """Create an external shipment via Wolt/UPS/FedEx style delivery connectors.
+
+        Destination is stamped on the order and the customer is notified with a
+        PHINS tracking link *before* the carrier is booked, so a notify failure
+        never leaves an orphan shipment that a retry would double-book.
+        """
         if order_id not in self.orders:
             raise ValueError(f"Order {order_id} not found")
 
@@ -3269,6 +4092,35 @@ class SupplyChainEcosystemService:
         provider_name = self._resolve_delivery_provider(order, payload)
         if not provider_name:
             raise ValueError("provider is required")
+
+        # Idempotent: an already-booked shipment is returned, not rebooked.
+        # Best-effort notify — a status/destination refusal must not turn a
+        # successful prior booking into a retry error (e.g. after delivered).
+        existing_shipment_id = self._safe_text(order.get("shipment_id"))
+        if existing_shipment_id and existing_shipment_id in self.delivery_shipments:
+            existing = self.delivery_shipments[existing_shipment_id]
+            try:
+                dispatch_notice = self.notify_customer_before_dispatch(
+                    order_id=order_id,
+                    actor=actor,
+                    data=payload,
+                )
+            except ValueError as exc:
+                dispatch_notice = {
+                    "success": False,
+                    "skipped": True,
+                    "error": str(exc),
+                    "order_id": order_id,
+                    "message": "Shipment already booked; pre-dispatch notice skipped",
+                }
+            return {
+                "success": True,
+                "provider": order.get("delivery_provider") or provider_name,
+                "order": order,
+                "shipment": existing,
+                "pre_dispatch_notice": dispatch_notice,
+                "idempotent": True,
+            }
 
         shipping_address = (
             self._coerce_location(payload.get("delivery_location"))
@@ -3279,6 +4131,15 @@ class SupplyChainEcosystemService:
         if not shipping_address:
             raise ValueError("A delivery location with latitude/longitude is required")
 
+        # Refuse before mutating the order when status cannot accept pre-dispatch.
+        status = str(order.get("status") or "").strip().lower()
+        if status not in {
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+            OrderStatus.IN_TRANSIT.value,
+        }:
+            raise ValueError("Pre-dispatch notice is only available after the order is confirmed")
+
         supplier = self.suppliers.get(order.get("supplier_id"))
         if not supplier:
             raise ValueError(f"Supplier {order.get('supplier_id')} not found")
@@ -3286,6 +4147,52 @@ class SupplyChainEcosystemService:
         supplier_location = self._build_location_from_fields(supplier)
         if not supplier_location:
             raise ValueError("Supplier location must include latitude and longitude")
+
+        # Snapshot so a failed notify does not leave a partial destination write.
+        previous_location = order.get("delivery_location")
+        previous_plan = (
+            dict(order["delivery_plan"])
+            if isinstance(order.get("delivery_plan"), dict)
+            else order.get("delivery_plan")
+        )
+        previous_method = order.get("delivery_method")
+        previous_updated = order.get("updated_date")
+
+        order["delivery_location"] = shipping_address
+        plan = dict(previous_plan) if isinstance(previous_plan, dict) else {}
+        plan["requested_location"] = shipping_address
+        order["delivery_plan"] = plan
+        if payload.get("delivery_method"):
+            order["delivery_method"] = self._safe_text(payload.get("delivery_method")) or order.get(
+                "delivery_method"
+            )
+        order["updated_date"] = datetime.now(timezone.utc).isoformat()
+
+        # Notify first — refuse before booking when destination blocks it.
+        try:
+            dispatch_notice = self.notify_customer_before_dispatch(
+                order_id=order_id,
+                actor=actor,
+                data=payload,
+            )
+        except Exception:
+            if previous_location is None:
+                order.pop("delivery_location", None)
+            else:
+                order["delivery_location"] = previous_location
+            if previous_plan is None:
+                order.pop("delivery_plan", None)
+            else:
+                order["delivery_plan"] = previous_plan
+            if previous_method is None:
+                order.pop("delivery_method", None)
+            else:
+                order["delivery_method"] = previous_method
+            if previous_updated is None:
+                order.pop("updated_date", None)
+            else:
+                order["updated_date"] = previous_updated
+            raise
 
         connector = create_delivery_provider_connector(provider_name)
         shipment_payload = {
@@ -3351,6 +4258,7 @@ class SupplyChainEcosystemService:
                 "order": order,
                 "shipment": shipment,
                 "retry": retry,
+                "pre_dispatch_notice": dispatch_notice,
                 "message": reason,
             }
 
@@ -3406,6 +4314,7 @@ class SupplyChainEcosystemService:
             "provider": provider_name,
             "order": order,
             "shipment": shipment,
+            "pre_dispatch_notice": dispatch_notice,
         }
 
     def track_delivery_shipment(
