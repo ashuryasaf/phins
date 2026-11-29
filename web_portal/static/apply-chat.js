@@ -1191,6 +1191,12 @@
                 afterLayoutScroll();
                 return;
             }
+            // Auth for later /edit calls needs the on-file email. When this
+            // edit changed the email step, refresh local state to the new one.
+            if (editing.id === 'email') {
+                state.email = String(value).trim().toLowerCase();
+                saveLocal();
+            }
             state.editing = null;
             if (data.otp_required) {
                 renderOtpChannelDock(data);
