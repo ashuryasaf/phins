@@ -19604,10 +19604,12 @@ def scope_customer_record(session: dict[str, str] | None,
 
 
 # Roles that may resolve *any* customer id on authorize_customer_data.
-# Explicit (not a live link to OPERATIONAL_STAFF_ROLES) so a future hierarchy
-# addition does not silently widen this book-read gate. vs the historical
-# allow-list this adds: adjuster (claims alias), actuary, compliance, founder
-# — the same operational staff who already open shared book surfaces.
+# Keep this equal to the historical staff allow-list (+ ``adjuster`` as the
+# claims alias). Several money-mutating POSTs isolate only through this
+# helper and never call ``_enforce_customer_write``, so expanding it would
+# grant any-customer *writes*, not only shared-book reads. Explicit frozenset
+# (not a live link to OPERATIONAL_STAFF_ROLES) so a hierarchy edit cannot
+# silently widen it. Actuary / compliance / founder keep their own desk APIs.
 CUSTOMER_BOOK_READ_ROLES = frozenset({
     'admin',
     'underwriter',
@@ -19615,9 +19617,6 @@ CUSTOMER_BOOK_READ_ROLES = frozenset({
     'claims_adjuster',
     'adjuster',
     'accountant',
-    'actuary',
-    'compliance',
-    'founder',
 })
 
 # Private-portal roles that still own one customer row after role-switch.
@@ -19632,8 +19631,9 @@ def authorize_customer_data(session: dict[str, str] | None,
     
     SECURITY: Customers (and agent/supplier sessions that still carry a
     customer_id) can ONLY access their own data. Named staff roles in
-    ``CUSTOMER_BOOK_READ_ROLES`` can access any customer's data. Money writes
-    still go through ``_enforce_customer_write(allow_staff=...)``.
+    ``CUSTOMER_BOOK_READ_ROLES`` can resolve any customer's id. Prefer
+    ``_enforce_customer_write`` on money-mutating POSTs; until every write
+    path uses it, do not widen ``CUSTOMER_BOOK_READ_ROLES``.
     
     Args:
         session: User session dict with 'customer_id', 'role', 'username'

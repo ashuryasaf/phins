@@ -202,25 +202,32 @@ def test_role_switch_refuses_when_prior_bearer_stays_live(monkeypatch):
     portal.CUSTOMERS.pop(customer_id, None)
 
 
-def test_customer_book_read_roles_are_explicit_and_include_actuary():
+def test_customer_book_read_roles_stay_on_the_historical_allow_list():
     import web_portal.server as portal
     from security.access_hierarchy import OPERATIONAL_STAFF_ROLES
 
-    # Historical allow-list plus the operational roles that already open
-    # shared book surfaces. Kept as an explicit frozenset (not a live link).
-    assert "actuary" in portal.CUSTOMER_BOOK_READ_ROLES
-    assert "compliance" in portal.CUSTOMER_BOOK_READ_ROLES
-    assert "founder" in portal.CUSTOMER_BOOK_READ_ROLES
-    assert "adjuster" in portal.CUSTOMER_BOOK_READ_ROLES
+    # Historical staff allow-list + adjuster alias only. Actuary/compliance/
+    # founder must not inherit any-customer money writes through this gate.
+    assert portal.CUSTOMER_BOOK_READ_ROLES == frozenset({
+        "admin",
+        "underwriter",
+        "claims",
+        "claims_adjuster",
+        "adjuster",
+        "accountant",
+    })
     assert portal.CUSTOMER_BOOK_READ_ROLES <= OPERATIONAL_STAFF_ROLES
+    for role in ("actuary", "compliance", "founder"):
+        assert role not in portal.CUSTOMER_BOOK_READ_ROLES
 
 
-def test_authorize_customer_data_actuary_may_read_any_row():
+def test_authorize_customer_data_actuary_does_not_resolve_any_row():
     import web_portal.server as portal
 
     session = {"username": "actuary", "role": "actuary", "customer_id": None}
     ok, cid, err = portal.authorize_customer_data(session, "CUST-OTHER", "premium")
-    assert ok and cid == "CUST-OTHER" and err is None
+    assert not ok and cid is None and err
+    assert "denied" in err.lower() or "invalid" in err.lower()
 
 
 def test_authorize_customer_data_agent_session_is_own_row_only(monkeypatch):
