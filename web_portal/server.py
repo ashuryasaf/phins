@@ -24455,6 +24455,35 @@ class PortalHandler(BaseHTTPRequestHandler):
             print(f"⚠️  [LEGAL CENTER] share view failed for {url_path}: {exc}")
             return self._share_document_unavailable()
 
+    def _filter_shared_investor_deck(self, url_path: str, html: str, qs: Optional[Dict[str, Any]] = None) -> str:
+        """The investor deck as an addressed link opens it, in either language.
+
+        The reader gets the language switch, Previous, Next, and Present.
+        The page is the same for anyone who opens the address a link was
+        sent as (``?share=``), so staff see what the recipient sees. The deck
+        without that address is served to staff as stored.
+        """
+        if not _confidential_access_enabled or confidential_access is None:
+            return html
+        if not confidential_access.is_investor_deck_page(url_path):
+            return html
+        decision = getattr(self, '_confidential_decision', None)
+        addressed = bool(decision is not None and getattr(decision, 'is_share_viewer', False))
+        if not addressed:
+            try:
+                addressed = bool(confidential_access.extract_share_id(qs))
+            except Exception:
+                # An unreadable address is treated as an addressed link.
+                addressed = True
+        if not addressed:
+            return html
+        try:
+            return confidential_access.investor_deck_share_html(url_path, html)
+        except Exception as exc:
+            # A filter failure must not fall open to the editing page.
+            print(f"⚠️  [INVESTOR DECK] share view failed for {url_path}: {exc}")
+            return self._share_document_unavailable()
+
     @staticmethod
     def _business_plan_link_composition(body_data: Dict[str, Any]) -> Dict[str, Any]:
         """Snapshot of what the next open link may show, taken at send time."""
@@ -43903,6 +43932,7 @@ For claims or questions, please contact:
                     html_content = _inject_ui_clarity_script(html_content)
                     html_content = self._filter_shared_business_plan(path, html_content)
                     html_content = self._filter_shared_legal_center(path, html_content)
+                    html_content = self._filter_shared_investor_deck(path, html_content, qs)
                     html_content = _inject_link_preview_tags(self, path, html_content)
                     html_content = _inject_capture_guard(self, path, html_content)
                     decision = getattr(self, '_confidential_decision', None)

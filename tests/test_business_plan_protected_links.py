@@ -803,3 +803,108 @@ def test_http_investor_deck_share_freezes_factors_and_speaks_hebrew(closed_gate)
     assert staff_after.status_code == 200, staff_after.text
     assert staff_after.json()["plan"]["factors_source"] == "saved"
     assert staff_after.json()["plan"]["content_hash"] != canonical
+
+
+_DECK_EDITOR_MARKS = (
+    'id="deck-mode"', 'id="deck-assign"', 'id="deck-videos"', 'id="deck-combine"',
+    'id="deck-clear"', 'id="deck-upload"', 'id="deck-refresh"', 'id="deck-watermark-images"',
+    'id="deck-watermark-set"', 'id="deck-watermark-clear"', 'id="deck-theme-input"',
+    'id="deck-gradient"', 'id="deck-wash"', 'id="deck-embed-image"',
+    'id="deck-chrome-save"', 'id="deck-chrome-clear"', 'id="deck-scenes"',
+    'class="deck-note"', "Combine video", "Upload image or video", "Use as watermark background",
+    "Media library", "Filmed scenes", "data-phins-staff-only", "data-phins-staff-link",
+    "/pitch-dashboard.html",
+)
+
+
+def test_http_investor_deck_addressed_link_is_a_reading_copy(closed_gate):
+    """An addressed deck link carries the language switch, Previous, Next,
+    and Present in both languages. The editor is not in the response, the
+    write routes refuse the reader, and nothing stored moves."""
+    import copy
+
+    import web_portal.server as portal
+
+    design_before = copy.deepcopy(dict(portal.DESIGN_SETTINGS))
+    media_before = copy.deepcopy(dict(portal.MEDIA_ASSETS))
+    canonical = bpm.compute_plan()["content_hash"]
+    admin = _admin_session()
+
+    create = admin.post(
+        f"{BASE_URL}/api/confidential/shares",
+        json={"path": "/investor-deck.html", "password": "guest-open", "mode": "multi",
+              "max_uses": 5, "label": "Dana Levi", "access_window_seconds": 3600},
+        timeout=10,
+    )
+    assert create.status_code == 201, create.text
+    share = create.json()["share"]
+    recipient = requests.Session()
+    opened = recipient.post(
+        f"{BASE_URL}/api/confidential/share-unlock",
+        json={"share_id": share["id"], "password": "guest-open", "path": "/investor-deck.html",
+              "nda_accepted": True, "signer_name": "Dana Levi"},
+        timeout=20,
+    )
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["redirect_to"] == f"/investor-deck.html?share={share['id']}"
+
+    for path in ("/investor-deck.html", "/investor-deck.he.html"):
+        for params in ({"share": share["id"]}, {}):
+            page = recipient.get(f"{BASE_URL}{path}", params=params, timeout=10)
+            assert page.status_code == 200, path
+            assert 'data-phins-share-view="investor-deck"' in page.text.split("<head>", 1)[0], path
+            for control in ca.INVESTOR_DECK_READER_CONTROLS:
+                assert page.text.count(f'id="{control}"') == 1, (path, control)
+            assert sorted(ca._reader_control_ids(page.text)) == sorted(ca.INVESTOR_DECK_READER_CONTROLS)
+            for mark in _DECK_EDITOR_MARKS:
+                assert mark not in page.text, (path, mark)
+            assert "This link could not be prepared" not in page.text
+            cache = page.headers.get("Cache-Control") or ""
+            assert "private" in cache and "no-store" in cache
+
+    shown = recipient.get(f"{BASE_URL}/api/admin/media/investor-deck/presentation", timeout=30)
+    assert shown.status_code == 200, shown.text
+    assert shown.json()["can_assign"] is False
+    assert shown.json()["plan"]["content_hash"] == canonical
+    for body in (
+        {"slide_no": 1, "asset_id": "vid-any"},
+        {"slide_no": 1, "clear": True},
+        {"watermark": True, "asset_ids": ["img-any"]},
+        {"watermark": True, "clear": True},
+        {"chrome": True, "slide_no": 1, "theme": "Reader", "gradient": "deep", "wash": "0.5"},
+        {"chrome": True, "slide_no": 1, "clear": True},
+    ):
+        refused = recipient.post(
+            f"{BASE_URL}/api/admin/media/investor-deck/presentation", json=body, timeout=10,
+        )
+        assert refused.status_code == 403, body
+    assert recipient.get(f"{BASE_URL}/api/media", params={"brief": "1"}, timeout=10).status_code in (401, 403)
+    upload = recipient.post(
+        f"{BASE_URL}/api/media",
+        json={"name": "reader.png", "type": "image", "format": "image/png",
+              "data": "data:image/png;base64,AAAA", "source": "upload"},
+        timeout=10,
+    )
+    assert upload.status_code in (401, 403)
+
+    # Staff keep the editor on the deck itself, and see the recipient's page
+    # at the address the link was sent as.
+    stored = (Path(__file__).resolve().parents[1] / "web_portal" / "static" / "investor-deck.html").read_text(
+        encoding="utf-8"
+    )
+    for path in ("/investor-deck.html", "/investor-deck.he.html"):
+        staff_page = admin.get(f"{BASE_URL}{path}", timeout=10)
+        assert staff_page.status_code == 200, path
+        assert "data-phins-share-view" not in staff_page.text.split("<head>", 1)[0], path
+        for mark in ('id="deck-assign"', 'id="deck-mode"', 'id="deck-scenes"', 'id="deck-upload"'):
+            assert mark in staff_page.text, (path, mark)
+        assert stored.split("<body>", 1)[1].split("<script", 1)[0] in staff_page.text, path
+        addressed = admin.get(f"{BASE_URL}{path}", params={"share": share["id"]}, timeout=10)
+        assert addressed.status_code == 200, path
+        assert 'data-phins-share-view="investor-deck"' in addressed.text.split("<head>", 1)[0], path
+        for mark in _DECK_EDITOR_MARKS:
+            assert mark not in addressed.text, (path, mark)
+
+    assert dict(portal.DESIGN_SETTINGS) == design_before
+    assert dict(portal.MEDIA_ASSETS) == media_before
+    assert bpm.compute_plan()["content_hash"] == canonical
