@@ -1125,8 +1125,11 @@ Environment variables commonly used:
  a checksummed pointer in `investor_deck_slide_media`
  (`GET`/`POST /api/admin/media/investor-deck/presentation`); a mismatch is
  omitted and the library file is not rewritten. Playback in that response
- is the stored `/…` or http(s) address, or `/media-files/{id}/…` when the
- stored address is a `data:` URL. The library record is not rewritten and
+ is the stored `/…` or http(s) address, or `/deck-media/{id}` when the only
+ address is a `data:` URL. `GET /deck-media/{id}` is `Cache-Control: private, no-store`.
+ A staff reader may stream a clip either deck already points at. An investor-deck
+ share streams only that deck's clips, and a Swiss Re share streams only the
+ Swiss Re scenes. The library record is not rewritten and
  the data URL is not copied into the JSON. The media dashboard loads the
  deck document with the staff bearer (`srcdoc`) because an iframe
  navigation does not send it; a failed plan read replaces “Loading the
@@ -1152,6 +1155,16 @@ Environment variables commonly used:
  dashboard **Staff · Share links**. A deck link is always `nda_required` and
  freezes the saved factor set the way a plan link does. A share viewer gets
  `can_assign: false`. The lab and the write routes stay admin or media.
+ An addressed deck link opens a reading copy in both languages
+ (`confidential_access.investor_deck_share_html`,
+ `data-phins-share-view="investor-deck"`): the language switch, Previous,
+ Next, and Present (`INVESTOR_DECK_READER_CONTROLS`). The server removes
+ the `data-phins-staff-only` blocks (combine-video selector, media,
+ watermark and slide-look editor, filmed-scene picker, editing note) and
+ the pitch-dashboard address before the page leaves. Any other control in
+ the page markup closes the link with the error page. Staff who open the
+ `?share=` address get that same page; the deck without it keeps the
+ editor. Mark a new editing control on that page `data-phins-staff-only`.
  The Swiss Re Israel script sheet (`/reinsurer-deck.html?sheet=1`, Hebrew
  on `/reinsurer-deck.he.html`) films each open scene, or the whole sheet,
  through that same 15-second send (`POST /api/admin/media/reinsurer-deck/send`)

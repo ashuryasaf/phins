@@ -139,6 +139,10 @@ INVESTOR_DECK_PAGES = (
     "/investor-deck.html",
     "/investor-deck.he.html",
 )
+INVESTOR_DECK_SHARE_VIEW = "investor-deck"
+# The controls an addressed deck link carries: the language switch,
+# Previous, Next, and Present. Any other control closes the page.
+INVESTOR_DECK_READER_CONTROLS = ("deck-lang", "deck-prev", "deck-next", "deck-full")
 
 # The Swiss Re Israel meeting deck (8 December 2026) in both languages is its
 # own scope: a share of either page also authorises the other language and
@@ -506,6 +510,90 @@ def legal_center_share_html(path: str, html: str, share_path: str = "") -> str:
         text = _LEGAL_HUB_CTA.sub(r"\1Open to read →\2", text)
     if _staff_link_survives(path, text):
         raise ValueError("a staff link survived the legal center share view")
+    return text
+
+
+_STAFF_LINK_TAG = re.compile(
+    r"<a\b(?P<attrs>[^<>]*\bdata-phins-staff-link\b[^<>]*)>", re.IGNORECASE
+)
+_STAFF_LINK_MARK = re.compile(
+    r"""\s*\bdata-phins-staff-link\b(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+))?""",
+    re.IGNORECASE,
+)
+_HREF_ATTR = re.compile(r"\s*" + _HREF_VALUE.pattern, re.IGNORECASE)
+_BODY_MARKUP = re.compile(r"<body\b[^>]*>(?P<markup>.*?)(?:<script\b|</body\s*>)", re.IGNORECASE | re.DOTALL)
+_CONTROL_TAG = re.compile(
+    r"<(?P<tag>a|button|select|input|textarea|label|fieldset|form)\b(?P<attrs>[^<>]*)>",
+    re.IGNORECASE,
+)
+_ID_VALUE = re.compile(
+    r"""\bid\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<bare>[^\s"'<>]+))""",
+    re.IGNORECASE,
+)
+
+
+def _unlink_staff_links(html: str) -> str:
+    """Leave a ``data-phins-staff-link`` anchor on the page without its address."""
+
+    def _plain(match: "re.Match[str]") -> str:
+        attrs = _STAFF_LINK_MARK.sub("", match.group("attrs"))
+        return f"<a{_HREF_ATTR.sub('', attrs)}>"
+
+    return _STAFF_LINK_TAG.sub(_plain, html)
+
+
+def _reader_control_ids(html: str) -> list:
+    """Ids of the controls in the page's own markup, or raise.
+
+    Only the markup before the page script is read; controls drawn by the
+    script are the slide dots. A control with no id, or a link with an
+    address and no id, is refused.
+    """
+    found = _BODY_MARKUP.search(html)
+    if not found:
+        raise ValueError("investor deck page has no body markup to read")
+    ids = []
+    for control in _CONTROL_TAG.finditer(found.group("markup")):
+        attrs = control.group("attrs")
+        named = _ID_VALUE.search(attrs)
+        if named:
+            ids.append(next(v for v in (named.group("dq"), named.group("sq"), named.group("bare")) if v is not None))
+            continue
+        if control.group("tag").lower() == "a" and not _HREF_VALUE.search(attrs):
+            continue
+        raise ValueError("an unnamed control survived the investor deck share view")
+    return ids
+
+
+def investor_deck_share_html(path: str, html: str) -> str:
+    """The investor deck page as the reader of an addressed link receives it.
+
+    The page is marked ``data-phins-share-view="investor-deck"``. Elements
+    marked ``data-phins-staff-only`` (the combine-video selector, the media,
+    watermark and slide-look editor, the filmed-scene picker and the editing
+    note) are removed, and a ``data-phins-staff-link`` anchor loses its
+    address. What is left must be exactly the language switch, Previous,
+    Next, and Present. Raises ``ValueError`` otherwise, so the caller serves
+    an error page and not the editing page. Nothing stored is read or written.
+    """
+    if not is_investor_deck_page(path):
+        return html
+    text = str(html or "")
+    match = _HTML_OPEN_TAG.search(text)
+    if not match:
+        raise ValueError("investor deck page has no <html> element to mark")
+    attrs = match.group("attrs")
+    if "data-phins-share-view" in attrs:
+        raise ValueError("investor deck page already carries a share-view mark")
+    marked = f'<html{attrs} data-phins-share-view="{INVESTOR_DECK_SHARE_VIEW}">'
+    text = text[: match.start()] + marked + text[match.end():]
+    text = _unlink_staff_links(_strip_staff_only(text))
+    if "data-phins-staff-link" in text:
+        raise ValueError("a staff link mark survived the investor deck share view")
+    if sorted(_reader_control_ids(text)) != sorted(INVESTOR_DECK_READER_CONTROLS):
+        raise ValueError("the investor deck share view carries a control it should not")
+    if _staff_link_survives(path, text):
+        raise ValueError("a staff link survived the investor deck share view")
     return text
 
 

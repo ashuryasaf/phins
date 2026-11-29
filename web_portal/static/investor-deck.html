@@ -25,6 +25,8 @@
     --line: #d5deea;
   }
   * { box-sizing: border-box; }
+  /* A hidden block stays hidden when its own rule sets display. */
+  [hidden] { display: none !important; }
   html, body { margin: 0; min-height: 100%; }
   body {
     background: #e8eef6;
@@ -174,7 +176,7 @@
 <body>
 <div class="deck-shell">
   <div class="deck-bar">
-    <a class="deck-brand" href="/pitch-dashboard.html#unified-business-plan-card">
+    <a class="deck-brand" data-phins-staff-link href="/pitch-dashboard.html#unified-business-plan-card">
       <img src="/phins-logo.svg" alt="PHINS emblem">
       <div>
         <div class="deck-word">PHINS</div>
@@ -182,14 +184,14 @@
       </div>
     </a>
     <div class="deck-actions">
-      <label>Combine video
+      <span data-phins-staff-only><label>Combine video
         <select id="deck-mode" class="deck-select" aria-label="Combine video">
           <option value="auto">With this slide</option>
           <option value="library">Library video</option>
           <option value="filmed">Filmed paragraphs</option>
           <option value="slide">Slides only</option>
         </select>
-      </label>
+      </label></span>
       <a class="deck-btn secondary" id="deck-lang" href="/investor-deck.he.html">עברית</a>
       <button type="button" class="deck-btn secondary" id="deck-prev">Previous</button>
       <button type="button" class="deck-btn secondary" id="deck-next">Next</button>
@@ -225,7 +227,7 @@
       <div id="deck-pos"></div>
     </footer>
   </article>
-  <div class="deck-assign" id="deck-assign" hidden>
+  <section class="deck-assign" id="deck-assign" hidden data-phins-staff-only>
     <label>Media library
       <select id="deck-videos" class="deck-select" aria-label="Media library video"></select>
     </label>
@@ -260,12 +262,12 @@
     </label>
     <button type="button" class="deck-btn" id="deck-chrome-save">Save this slide's look</button>
     <button type="button" class="deck-btn secondary" id="deck-chrome-clear">Clear this slide's look</button>
-  </div>
-  <section class="deck-scenes" id="deck-scenes" hidden>
+  </section>
+  <section class="deck-scenes" id="deck-scenes" hidden data-phins-staff-only>
     <h2 id="deck-scenes-title">Filmed scenes</h2>
     <div id="deck-scenes-list"></div>
   </section>
-  <p class="deck-note">Figures are filled from the current plan. A library video or image is a checksummed pointer, the same way landing, solutions, and login place a file. A watermark is a faint background of library images. The spoken line is the paragraph, including its figures. Choose which filmed scenes play; a hidden scene stays sealed and the library file is not rewritten. The plan, its factors, and the library files are not rewritten.</p>
+  <p class="deck-note" data-phins-staff-only>Figures are filled from the current plan. A library video or image is a checksummed pointer, the same way landing, solutions, and login place a file. A watermark is a faint background of library images. The spoken line is the paragraph, including its figures. Choose which filmed scenes play; a hidden scene stays sealed and the library file is not rewritten. The plan, its factors, and the library files are not rewritten.</p>
   <p class="deck-status" id="deck-status" role="status"></p>
 </div>
 <script src="/phins-doc-return.js"></script>
@@ -327,7 +329,9 @@
     }
   }
   if (params.get('embed') === '1' || framed.indexOf('embed=1') !== -1) document.body.classList.add('is-embed');
-  var wantEdit = params.get('edit') === '1';
+  // An addressed link is served as a reading copy: the language switch,
+  // Previous, Next, and Present. The server removes the editor from it.
+  var readerView = document.documentElement.getAttribute('data-phins-share-view') === 'investor-deck';
   function readHidden(raw) {
     var set = {};
     String(raw || '').split(',').forEach(function (key) {
@@ -460,6 +464,13 @@
   }
   function slide() {
     return state.slides[state.index] || null;
+  }
+  function canAssign() {
+    return !readerView && !!(state.data && state.data.can_assign);
+  }
+  function on(id, type, handler) {
+    var node = document.getElementById(id);
+    if (node) node.addEventListener(type, handler);
   }
   function shownFilmed(current) {
     return ((current && current.filmed) || []).filter(function (clip) {
@@ -614,6 +625,10 @@
     box.hidden = !warn;
     box.textContent = warn;
     var hash = plan && plan.content_hash ? String(plan.content_hash).slice(0, 12) : '';
+    if (readerView) {
+      setStatus('');
+      return;
+    }
     setStatus(
       (plan && plan.factors_source ? plan.factors_source + ' plan' : 'Plan') +
       (hash ? ' · ' + hash : '') +
@@ -711,7 +726,7 @@
     state.slides = Array.isArray(data.slides) ? data.slides : [];
     if (state.index >= state.slides.length) state.index = 0;
     var assign = document.getElementById('deck-assign');
-    if (assign) assign.hidden = !data.can_assign;
+    if (assign) assign.hidden = !canAssign();
     state.chromeSlide = null;
     render();
   }
@@ -729,7 +744,7 @@
       throw new Error((data && data.error) || (deckLang === 'he' ? 'המצגת לא נטענה' : 'The plan could not be loaded'));
     }
     applyPayload(data);
-    if (data.can_assign) {
+    if (canAssign()) {
       try { await loadLibrary(); }
       catch (err) { setStatus((err && err.message) || 'The media library could not be loaded'); }
     }
@@ -852,8 +867,8 @@
     }
     setStatus((asset.name || file.name) + ' is in the media library. The plan was not changed.');
   }
-  document.getElementById('deck-prev').addEventListener('click', function () { go(state.index - 1); });
-  document.getElementById('deck-next').addEventListener('click', function () { go(state.index + 1); });
+  on('deck-prev', 'click', function () { go(state.index - 1); });
+  on('deck-next', 'click', function () { go(state.index + 1); });
   document.addEventListener('change', function (event) {
     var box = event.target && event.target.getAttribute && event.target.getAttribute('data-scene-show');
     if (!box) return;
@@ -862,16 +877,16 @@
     syncHide();
     render();
   });
-  document.getElementById('deck-mode').addEventListener('change', function (event) {
+  on('deck-mode', 'change', function (event) {
     state.mode = event.target.value || 'auto';
     render();
   });
-  document.getElementById('deck-dots').addEventListener('click', function (event) {
+  on('deck-dots', 'click', function (event) {
     var button = event.target.closest('[data-dot]');
     if (!button) return;
     go(parseInt(button.getAttribute('data-dot'), 10));
   });
-  document.getElementById('deck-full').addEventListener('click', function () {
+  on('deck-full', 'click', function () {
     var stage = document.getElementById('deck-stage');
     if (document.fullscreenElement) {
       document.exitFullscreen();
@@ -879,7 +894,7 @@
     }
     if (stage.requestFullscreen) stage.requestFullscreen();
   });
-  document.getElementById('deck-combine').addEventListener('click', function () {
+  on('deck-combine', 'click', function () {
     var current = slide();
     var assetId = document.getElementById('deck-videos').value;
     if (!current || !assetId) {
@@ -890,14 +905,14 @@
       setStatus(err.message || 'The video could not be combined');
     });
   });
-  document.getElementById('deck-clear').addEventListener('click', function () {
+  on('deck-clear', 'click', function () {
     var current = slide();
     if (!current) return;
     postMedia({ slide_no: current.slide_no, clear: true, lang: deckLang }).catch(function (err) {
       setStatus(err.message || 'The video could not be removed');
     });
   });
-  document.getElementById('deck-watermark-set').addEventListener('click', function () {
+  on('deck-watermark-set', 'click', function () {
     var ids = [];
     var boxes = document.querySelectorAll('#deck-watermark-images input:checked');
     for (var i = 0; i < boxes.length; i += 1) ids.push(boxes[i].value);
@@ -909,17 +924,17 @@
       setStatus(err.message || 'The watermark could not be saved');
     });
   });
-  document.getElementById('deck-watermark-clear').addEventListener('click', function () {
+  on('deck-watermark-clear', 'click', function () {
     postWatermark({ watermark: true, clear: true, lang: deckLang }).catch(function (err) {
       setStatus(err.message || 'The watermark could not be removed');
     });
   });
-  document.getElementById('deck-refresh').addEventListener('click', function () {
+  on('deck-refresh', 'click', function () {
     loadLibrary().catch(function (err) {
       setStatus(err.message || 'The media library could not be loaded');
     });
   });
-  document.getElementById('deck-upload').addEventListener('change', function (event) {
+  on('deck-upload', 'change', function (event) {
     var file = event.target.files && event.target.files[0];
     event.target.value = '';
     if (!file) return;
@@ -927,7 +942,7 @@
       setStatus(err.message || 'The upload could not be stored');
     });
   });
-  document.getElementById('deck-chrome-save').addEventListener('click', function () {
+  on('deck-chrome-save', 'click', function () {
     var current = slide();
     if (!current) return;
     state.chromeSlide = null;
@@ -943,7 +958,7 @@
       setStatus(err.message || 'The slide look could not be saved');
     });
   });
-  document.getElementById('deck-chrome-clear').addEventListener('click', function () {
+  on('deck-chrome-clear', 'click', function () {
     var current = slide();
     if (!current) return;
     state.chromeSlide = null;
@@ -954,7 +969,7 @@
   window.addEventListener('message', function (event) {
     if (event.origin !== window.location.origin) return;
     if (!event.data || event.data.type !== 'phins-media-library-updated') return;
-    if (state.data && state.data.can_assign) {
+    if (canAssign()) {
       loadLibrary().catch(function () {});
     }
   });

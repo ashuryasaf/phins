@@ -1630,6 +1630,94 @@ def test_legal_center_share_view_refuses_what_it_cannot_remove_whole():
     assert "<p>Reader</p>" in ca.legal_center_share_html(ca.LEGAL_CENTER_PATH, page.format(body=kept[-1]))
 
 
+_DECK_READER_BAR = (
+    '<a id="deck-lang" href="/investor-deck.he.html">עברית</a>'
+    '<button type="button" id="deck-prev">Previous</button>'
+    '<button type="button" id="deck-next">Next</button>'
+    '<button type="button" id="deck-full">Present</button>'
+)
+
+
+def test_investor_deck_share_view_keeps_only_the_reader_controls():
+    """The page an addressed deck link opens: language, Previous, Next, Present."""
+    source = _static_text("investor-deck.html")
+    # A block whose own rule sets display is still closed by ``hidden``.
+    assert "[hidden] { display: none !important; }" in source
+    markup = source.split("<body>", 1)[1].split("<script", 1)[0]
+    assert markup.count("data-phins-staff-only") == 4
+    assert sorted(ca.INVESTOR_DECK_READER_CONTROLS) == ["deck-full", "deck-lang", "deck-next", "deck-prev"]
+    for path in ca.INVESTOR_DECK_PAGES:
+        shared = ca.investor_deck_share_html(path, source)
+        assert shared.count('data-phins-share-view="investor-deck"') == 1
+        assert '<html lang="en" data-phins-share-view="investor-deck">' in shared
+        assert sorted(ca._reader_control_ids(shared)) == sorted(ca.INVESTOR_DECK_READER_CONTROLS)
+        kept = shared.split("<body>", 1)[1].split("<script", 1)[0]
+        for gone in (
+            "deck-mode", "deck-assign", "deck-videos", "deck-combine", "deck-clear", "deck-upload",
+            "deck-refresh", "deck-watermark-images", "deck-watermark-set", "deck-watermark-clear",
+            "deck-theme-input", "deck-gradient", "deck-wash", "deck-embed-image", "deck-chrome-save",
+            "deck-chrome-clear", "deck-scenes", "deck-note", "<select", "<input", "<label", "<fieldset",
+            "data-phins-staff", "pitch-dashboard",
+        ):
+            assert gone not in kept, (path, gone)
+        # The slide, its navigation, and the page script are the stored ones.
+        for stays in ('id="deck-stage"', 'id="deck-dots"', 'id="deck-pos"', 'id="deck-warn"',
+                      'id="deck-status"', '<a class="deck-brand">'):
+            assert stays in kept, (path, stays)
+        assert shared.split("<script>", 1)[1] == source.split("<script>", 1)[1]
+        assert shared.split("<body>", 1)[0].replace(
+            ' data-phins-share-view="investor-deck"', "", 1
+        ) == source.split("<body>", 1)[0]
+        # A page that is already marked is not marked again.
+        with pytest.raises(ValueError):
+            ca.investor_deck_share_html(path, shared)
+    # Any other page is returned as it is.
+    assert ca.investor_deck_share_html("/reinsurer-deck.html", source) == source
+    assert ca.investor_deck_share_html("/pitch-dashboard.html", "<p>x</p>") == "<p>x</p>"
+
+
+def test_investor_deck_share_view_refuses_a_control_it_was_not_given():
+    page = '<html lang="en"><head></head><body>{body}<script>var a = 1;</script></body></html>'
+    shared = ca.investor_deck_share_html("/investor-deck.html", page.format(body=_DECK_READER_BAR))
+    assert 'data-phins-share-view="investor-deck"' in shared
+    kept = (
+        '<span data-phins-staff-only><label>Combine video<select id="deck-mode"></select></label></span>',
+        '<section id="deck-assign" data-phins-staff-only><div><input id="deck-upload" type="file"></div></section>',
+        '<a class="deck-brand" data-phins-staff-link href="/pitch-dashboard.html#unified-business-plan-card">PHINS</a>',
+        '<a class="deck-brand">PHINS</a>',
+        '<div id="deck-dots"></div>',
+    )
+    for body in kept:
+        shared = ca.investor_deck_share_html("/investor-deck.he.html", page.format(body=_DECK_READER_BAR + body))
+        assert "data-phins-staff" not in shared and "pitch-dashboard" not in shared
+        assert "deck-mode" not in shared and "deck-upload" not in shared
+    refused = (
+        # An editing control with no staff-only mark.
+        _DECK_READER_BAR + '<select id="deck-mode"><option>Library video</option></select>',
+        _DECK_READER_BAR + '<button type="button" id="deck-combine">Combine with this slide</button>',
+        _DECK_READER_BAR + '<input id="deck-upload" type="file">',
+        _DECK_READER_BAR + "<button type=button>Unnamed</button>",
+        _DECK_READER_BAR + "<label>Slide theme</label>",
+        _DECK_READER_BAR + '<a href="/media-library.html">Library</a>',
+        # A staff link with no mark, and a staff-only block that would leave its tail.
+        _DECK_READER_BAR + '<a id="deck-home" href="/pitch-dashboard.html">Pitch</a>',
+        _DECK_READER_BAR + '<div data-phins-staff-only><div>inner</div><button id="deck-clear">x</button></div>',
+        _DECK_READER_BAR + '<nav data-phins-staff-only><button id="deck-clear">x</button></nav>',
+        # A reader control that is missing or repeated.
+        _DECK_READER_BAR.replace('<button type="button" id="deck-full">Present</button>', ""),
+        _DECK_READER_BAR + '<button type="button" id="deck-next">Next</button>',
+        # A staff address on a reader control.
+        _DECK_READER_BAR.replace('href="/investor-deck.he.html"', 'href="/admin-media.html#investor-deck"'),
+    )
+    for body in refused:
+        with pytest.raises(ValueError):
+            ca.investor_deck_share_html("/investor-deck.html", page.format(body=body))
+    with pytest.raises(ValueError):
+        ca.investor_deck_share_html("/investor-deck.html", "<body>" + _DECK_READER_BAR + "</body>")
+    with pytest.raises(ValueError):
+        ca.investor_deck_share_html("/investor-deck.html", '<html lang="en"><p>no body</p></html>')
+
+
 # Marker bytes that are in the file and not on the gate page.
 _PLAIN_FILES = {
     "/pitch-dashboard.html": b'id="investor-documents-section"',
