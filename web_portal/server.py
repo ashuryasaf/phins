@@ -19603,13 +19603,37 @@ def scope_customer_record(session: dict[str, str] | None,
     return authorize_customer_data(session, requested_customer_id, resource_type)
 
 
+# Roles that may resolve *any* customer id on authorize_customer_data.
+# Explicit (not a live link to OPERATIONAL_STAFF_ROLES) so a future hierarchy
+# addition does not silently widen this book-read gate. vs the historical
+# allow-list this adds: adjuster (claims alias), actuary, compliance, founder
+# — the same operational staff who already open shared book surfaces.
+CUSTOMER_BOOK_READ_ROLES = frozenset({
+    'admin',
+    'underwriter',
+    'claims',
+    'claims_adjuster',
+    'adjuster',
+    'accountant',
+    'actuary',
+    'compliance',
+    'founder',
+})
+
+# Private-portal roles that still own one customer row after role-switch.
+_CUSTOMER_BOOK_OWN_ROLES = frozenset({'customer', 'agent', 'supplier'})
+
+
 def authorize_customer_data(session: dict[str, str] | None, 
                             requested_customer_id: str | None,
                             resource_type: str = 'data') -> tuple[bool, str | None, str | None]:
     """
     Authorize customer data access - enforces strict data isolation for customers.
     
-    SECURITY: Customers can ONLY access their own data. Admin/staff can access any customer's data.
+    SECURITY: Customers (and agent/supplier sessions that still carry a
+    customer_id) can ONLY access their own data. Named staff roles in
+    ``CUSTOMER_BOOK_READ_ROLES`` can access any customer's data. Money writes
+    still go through ``_enforce_customer_write(allow_staff=...)``.
     
     Args:
         session: User session dict with 'customer_id', 'role', 'username'
@@ -19632,40 +19656,34 @@ def authorize_customer_data(session: dict[str, str] | None,
 
     # Effective role (role-switch aware). Prefer the same helper every other
     # ownership gate uses so a customer→agent/supplier session cannot be
-    # treated as staff by reading USERS.role alone, and operational staff
-    # (including actuary/compliance) stay aligned with access_hierarchy.
+    # treated as staff by reading USERS.role alone.
     user = get_session_user(session) or {}
     user_role = get_effective_role(session)
     session_customer_id = user.get('customer_id') or session.get('customer_id')
     username = session.get('username', 'unknown')
 
-    # Operational staff may read any customer's book. Money writes still go
-    # through _enforce_customer_write(allow_staff=...).
-    if is_operational_staff_role(user_role):
+    if user_role in CUSTOMER_BOOK_READ_ROLES:
         resolved_id = requested_customer_id or session_customer_id
         return True, resolved_id, None
 
-    # For customer role, enforce strict data isolation
-    if user_role == 'customer':
-        # Customer must have a customer_id in their session
+    # Customer, or a role-switched agent/supplier that still owns one row.
+    # Own-row only — never another customer's book.
+    if user_role in _CUSTOMER_BOOK_OWN_ROLES:
         if not session_customer_id:
-            print(f"⚠️ ACCESS DENIED: Customer '{username}' has no customer_id in session")
+            print(f"⚠️ ACCESS DENIED: {user_role} '{username}' has no customer_id in session")
             return False, None, 'Customer session invalid - no customer_id'
 
-        # If no specific ID requested, use session's customer_id
         if not requested_customer_id:
             return True, session_customer_id, None
 
-        # If specific ID requested, it MUST match session's customer_id
         if requested_customer_id != session_customer_id:
-            print(f"⚠️ ACCESS VIOLATION: Customer '{username}' ({session_customer_id}) attempted to access "
+            print(f"⚠️ ACCESS VIOLATION: {user_role} '{username}' ({session_customer_id}) attempted to access "
                   f"{resource_type} for customer '{requested_customer_id}'")
             return False, None, f'Access denied - you can only access your own {resource_type}'
 
-        # Authorized - accessing own data
         return True, session_customer_id, None
 
-    # Unknown / private-portal role - default deny
+    # Unknown / private-portal role without a customer row - default deny
     print(f"⚠️ ACCESS DENIED: Unknown role '{user_role}' for user '{username}'")
     return False, None, 'Access denied - invalid role'
 

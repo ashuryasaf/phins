@@ -155,3 +155,47 @@ def test_role_switch_revokes_prior_jti(monkeypatch):
 
     portal.SESSIONS.pop(switched["token"], None)
     portal.CUSTOMERS.pop(customer_id, None)
+
+
+def test_customer_book_read_roles_are_explicit_and_include_actuary():
+    import web_portal.server as portal
+    from security.access_hierarchy import OPERATIONAL_STAFF_ROLES
+
+    # Historical allow-list plus the operational roles that already open
+    # shared book surfaces. Kept as an explicit frozenset (not a live link).
+    assert "actuary" in portal.CUSTOMER_BOOK_READ_ROLES
+    assert "compliance" in portal.CUSTOMER_BOOK_READ_ROLES
+    assert "founder" in portal.CUSTOMER_BOOK_READ_ROLES
+    assert "adjuster" in portal.CUSTOMER_BOOK_READ_ROLES
+    assert portal.CUSTOMER_BOOK_READ_ROLES <= OPERATIONAL_STAFF_ROLES
+
+
+def test_authorize_customer_data_actuary_may_read_any_row():
+    import web_portal.server as portal
+
+    session = {"username": "actuary", "role": "actuary", "customer_id": None}
+    ok, cid, err = portal.authorize_customer_data(session, "CUST-OTHER", "premium")
+    assert ok and cid == "CUST-OTHER" and err is None
+
+
+def test_authorize_customer_data_agent_session_is_own_row_only(monkeypatch):
+    import web_portal.server as portal
+
+    own = "CUST-OWN-AGENT"
+    other = "CUST-OTHER-AGENT"
+    # Role-switch aware: USERS.role stays customer, session role is agent.
+    monkeypatch.setattr(
+        portal, "get_session_user",
+        lambda _s: {"role": "customer", "customer_id": own},
+    )
+    session = {
+        "username": "agent.own@example.com",
+        "role": "agent",
+        "customer_id": own,
+    }
+    assert portal.get_effective_role(session) == "agent"
+    ok, cid, err = portal.authorize_customer_data(session, own, "savings")
+    assert ok and cid == own and err is None
+    denied, cid2, err2 = portal.authorize_customer_data(session, other, "savings")
+    assert not denied and cid2 is None and err2
+    assert "denied" in err2.lower()
