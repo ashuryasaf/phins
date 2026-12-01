@@ -8183,7 +8183,7 @@ def media_pipeline_health(*, include_live_check: bool = False) -> Dict[str, Any]
             'detail': str(live.get('detail') or ''),
             'cached': bool(live.get('cached')),
         }
-        if live.get('detail') == 'rejected':
+        if live.get('detail') in {'rejected', 'edge_blocked'}:
             providers_enabled['replicate'] = False
             snapshot['providers_enabled'] = providers_enabled
             snapshot['any_connected'] = any(providers_enabled.values())
@@ -8250,7 +8250,7 @@ def diagnose_media_video_providers() -> Dict[str, Any]:
     replicate_live: Dict[str, Any] = {}
     if replicate_token_present and _replicate_live_check_enabled():
         replicate_live = probe_replicate_account_cached()
-        if replicate_live.get('detail') == 'rejected':
+        if replicate_live.get('detail') in {'rejected', 'edge_blocked'}:
             replicate_enabled = False
     if not replicate_token_present:
         replicate_reason = 'REPLICATE_API_TOKEN environment variable is not set on the server.'
@@ -8258,6 +8258,13 @@ def diagnose_media_video_providers() -> Dict[str, Any]:
         replicate_reason = 'Connected via REPLICATE_API_TOKEN. Replicate accepted the token.'
     elif replicate_live.get('detail') == 'rejected':
         replicate_reason = 'REPLICATE_API_TOKEN was rejected by Replicate.'
+    elif replicate_live.get('detail') == 'edge_blocked':
+        replicate_reason = (
+            'REPLICATE_API_TOKEN is set, but Cloudflare Browser Integrity Check '
+            'blocked the client (error code 1010). PHINS sends User-Agent '
+            'PHINS-Platform/1.0 — redeploy and retry. If it persists, the '
+            'Railway egress IP may be banned at Replicate/Cloudflare.'
+        )
     elif replicate_live:
         replicate_reason = 'REPLICATE_API_TOKEN is set. Live check did not complete.'
     else:

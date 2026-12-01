@@ -13,6 +13,7 @@ import base64
 import hashlib
 import hmac
 import json
+import urllib.error
 from typing import Any, Dict
 
 import pytest
@@ -68,6 +69,7 @@ def test_submit_targets_the_official_model_endpoint_and_keeps_the_token_out_of_t
     def fake_read(request, **kwargs):
         captured["url"] = request.full_url
         captured["auth"] = request.get_header("Authorization")
+        captured["user_agent"] = request.get_header("User-agent")
         captured["body"] = json.loads(request.data.decode("utf-8"))
         captured["operation"] = kwargs.get("operation")
         return {
@@ -92,6 +94,7 @@ def test_submit_targets_the_official_model_endpoint_and_keeps_the_token_out_of_t
     assert result["provider_job_id"] == "pred123"
     assert captured["url"] == "https://api.replicate.com/v1/models/google/veo-3.1-fast/predictions"
     assert captured["auth"] == "Bearer r8_test_token_value"
+    assert captured["user_agent"] == "PHINS-Platform/1.0 (media-generation)"
     assert captured["operation"] == "submit"
     body = captured["body"]
     assert body["webhook"].startswith("https://www.phins.ai/")
@@ -232,6 +235,97 @@ def test_custom_owner_model_is_accepted_and_garbage_is_not():
     assert not MediaGenerationService.replicate_model_id_ok("not a model")
     assert not MediaGenerationService.replicate_model_id_ok("../etc/passwd")
     assert not MediaGenerationService.replicate_model_id_ok("https://evil.example/model")
+
+
+def test_cloudflare_1010_is_explained_and_not_treated_as_a_bad_token(monkeypatch):
+    from services import media_generation_service as mgs
+
+    detail = mgs._extract_provider_error_detail(b"error code: 1010")
+    assert "1010" in detail
+    assert "Browser Integrity Check" in detail
+    assert "User-Agent" in detail
+
+    service = _service(monkeypatch)
+
+    class _Forbidden(urllib.error.HTTPError):
+        def __init__(self):
+            super().__init__(
+                "https://api.replicate.com/v1/account",
+                403,
+                "Forbidden",
+                hdrs=None,
+                fp=None,
+            )
+
+        def read(self, *args, **kwargs):
+            return b"error code: 1010"
+
+    def boom(request, timeout=8, allowed_schemes=("https",)):
+        raise _Forbidden()
+
+    monkeypatch.setattr(mgs, "validated_urlopen", boom)
+    probe = service.probe_replicate_account()
+    assert probe["ok"] is False
+    assert probe["http_status"] == 403
+    assert probe["detail"] == "edge_blocked"
+
+    # A plain 401 stays a token rejection.
+    class _Unauthorized(urllib.error.HTTPError):
+        def __init__(self):
+            super().__init__(
+                "https://api.replicate.com/v1/account",
+                401,
+                "Unauthorized",
+                hdrs=None,
+                fp=None,
+            )
+
+        def read(self, *args, **kwargs):
+            return b'{"detail":"You did not pass a valid authentication token"}'
+
+    def boom401(request, timeout=8, allowed_schemes=("https",)):
+        raise _Unauthorized()
+
+    monkeypatch.setattr(mgs, "validated_urlopen", boom401)
+    assert service.probe_replicate_account()["detail"] == "rejected"
+
+
+def test_submit_surfaces_cloudflare_1010_in_the_media_error(monkeypatch):
+    import io
+    from services import media_generation_service as mgs
+    import services.external_call_gateway as gateway_mod
+
+    service = _service(monkeypatch)
+
+    class _Gw:
+        def call(self, provider_kind, request_fn, **kwargs):
+            return request_fn()
+
+    monkeypatch.setattr(gateway_mod, "get_gateway", lambda: _Gw())
+
+    class _Forbidden(urllib.error.HTTPError):
+        def __init__(self):
+            super().__init__(
+                "https://api.replicate.com/v1/models/google/veo-3.1-fast/predictions",
+                403,
+                "Forbidden",
+                hdrs=None,
+                fp=io.BytesIO(b"error code: 1010"),
+            )
+
+    def boom(request, timeout=60, allowed_schemes=("https",)):
+        # Confirm the UA was forced before the open.
+        assert request.get_header("User-agent") == "PHINS-Platform/1.0 (media-generation)"
+        raise _Forbidden()
+
+    monkeypatch.setattr(mgs, "validated_urlopen", boom)
+    with pytest.raises(MediaGenerationError, match="1010") as raised:
+        service.submit_video_generation(
+            provider="replicate",
+            prompt="A short story.",
+            title="Story",
+        )
+    assert "Browser Integrity Check" in str(raised.value)
 
 
 def test_seedance_receives_the_next_photo_and_veo_does_not(monkeypatch):

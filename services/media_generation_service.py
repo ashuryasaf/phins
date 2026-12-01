@@ -53,9 +53,39 @@ from security.network import validated_urlopen
 #: Agent attribution for gateway budgets and usage rows (agent_runtime id).
 _MEDIA_AGENT_ID = "video_agents"
 
+#: Cloudflare Browser Integrity Check bans the default ``Python-urllib/…``
+#: User-Agent with ``error code: 1010``. A descriptive app UA is enough for
+#: api.replicate.com (and keeps Gemini/Kling clients honest too).
+_MEDIA_USER_AGENT = "PHINS-Platform/1.0 (media-generation)"
+_CLOUDFLARE_1010_HINT = (
+    "Cloudflare Browser Integrity Check blocked this client (error code 1010). "
+    "PHINS sends User-Agent PHINS-Platform/1.0; if this persists the egress IP "
+    "may be banned — retry later or contact Replicate support."
+)
+
 
 class MediaGenerationError(RuntimeError):
     """Raised when a media generation provider call fails."""
+
+
+def _apply_media_user_agent(request: urllib.request.Request) -> None:
+    """Force the PHINS media User-Agent onto an outbound urllib request."""
+    # urllib normalises the lookup key to ``User-agent``. Overwrite whatever
+    # the library defaulted to so Cloudflare BIC never sees Python-urllib/*.
+    request.headers["User-agent"] = _MEDIA_USER_AGENT
+    try:
+        request.unredirected_hdrs.pop("User-agent", None)
+        request.unredirected_hdrs.pop("User-Agent", None)
+    except Exception:  # noqa: BLE001 - header map shape varies by Python
+        pass
+
+
+def _cloudflare_browser_integrity_block(body_bytes: bytes) -> bool:
+    """True when the body is Cloudflare's plain-text ``error code: 1010``."""
+    if not body_bytes:
+        return False
+    text = body_bytes.decode("utf-8", errors="replace").strip().lower()
+    return "error code: 1010" in text
 
 
 def _extract_provider_error_detail(body_bytes: bytes) -> str:
@@ -69,6 +99,8 @@ def _extract_provider_error_detail(body_bytes: bytes) -> str:
     text = text.strip()
     if not text:
         return ""
+    if _cloudflare_browser_integrity_block(body_bytes):
+        return _CLOUDFLARE_1010_HINT
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
@@ -344,18 +376,29 @@ class MediaGenerationService:
             # A prediction or webhook payload can name any host, so the bearer
             # token only ever goes to the API host. Delivery URLs are public
             # and need no credential.
-            headers = {}
+            headers = {"User-Agent": _MEDIA_USER_AGENT}
             if self._is_replicate_api_host(parsed.hostname):
                 headers["Authorization"] = f"Bearer {self._replicate_api_token}"
         else:
             raise MediaGenerationError(f"Unsupported video provider: {provider}")
 
+        if "User-Agent" not in headers and "User-agent" not in headers:
+            headers["User-Agent"] = _MEDIA_USER_AGENT
         request = urllib.request.Request(download_url, headers=headers, method="GET")
+        _apply_media_user_agent(request)
         try:
             response_ctx = validated_urlopen(request, timeout=300, allowed_schemes=("https",))
         except urllib.error.HTTPError as exc:
             if provider_name == "replicate":
-                raise MediaGenerationError(f"Replicate download failed with HTTP {exc.code}") from exc
+                try:
+                    body_bytes = exc.read() or b""
+                except Exception:  # noqa: BLE001 - defensive
+                    body_bytes = b""
+                detail = _extract_provider_error_detail(body_bytes)
+                message = f"Replicate download failed with HTTP {exc.code}"
+                if detail:
+                    message = f"{message}: {detail}"
+                raise MediaGenerationError(message) from exc
             raise
         with response_ctx as response:
             content_type = response.headers.get("Content-Type", "video/mp4").split(";", 1)[0].strip() or "video/mp4"
@@ -402,6 +445,8 @@ class MediaGenerationService:
             headers={
                 "Authorization": f"Bearer {self._replicate_api_token}",
                 "Content-Type": "application/json",
+                "User-Agent": _MEDIA_USER_AGENT,
+                "Accept": "application/json",
             },
             method="POST",
         )
@@ -419,9 +464,14 @@ class MediaGenerationService:
         url = f"{self._replicate_base_url}/v1/account"
         request = urllib.request.Request(
             url,
-            headers={"Authorization": f"Bearer {self._replicate_api_token}"},
+            headers={
+                "Authorization": f"Bearer {self._replicate_api_token}",
+                "User-Agent": _MEDIA_USER_AGENT,
+                "Accept": "application/json",
+            },
             method="GET",
         )
+        _apply_media_user_agent(request)
         try:
             with validated_urlopen(request, timeout=8, allowed_schemes=("https",)) as response:
                 response.read()
@@ -429,7 +479,19 @@ class MediaGenerationService:
             return {"ok": 200 <= status < 300, "http_status": status, "detail": "accepted"}
         except urllib.error.HTTPError as exc:
             status = int(getattr(exc, "code", 0) or 0)
-            detail = "rejected" if status in {401, 403} else "http_error"
+            try:
+                body_bytes = exc.read() or b""
+            except Exception:  # noqa: BLE001 - defensive
+                body_bytes = b""
+            if status == 401:
+                detail = "rejected"
+            elif _cloudflare_browser_integrity_block(body_bytes):
+                # Not a bad token — Cloudflare BIC blocked urllib before Replicate.
+                detail = "edge_blocked"
+            elif status == 403:
+                detail = "rejected"
+            else:
+                detail = "http_error"
             return {"ok": False, "http_status": status, "detail": detail}
         except Exception:
             return {"ok": False, "http_status": 0, "detail": "unreachable"}
@@ -492,6 +554,8 @@ class MediaGenerationService:
             headers={
                 "Authorization": f"Bearer {self._replicate_api_token}",
                 "Content-Type": "application/json",
+                "User-Agent": _MEDIA_USER_AGENT,
+                "Accept": "application/json",
             },
             method="POST",
         )
@@ -539,7 +603,11 @@ class MediaGenerationService:
             )
         request = urllib.request.Request(
             status_url,
-            headers={"Authorization": f"Bearer {self._replicate_api_token}"},
+            headers={
+                "Authorization": f"Bearer {self._replicate_api_token}",
+                "User-Agent": _MEDIA_USER_AGENT,
+                "Accept": "application/json",
+            },
             method="GET",
         )
         body = self._read_json_with_diagnostics(
@@ -1354,6 +1422,8 @@ class MediaGenerationService:
         the UI.
         """
         from services.external_call_gateway import GatewayError, get_gateway
+
+        _apply_media_user_agent(request)
 
         def request_fn() -> bytes:
             with validated_urlopen(request, timeout=timeout, allowed_schemes=("https",)) as response:
