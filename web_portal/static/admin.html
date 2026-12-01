@@ -2299,6 +2299,9 @@
       <div id="mkt-agent-status" style="background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.2); border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; font-size: 0.88rem;">
         Ready to generate campaign intelligence.
       </div>
+      <div id="mkt-provider-diagnostics" style="display:none; background: rgba(15, 118, 110, 0.16); border: 1px solid rgba(94, 234, 212, 0.35); border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; font-size: 0.82rem; line-height: 1.45;">
+        Checking Replicate / Gemini / Kling connection…
+      </div>
       <div id="mkt-video-job-status" style="display:none; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.18); border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; font-size: 0.82rem; line-height: 1.45;">
         No provider video jobs yet.
       </div>
@@ -2351,6 +2354,9 @@
         </button>
         <button onclick="loadMarketingVideoJobs({ silent: false })" style="background:rgba(227,191,111,0.14);color:#f7e2a0;border:1px solid rgba(227,191,111,0.55);padding:7px 12px;border-radius:8px;cursor:pointer;font-weight:700;">
           Refresh Video Jobs
+        </button>
+        <button type="button" onclick="diagnoseMarketingVideoProviders(true)" style="background:rgba(94,234,212,0.12);color:#99f6e4;border:1px solid rgba(94,234,212,0.45);padding:7px 12px;border-radius:8px;cursor:pointer;font-weight:700;">
+          Diagnose Provider Connection
         </button>
       </div>
 
@@ -5546,7 +5552,67 @@
       }
     }
 
+    function renderMarketingProviderDiagnostics(diag, opts = {}) {
+      const panel = document.getElementById('mkt-provider-diagnostics');
+      if (!panel) return;
+      const providers = diag?.providers || {};
+      const pipeline = diag?.pipeline || {};
+      const rows = Object.entries(providers).map(([name, cfg]) => {
+        const enabled = Boolean(cfg?.enabled);
+        const state = enabled ? 'connected' : 'unavailable';
+        const label = String(cfg?.label || name).trim() || name;
+        const reason = String(cfg?.reason || '').trim();
+        const live = cfg?.live_check && (cfg.live_check.detail || cfg.live_check.ok != null)
+          ? ` · live check: ${cfg.live_check.ok ? 'ok' : (cfg.live_check.detail || 'failed')}${cfg.live_check.cached ? ' (cached)' : ''}`
+          : '';
+        return `<div style="margin-top:6px;"><strong>${escapeMarketingHtml(label)}</strong> (${state})<br><span style="opacity:0.85;">${escapeMarketingHtml(reason)}${escapeMarketingHtml(live)}</span></div>`;
+      }).join('');
+      const heading = opts.errorPrefix
+        ? `<div style="font-weight:700;margin-bottom:6px;">${escapeMarketingHtml(opts.errorPrefix)}</div>`
+        : '<div style="font-weight:700;margin-bottom:6px;">Provider connectivity (Growth Agent → Replicate pipeline)</div>';
+      const inFlight = Number(pipeline.in_flight || 0);
+      const queueDepth = Number(pipeline.submission_queue_depth || 0);
+      const pipelineLine = `<div style="margin-top:8px;opacity:0.78;font-size:0.78rem;">Webhook base: ${diag?.media_callback_base_url_configured ? 'yes' : 'no'} · Completion: ${escapeMarketingHtml(diag?.default_completion_mode || 'poll')} · Scheduler: ${escapeMarketingHtml(diag?.poll_scheduler || pipeline.poll_scheduler || 'thread')} · In flight: ${inFlight} · Submit queue: ${queueDepth} · Default: ${escapeMarketingHtml(diag?.default_provider || 'gemini')}</div>`;
+      panel.style.display = 'block';
+      panel.innerHTML = heading + (rows || 'No providers reported.') + pipelineLine;
+      applyMarketingProviderCapabilities({
+        providers,
+        default_provider: diag?.default_provider,
+      });
+    }
+
+    async function diagnoseMarketingVideoProviders(forceShow = false) {
+      const panel = document.getElementById('mkt-provider-diagnostics');
+      try {
+        const response = await fetch('/api/admin/media/video-providers/diagnose', {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (!response.ok) {
+          throw new Error(`provider diagnose failed (${response.status})`);
+        }
+        const data = await response.json();
+        const diag = data?.diagnostics || {};
+        renderMarketingProviderDiagnostics(diag);
+        if (!forceShow && diag?.any_connected && panel) {
+          panel.style.display = 'none';
+        }
+        return diag;
+      } catch (err) {
+        if (panel) {
+          panel.style.display = 'block';
+          panel.innerHTML = `<div style="font-weight:700;margin-bottom:6px;">Provider connectivity</div><div>Failed to retrieve diagnostics: ${escapeMarketingHtml(err.message || String(err))}</div>`;
+        }
+        return null;
+      }
+    }
+
     async function loadMarketingProviderCapabilities() {
+      // Prefer diagnose so a rejected REPLICATE_API_TOKEN disables Replicate
+      // in the Growth Agent menu the same way Video Agents does.
+      const diag = await diagnoseMarketingVideoProviders(false);
+      if (diag && diag.providers) {
+        return;
+      }
       try {
         const response = await fetch('/api/admin/media/video-providers', {
           headers: { 'Authorization': `Bearer ${token}` }

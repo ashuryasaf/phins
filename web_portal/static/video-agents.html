@@ -936,9 +936,14 @@
             const heading = opts.errorPrefix
                 ? `<div style="font-weight:700;margin-bottom:6px;">${escapeHtml(opts.errorPrefix)}</div>`
                 : '<div style="font-weight:700;margin-bottom:6px;">Provider connectivity</div>';
+            const pipeline = diag?.pipeline || {};
+            const replicateLive = providers?.replicate?.live_check || {};
+            const liveBit = replicateLive.detail || replicateLive.ok != null
+                ? ` · Replicate live: ${replicateLive.ok ? 'ok' : (replicateLive.detail || 'failed')}${replicateLive.cached ? ' (cached)' : ''}`
+                : '';
             panel.style.display = 'block';
             panel.innerHTML = heading + (rows || 'No providers reported.') +
-                `<div style="margin-top:8px;opacity:0.7;font-size:0.78rem;">Webhook base URL configured: ${diag?.media_callback_base_url_configured ? 'yes' : 'no'} · Default completion mode: ${escapeHtml(diag?.default_completion_mode || 'poll')} · Default provider: ${escapeHtml(diag?.default_provider || 'gemini')}</div>`;
+                `<div style="margin-top:8px;opacity:0.7;font-size:0.78rem;">Webhook base URL configured: ${diag?.media_callback_base_url_configured ? 'yes' : 'no'} · Default completion mode: ${escapeHtml(diag?.default_completion_mode || 'poll')} · Poll scheduler: ${escapeHtml(diag?.poll_scheduler || pipeline.poll_scheduler || 'thread')} · In flight: ${Number(pipeline.in_flight || 0)} · Submit queue: ${Number(pipeline.submission_queue_depth || 0)} · Default provider: ${escapeHtml(diag?.default_provider || 'gemini')}${escapeHtml(liveBit)}</div>`;
             applyProviderCapabilities({ providers, default_provider: diag?.default_provider });
         }
 
