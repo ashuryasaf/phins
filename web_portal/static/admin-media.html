@@ -1185,6 +1185,20 @@
                 </div>
             </div>
 
+            <section class="growth-bridge-section" id="media-pipeline-health" style="margin:0 0 16px;">
+                <div class="growth-bridge-header">
+                    <h2 style="margin:0;font-size:1rem;">Media pipeline · Replicate connection</h2>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <button class="btn btn-secondary" type="button" onclick="loadMediaPipelineHealth(true)">Diagnose</button>
+                        <a href="#growth-agent" onclick="switchMainTab('growth-agent');return false;" class="btn btn-secondary">Growth Agent</a>
+                        <a href="#video-agents" onclick="switchMainTab('video-agents');return false;" class="btn btn-secondary">Video Agents</a>
+                    </div>
+                </div>
+                <div id="media-pipeline-health-body" class="growth-status" style="margin-top:10px;">
+                    Checking provider connection…
+                </div>
+            </section>
+
         <section class="storyboard-embed-section" style="margin: 0 0 16px;">
             <div class="embed-frame-bar">
                 <div class="embed-frame-title">Storyboard editor</div>
@@ -2810,8 +2824,71 @@ Notes:
                 loadAssignments(),
                 loadDesignSettings(),
                 loadGrowthBridgeCampaign(),
+                loadMediaPipelineHealth(false),
             ]).catch(err => console.error('Dashboard init error:', err));
         });
+
+        function escapeMediaHealthHtml(value) {
+            return String(value == null ? '' : value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+        }
+
+        async function loadMediaPipelineHealth(forceShow) {
+            const body = document.getElementById('media-pipeline-health-body');
+            if (!body) return;
+            const token = getToken();
+            if (!token) {
+                body.textContent = 'Sign in as admin or media to check provider connection.';
+                return;
+            }
+            try {
+                const response = await fetch('/api/admin/media/video-providers/diagnose', {
+                    headers: { 'Authorization': `Bearer ${token}` }
+                });
+                if (!response.ok) {
+                    throw new Error('diagnose failed (' + response.status + ')');
+                }
+                const data = await response.json();
+                const diag = data.diagnostics || {};
+                const providers = diag.providers || {};
+                const pipeline = diag.pipeline || {};
+                const chips = Object.keys(providers).map(function (name) {
+                    const cfg = providers[name] || {};
+                    const on = Boolean(cfg.enabled);
+                    const label = String(cfg.label || name);
+                    const live = cfg.live_check && (name === 'replicate')
+                        ? (cfg.live_check.ok ? ' · live ok' : (' · live ' + (cfg.live_check.detail || 'failed')))
+                        : '';
+                    return '<span class="growth-chip"' + (on ? '' : ' style="opacity:0.55;"') + '><strong>'
+                        + escapeMediaHealthHtml(label) + '</strong> '
+                        + (on ? 'connected' : 'unavailable')
+                        + escapeMediaHealthHtml(live)
+                        + '</span>';
+                }).join('');
+                const summary = '<div class="growth-bridge-kpis" style="margin:0 0 8px;">' + (chips || '<span class="growth-chip">No providers</span>') + '</div>'
+                    + '<div style="font-size:0.82rem;line-height:1.45;opacity:0.9;">'
+                    + 'Webhook base: ' + (diag.media_callback_base_url_configured ? 'yes' : 'no')
+                    + ' · Completion: ' + escapeMediaHealthHtml(diag.default_completion_mode || 'poll')
+                    + ' · Scheduler: ' + escapeMediaHealthHtml(diag.poll_scheduler || pipeline.poll_scheduler || 'thread')
+                    + ' · In flight: ' + Number(pipeline.in_flight || 0)
+                    + ' · Submit queue: ' + Number(pipeline.submission_queue_depth || 0)
+                    + ' · Default: ' + escapeMediaHealthHtml(diag.default_provider || 'gemini')
+                    + '</div>'
+                    + (providers.replicate && providers.replicate.reason
+                        ? '<div style="margin-top:8px;font-size:0.8rem;opacity:0.85;">' + escapeMediaHealthHtml(providers.replicate.reason) + '</div>'
+                        : '');
+                body.innerHTML = summary;
+                if (!forceShow && diag.any_connected) {
+                    // Keep the strip visible on the media tab; it is the shared
+                    // health surface for Growth Agent + Video Agents embeds.
+                }
+            } catch (err) {
+                body.textContent = 'Could not diagnose media providers: ' + (err && err.message ? err.message : String(err));
+            }
+        }
         
         // Setup range input listeners
         function setupRangeListeners() {

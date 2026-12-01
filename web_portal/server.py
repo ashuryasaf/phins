@@ -5393,6 +5393,12 @@ def update_video_generation_job_state(job: Dict[str, Any], payload: Dict[str, An
 MEDIA_VIDEO_TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled'})
 MEDIA_VIDEO_POLL_JOB_TYPE = 'video_generation_poll'
 MEDIA_VIDEO_POLL_INTERVAL_SECONDS = 5
+MEDIA_VIDEO_POLL_MAX_INTERVAL_SECONDS = 30
+
+# Coalesce Replicate /v1/account probes so diagnose + dashboard refresh do not
+# hammer the provider on every tab open. Result never carries the token.
+_REPLICATE_LIVE_PROBE_CACHE: Dict[str, Any] = {'checked_at': 0.0, 'result': {}}
+_REPLICATE_LIVE_PROBE_LOCK = threading.Lock()
 
 
 def media_video_default_completion_mode() -> str:
@@ -6074,6 +6080,35 @@ def _media_video_job_age_seconds(job: Dict[str, Any]) -> float:
     return max(0.0, (datetime.now() - requested).total_seconds())
 
 
+def media_video_poll_rearm_seconds(job: Optional[Dict[str, Any]] = None) -> int:
+    """Seconds until the next provider poll for an in-flight video job.
+
+    Fresh jobs keep the historical 5 s cadence so a fast Gemini/Kling clip is
+    finalized quickly. Longer Replicate / Veo renders back off so diagnose and
+    batch polling do not burn the provider status API every few seconds for
+    half an hour. ``PHINS_MEDIA_VIDEO_POLL_FIXED=1`` restores a flat interval;
+    ``PHINS_MEDIA_VIDEO_POLL_INTERVAL_SECONDS`` sets the base (default 5).
+    """
+    base = max(
+        safe_int(
+            os.environ.get('PHINS_MEDIA_VIDEO_POLL_INTERVAL_SECONDS'),
+            MEDIA_VIDEO_POLL_INTERVAL_SECONDS,
+        ),
+        1,
+    )
+    fixed = str(os.environ.get('PHINS_MEDIA_VIDEO_POLL_FIXED') or '').strip().lower()
+    if fixed in {'1', 'true', 'yes'} or not isinstance(job, dict):
+        return base
+    age = _media_video_job_age_seconds(job)
+    if age < 30:
+        return base
+    if age < 120:
+        return max(base * 2, 10)
+    if age < 600:
+        return max(base * 4, 20)
+    return max(base * 6, MEDIA_VIDEO_POLL_MAX_INTERVAL_SECONDS)
+
+
 def poll_media_video_job_once(job_id: str) -> Dict[str, Any]:
     """Poll the provider once for ``job_id`` and finalize if it is ready.
 
@@ -6129,7 +6164,7 @@ def poll_media_video_job_once(job_id: str) -> Dict[str, Any]:
             job['message'] = job['error']
             save_ledger_data()
             return {'status': 'failed', 'rearm_in': None}
-        return {'status': status, 'rearm_in': MEDIA_VIDEO_POLL_INTERVAL_SECONDS}
+        return {'status': status, 'rearm_in': media_video_poll_rearm_seconds(job)}
 
 
 def poll_and_finalize_media_video_job(job_id: str) -> None:
@@ -8051,13 +8086,117 @@ def _replicate_live_check_enabled() -> bool:
     return test_mode not in {'1', 'true', 'yes'}
 
 
+def _replicate_live_probe_ttl_seconds() -> float:
+    """How long a Replicate account probe stays cached (default 60 s)."""
+    return max(safe_float(os.environ.get('PHINS_REPLICATE_LIVE_CHECK_TTL'), 60.0), 0.0)
+
+
+def probe_replicate_account_cached(*, force: bool = False) -> Dict[str, Any]:
+    """Cached Replicate /v1/account probe. Never returns the token or account body."""
+    ttl = _replicate_live_probe_ttl_seconds()
+    now = time.time()
+    with _REPLICATE_LIVE_PROBE_LOCK:
+        cached = _REPLICATE_LIVE_PROBE_CACHE.get('result')
+        checked_at = float(_REPLICATE_LIVE_PROBE_CACHE.get('checked_at') or 0.0)
+        if (
+            not force
+            and isinstance(cached, dict)
+            and cached
+            and ttl > 0
+            and (now - checked_at) < ttl
+        ):
+            result = dict(cached)
+            result['cached'] = True
+            return result
+    try:
+        result = get_media_generation_service().probe_replicate_account()
+    except Exception:
+        result = {'ok': False, 'http_status': 0, 'detail': 'unreachable'}
+    if not isinstance(result, dict):
+        result = {'ok': False, 'http_status': 0, 'detail': 'unreachable'}
+    safe = {
+        'ok': bool(result.get('ok')),
+        'http_status': int(result.get('http_status') or 0),
+        'detail': str(result.get('detail') or ''),
+        'cached': False,
+    }
+    with _REPLICATE_LIVE_PROBE_LOCK:
+        _REPLICATE_LIVE_PROBE_CACHE['checked_at'] = now
+        _REPLICATE_LIVE_PROBE_CACHE['result'] = {
+            'ok': safe['ok'],
+            'http_status': safe['http_status'],
+            'detail': safe['detail'],
+        }
+    return safe
+
+
+def media_pipeline_health(*, include_live_check: bool = False) -> Dict[str, Any]:
+    """Operator-safe media pipeline snapshot (no secrets, no video bytes).
+
+    Used by ``/api/health`` and folded into ``diagnose_media_video_providers``
+    so Growth Agent, Video Agents, and admin-media share one connection view.
+    """
+    capabilities = media_video_provider_capabilities()
+    providers_caps = capabilities.get('providers') if isinstance(capabilities, dict) else {}
+    if not isinstance(providers_caps, dict):
+        providers_caps = {}
+
+    providers_enabled: Dict[str, bool] = {}
+    for name, config in providers_caps.items():
+        if isinstance(config, dict):
+            providers_enabled[str(name)] = bool(config.get('enabled'))
+
+    jobs_by_status: Dict[str, int] = {}
+    in_flight_by_provider: Dict[str, int] = {}
+    for job in MEDIA_PROCESSING_JOBS.values():
+        if not isinstance(job, dict) or str(job.get('job_kind') or '') != 'video_generation':
+            continue
+        status = str(job.get('status') or 'unknown').strip().lower() or 'unknown'
+        jobs_by_status[status] = jobs_by_status.get(status, 0) + 1
+        if status in {'queued', 'processing'}:
+            provider_name = str(job.get('provider') or 'unknown').strip().lower() or 'unknown'
+            in_flight_by_provider[provider_name] = in_flight_by_provider.get(provider_name, 0) + 1
+
+    callback_configured = bool(configured_media_callback_base_url())
+    snapshot: Dict[str, Any] = {
+        'any_connected': any(providers_enabled.values()),
+        'providers_enabled': providers_enabled,
+        'default_provider': str(capabilities.get('default_provider') or DEFAULT_MEDIA_VIDEO_PROVIDER),
+        'default_completion_mode': resolve_media_video_completion_mode('', configured_media_callback_base_url()),
+        'media_callback_base_url_configured': callback_configured,
+        'poll_scheduler': 'queue' if _media_video_poll_via_queue() else 'thread',
+        'poll_interval_seconds': media_video_poll_rearm_seconds(None),
+        'poll_backoff': str(os.environ.get('PHINS_MEDIA_VIDEO_POLL_FIXED') or '').strip().lower()
+        not in {'1', 'true', 'yes'},
+        'in_flight': int(jobs_by_status.get('queued', 0)) + int(jobs_by_status.get('processing', 0)),
+        'jobs_by_status': jobs_by_status,
+        'in_flight_by_provider': in_flight_by_provider,
+        'submission_queue_depth': int(_MEDIA_VIDEO_SUBMIT_QUEUE.qsize()),
+        'submit_spacing_seconds': float(_media_video_submit_spacing_seconds()),
+        'checked_at': datetime.now().isoformat(),
+    }
+    if include_live_check and providers_enabled.get('replicate') and _replicate_live_check_enabled():
+        live = probe_replicate_account_cached()
+        snapshot['replicate_live_check'] = {
+            'ok': bool(live.get('ok')),
+            'http_status': int(live.get('http_status') or 0),
+            'detail': str(live.get('detail') or ''),
+            'cached': bool(live.get('cached')),
+        }
+        if live.get('detail') == 'rejected':
+            providers_enabled['replicate'] = False
+            snapshot['providers_enabled'] = providers_enabled
+            snapshot['any_connected'] = any(providers_enabled.values())
+    return snapshot
+
+
 def diagnose_media_video_providers() -> Dict[str, Any]:
     """Return detailed connectivity diagnostics per video provider for the UI.
 
     For each provider, surface a concrete reason describing why it is or isn't
     connected (which env vars are set / missing), so operators using
-    /video-agents.html can self-service the configuration.  No secrets are
-    leaked — only boolean presence indicators.
+    /video-agents.html and the Growth Agent tab can self-service the
+    configuration.  No secrets are leaked — only boolean presence indicators.
     """
     gemini_key_present = bool(os.environ.get('GEMINI_API_KEY', '').strip())
     kling_api_key_present = bool(os.environ.get('KLING_API_KEY', '').strip())
@@ -8110,10 +8249,7 @@ def diagnose_media_video_providers() -> Dict[str, Any]:
 
     replicate_live: Dict[str, Any] = {}
     if replicate_token_present and _replicate_live_check_enabled():
-        try:
-            replicate_live = get_media_generation_service().probe_replicate_account()
-        except Exception:
-            replicate_live = {'ok': False, 'http_status': 0, 'detail': 'unreachable'}
+        replicate_live = probe_replicate_account_cached()
         if replicate_live.get('detail') == 'rejected':
             replicate_enabled = False
     if not replicate_token_present:
@@ -8126,6 +8262,15 @@ def diagnose_media_video_providers() -> Dict[str, Any]:
         replicate_reason = 'REPLICATE_API_TOKEN is set. Live check did not complete.'
     else:
         replicate_reason = 'Connected via REPLICATE_API_TOKEN. Ready for prompt-to-video generation.'
+
+    pipeline = media_pipeline_health(include_live_check=False)
+    # Keep diagnose provider flags authoritative (live reject already applied).
+    pipeline['providers_enabled'] = {
+        'gemini': gemini_enabled,
+        'kling': kling_enabled,
+        'replicate': replicate_enabled,
+    }
+    pipeline['any_connected'] = gemini_enabled or kling_enabled or replicate_enabled
 
     return {
         'providers': {
@@ -8163,6 +8308,7 @@ def diagnose_media_video_providers() -> Dict[str, Any]:
                     'ok': bool(replicate_live.get('ok')),
                     'http_status': int(replicate_live.get('http_status') or 0),
                     'detail': str(replicate_live.get('detail') or ''),
+                    'cached': bool(replicate_live.get('cached')),
                 },
                 'env_vars': {
                     'REPLICATE_API_TOKEN': replicate_token_present,
@@ -8176,6 +8322,7 @@ def diagnose_media_video_providers() -> Dict[str, Any]:
         # What a submission without an explicit poll_mode will do on this server.
         'default_completion_mode': resolve_media_video_completion_mode('', configured_media_callback_base_url()),
         'poll_scheduler': 'queue' if _media_video_poll_via_queue() else 'thread',
+        'pipeline': pipeline,
         'checked_at': datetime.now().isoformat(),
     }
 
@@ -26527,6 +26674,15 @@ For claims or questions, please contact:
             except Exception:
                 pass
 
+            # Media / Replicate pipeline: env presence + in-flight counts only.
+            # No live provider probe here — keep the load-balancer path fast and
+            # secret-free; operators use /api/admin/media/video-providers/diagnose.
+            media_pipeline = {}
+            try:
+                media_pipeline = media_pipeline_health(include_live_check=False)
+            except Exception:
+                media_pipeline = {'status': 'unavailable'}
+
             health_status = {
                 'status': 'healthy',
                 'service': 'phins-portal',
@@ -26539,6 +26695,7 @@ For claims or questions, please contact:
                 'notifications': notification_health,
                 'document_processing': document_processing,
                 'agent_jobs': agent_jobs_health,
+                'media_pipeline': media_pipeline,
                 'persistence': _persistence_health(),
                 'version': '2.0.0'
             }
