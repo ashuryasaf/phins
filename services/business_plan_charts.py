@@ -632,7 +632,7 @@ def _arc_path(cx: float, cy: float, r: float, r_in: float, a0: float, a1: float)
 def render_svg(spec: Mapping[str, Any]) -> str:
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="100%" role="img" '
            f'aria-label="{_esc(spec["title"])}" data-chart="{_esc(spec["id"])}" '
-           f'style="font-family:Inter,\'Segoe UI\',sans-serif;display:block">']
+           f'style="font-family:Inter,\'Segoe UI\',sans-serif;display:block;direction:ltr">']
     for op in layout(spec):
         k = op[0]
         if k == "rect":

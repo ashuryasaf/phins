@@ -497,6 +497,9 @@ def test_chart_svg_and_reportlab_share_one_layout():
         svg = charts.render_svg(spec)
         assert svg.startswith("<svg") and svg.endswith("</svg>")
         assert f'data-chart="{spec["id"]}"' in svg
+        # The layout is in left-to-right coordinates. On a right-to-left page
+        # the chart keeps that direction, or its labels anchor off the frame.
+        assert "direction:ltr" in svg.split(">", 1)[0]
         texts = [op[3] for op in ops if op[0] == "text"]
         for t in texts:
             assert charts._esc(t) in svg
