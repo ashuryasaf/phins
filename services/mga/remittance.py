@@ -99,6 +99,32 @@ def _mirror(
         return {'ok': True, 'skipped': True}
     suffix = entry_suffix or event_type.split('.')[-1]
     entry_id = str(run.get('id') or '') + ':' + suffix
+    # Flattened onto the ledger row (like period-close packs) so a restart
+    # can rebuild the settled run without inventing cash.
+    payload: Dict[str, Any] = {
+        'run_id': run.get('id'),
+        'binder_id': run.get('binder_id'),
+        'period_id': run.get('period_id'),
+        'bordereau_id': run.get('bordereau_id'),
+        'bordereau_sha256': run.get('bordereau_sha256'),
+        'status': run.get('status'),
+        'amount': run.get('amount'),
+        'currency': run.get('currency'),
+        'premium_cash': run.get('premium_cash'),
+        'claims_paid': run.get('claims_paid'),
+        'streams': run.get('streams') or {},
+        'settled_at': run.get('settled_at'),
+        'settled_by': run.get('settled_by'),
+        'created_at': run.get('created_at'),
+        'created_by': run.get('created_by'),
+        'money_gate_digest': run.get('money_gate_digest'),
+        'trust_movement_id': run.get('trust_movement_id'),
+        'trust_release_id': run.get('trust_release_id'),
+        'cession_entry_id': run.get('cession_entry_id'),
+    }
+    snap = run.get('bordereau_snapshot')
+    if isinstance(snap, Mapping) and snap.get('bordereau_sha256'):
+        payload['bordereau_snapshot'] = dict(snap)
     try:
         ledger.append_event(
             event_type=event_type,
@@ -111,16 +137,7 @@ def _mirror(
                 or 'remittance'
             ),
             amount=float(_money(run.get('amount'))),
-            payload={
-                'run_id': run.get('id'),
-                'binder_id': run.get('binder_id'),
-                'period_id': run.get('period_id'),
-                'bordereau_id': run.get('bordereau_id'),
-                'bordereau_sha256': run.get('bordereau_sha256'),
-                'status': run.get('status'),
-                'amount': run.get('amount'),
-                'currency': run.get('currency'),
-            },
+            payload=payload,
             entry_id=entry_id,
         )
         return {'ok': True, 'entry_id': entry_id}
@@ -129,8 +146,206 @@ def _mirror(
         return {'ok': False, 'reason': 'ledger_append_failed', 'error': str(exc)}
 
 
+def _iter_platform_ledger_entries(ledger: Any) -> List[Dict[str, Any]]:
+    store = getattr(ledger, 'transaction_ledger', None)
+    if isinstance(store, dict):
+        return [dict(v) for v in store.values() if isinstance(v, dict)]
+    if hasattr(ledger, 'values') and callable(ledger.values):
+        return [dict(v) for v in ledger.values() if isinstance(v, dict)]
+    if isinstance(ledger, dict):
+        return [dict(v) for v in ledger.values() if isinstance(v, dict)]
+    return []
+
+
+def _merge_ledger_record(record: Mapping[str, Any]) -> Dict[str, Any]:
+    """Flatten nested payload JSON the way PlatformEventLedgerService stores it."""
+    payload = record.get('payload')
+    if isinstance(payload, str) and payload.strip():
+        try:
+            parsed = json.loads(payload)
+            payload = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            payload = {}
+    merged = dict(payload) if isinstance(payload, dict) else {}
+    for key, value in record.items():
+        if key == 'payload':
+            continue
+        if key not in merged or merged.get(key) in (None, ''):
+            merged[key] = value
+    if isinstance(payload, dict):
+        merged['payload'] = payload
+    return merged
+
+
+def _db_settled_entry(
+    *,
+    run_id: Optional[str] = None,
+    binder_id: Optional[str] = None,
+    period_id: Optional[str] = None,
+    ledger: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Newest durable ``mga.remittance_settled`` row (peer / restart)."""
+    ledger = ledger if ledger is not None else _resolve_platform_ledger()
+    if ledger is None:
+        return None
+    enabled = getattr(ledger, '_database_enabled', None)
+    factory = getattr(ledger, '_get_db_manager_factory', None)
+    try:
+        if not callable(enabled) or not enabled() or not callable(factory):
+            return None
+        maker = factory()
+        if not callable(maker):
+            return None
+        with maker() as db:
+            if run_id:
+                rows = db.platform_ledger.get_by_entity_event(
+                    str(run_id), EVENT_SETTLED, limit=1,
+                )
+            else:
+                # Fall back to a capped scan by event type when only binder/period known.
+                getter = getattr(db.platform_ledger, 'get_by_event_types', None)
+                if not callable(getter):
+                    return None
+                rows = getter([EVENT_SETTLED], limit=200) or []
+            if not rows:
+                return None
+            candidates = []
+            for row in rows:
+                record = row.to_dict() if hasattr(row, 'to_dict') else None
+                if not isinstance(record, dict):
+                    continue
+                merged = _merge_ledger_record(record)
+                if run_id and str(merged.get('entity_id') or merged.get('run_id') or '') != str(run_id):
+                    continue
+                if binder_id and str(merged.get('binder_id') or '') != str(binder_id):
+                    continue
+                if period_id and str(merged.get('period_id') or '') != str(period_id):
+                    continue
+                candidates.append(merged)
+            if not candidates:
+                return None
+            return candidates[0]
+    except Exception:
+        return None
+
+
+def _run_from_settled_entry(entry: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    run_id = str(entry.get('run_id') or entry.get('entity_id') or '').strip()
+    binder_id = str(entry.get('binder_id') or '').strip()
+    period_id = str(entry.get('period_id') or '').strip()
+    if not run_id or not binder_id or not period_id:
+        return None
+    if str(entry.get('status') or STATUS_SETTLED) not in (STATUS_SETTLED, ''):
+        # Only restore settle events; created/refreshed alone do not block rebuild.
+        if str(entry.get('event_type') or entry.get('type') or '') != EVENT_SETTLED:
+            return None
+    snap = entry.get('bordereau_snapshot')
+    run = {
+        'id': run_id,
+        'status': STATUS_SETTLED,
+        'binder_id': binder_id,
+        'period_id': period_id,
+        'bordereau_id': entry.get('bordereau_id'),
+        'bordereau_sha256': entry.get('bordereau_sha256'),
+        'amount': float(_money(entry.get('amount'))),
+        'currency': str(entry.get('currency') or 'USD'),
+        'created_at': entry.get('created_at') or entry.get('timestamp') or entry.get('recorded_at'),
+        'created_by': entry.get('created_by') or entry.get('actor') or 'remittance',
+        'settled_at': entry.get('settled_at') or entry.get('timestamp') or entry.get('recorded_at'),
+        'settled_by': entry.get('settled_by') or entry.get('actor') or 'remittance',
+        'premium_cash': entry.get('premium_cash'),
+        'claims_paid': entry.get('claims_paid'),
+        'streams': entry.get('streams') or {},
+        'money_gate_digest': entry.get('money_gate_digest') or '',
+        'trust_movement_id': entry.get('trust_movement_id'),
+        'trust_release_id': entry.get('trust_release_id'),
+        'cession_entry_id': entry.get('cession_entry_id'),
+        'restored_from_ledger': True,
+    }
+    if isinstance(snap, Mapping) and snap.get('bordereau_sha256'):
+        run['bordereau_snapshot'] = dict(snap)
+        # Rehydrate the sealed board so AE5 verify / settle display survive restart.
+        try:
+            with brd._LOCK:
+                bid = str(snap.get('id') or run.get('bordereau_id') or '')
+                if bid and bid not in brd._STORE:
+                    brd._STORE[bid] = dict(snap)
+        except Exception:
+            logger.exception('remittance restore: bordereau rehydrate failed run=%s', run_id)
+    return run
+
+
+def _restore_settled_run_from_ledger(
+    *,
+    run_id: Optional[str] = None,
+    binder_id: Optional[str] = None,
+    period_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Rehydrate a settled remittance from the platform ledger after restart.
+
+    Mirrors ``period_close._restore_hard_close_from_ledger``: prefer the
+    in-process ledger, then the durable ``platform_ledger`` table. Only
+    ``mga.remittance_settled`` events restore — a created/payable mirror
+    alone must not invent a settled cash move.
+    """
+    rid = str(run_id or '').strip() or None
+    binder = str(binder_id or '').strip() or None
+    period = str(period_id or '').strip() or None
+    if not rid and not (binder and period):
+        return None
+    # Fast path: already in process memory.
+    with _LOCK:
+        if rid and rid in _RUNS and _RUNS[rid].get('status') == STATUS_SETTLED:
+            return dict(_RUNS[rid])
+        if binder and period:
+            for row in _RUNS.values():
+                if (
+                    row.get('binder_id') == binder
+                    and row.get('period_id') == period
+                    and row.get('status') == STATUS_SETTLED
+                ):
+                    return dict(row)
+
+    ledger = _resolve_platform_ledger()
+    latest: Optional[Dict[str, Any]] = None
+    if ledger is not None:
+        for entry in _iter_platform_ledger_entries(ledger):
+            event_type = str(entry.get('event_type') or entry.get('type') or '')
+            if event_type != EVENT_SETTLED:
+                continue
+            entity_id = str(entry.get('entity_id') or entry.get('run_id') or '')
+            if rid and entity_id != rid and str(entry.get('run_id') or '') != rid:
+                continue
+            if binder and str(entry.get('binder_id') or '') != binder:
+                continue
+            if period and str(entry.get('period_id') or '') != period:
+                continue
+            latest = entry
+    if latest is None:
+        latest = _db_settled_entry(
+            run_id=rid, binder_id=binder, period_id=period, ledger=ledger,
+        )
+    if latest is None:
+        return None
+    run = _run_from_settled_entry(latest)
+    if run is None:
+        return None
+    with _LOCK:
+        existing = _RUNS.get(run['id'])
+        if existing is not None and existing.get('status') == STATUS_SETTLED:
+            return dict(existing)
+        _RUNS[run['id']] = run
+        return dict(run)
+
+
 def settled_run_for(binder_id: str, period_id: str) -> Optional[Dict[str, Any]]:
     """Return the settled remittance for binder/period, if any."""
+    restored = _restore_settled_run_from_ledger(
+        binder_id=str(binder_id or ''),
+        period_id=str(period_id or ''),
+    )
+    if restored is not None:
+        return restored
     rows = list_remittance_runs(
         binder_id=str(binder_id or ''),
         period_id=str(period_id or ''),
@@ -182,6 +397,13 @@ def create_remittance_run(
         raise RemittanceError('bordereau_incomplete')
     amount = _money(bordereau.get('carrier_payable'))
     run_id = _run_id(binder_id, period_id)
+    # Refuse a second payable after restart when the settle seal is still on
+    # the platform ledger (assessment finding #1 — double-settle).
+    prior_settled = _restore_settled_run_from_ledger(
+        run_id=run_id, binder_id=binder_id, period_id=period_id,
+    )
+    if prior_settled is not None:
+        return {'ok': True, 'already_settled': True, 'run': prior_settled}
     with _LOCK:
         existing = _RUNS.get(run_id)
         if existing is not None:
@@ -296,9 +518,13 @@ def create_remittance_run(
 
 
 def get_remittance_run(run_id: str) -> Optional[Dict[str, Any]]:
+    rid = str(run_id or '').strip()
     with _LOCK:
-        row = _RUNS.get(str(run_id or '').strip())
-        return dict(row) if row else None
+        row = _RUNS.get(rid)
+        if row is not None:
+            return dict(row)
+    restored = _restore_settled_run_from_ledger(run_id=rid)
+    return restored
 
 
 def list_remittance_runs(
@@ -307,6 +533,12 @@ def list_remittance_runs(
     period_id: Optional[str] = None,
     status: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
+    # Best-effort restore for the requested binder/period so restart views
+    # still show the settled run without a second settlement.
+    if binder_id and period_id and (status is None or status == STATUS_SETTLED):
+        _restore_settled_run_from_ledger(
+            binder_id=str(binder_id), period_id=str(period_id),
+        )
     with _LOCK:
         rows = [dict(v) for v in _RUNS.values()]
     if binder_id:
@@ -331,8 +563,13 @@ def settle_remittance_run(
     """Settle a payable remittance after Money Gate authorization (U4 / AE5)."""
     from services.erp.money_gate import MoneyGateError, authorize_money_move
 
+    rid = str(run_id or '').strip()
+    restored = _restore_settled_run_from_ledger(run_id=rid)
+    if restored is not None:
+        return {'ok': True, 'already_settled': True, 'run': restored}
+
     with _LOCK:
-        run = _RUNS.get(str(run_id or '').strip())
+        run = _RUNS.get(rid)
         if run is None:
             raise RemittanceError('remittance_not_found')
         if run.get('status') == STATUS_SETTLED:

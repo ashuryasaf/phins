@@ -253,17 +253,32 @@ def _assess_units(root: Path) -> List[UnitEvidence]:
         'tests/test_remittance_bordereaux.py',
     ]
     # Both plan-named modules required; remittance alone is not U9.
+    # Landed also requires ledger restore so a restart cannot double-settle
+    # (assessment #807 finding 1 / plan AE5 durability).
     u9_core = (
         _exists(root, 'services/mga/remittance.py')
         and _exists(root, 'services/mga/bordereaux.py')
     )
+    u9_restore = u9_core and _grep_file(
+        root / 'services' / 'mga' / 'remittance.py',
+        '_restore_settled_run_from_ledger',
+    )
     units.append(UnitEvidence(
         unit_id='U9',
         title='Remittance + bordereaux',
-        status='landed' if u9_core else 'missing',
+        status=(
+            'landed' if u9_restore
+            else ('partial' if u9_core else 'missing')
+        ),
         weight=1.0,
         evidence=[p for p in u9_files if _exists(root, p)] if u9_core else [],
-        notes='carrier payables from kernel pins + ledger cash (AE5)',
+        notes=(
+            'carrier payables from kernel pins + ledger cash (AE5); '
+            'settled runs restore from platform ledger'
+            if u9_restore else
+            'carrier payables from kernel pins + ledger cash (AE5); '
+            'durable settle restore missing'
+        ),
     ))
     u10_files = [
         'services/mga/trust.py',
@@ -275,26 +290,52 @@ def _assess_units(root: Path) -> List[UnitEvidence]:
         _exists(root, 'services/mga/trust.py')
         and _exists(root, 'services/mga/cession.py')
     )
+    # Trust/cession remain process-memory until first-class tables land;
+    # file presence alone is partial (assessment #807).
+    u10_durable = u10_core and (
+        _exists(root, 'database/repositories/trust_ledger_repository.py')
+        or _grep_file(root / 'services' / 'mga' / 'trust.py', '_restore_')
+    )
     units.append(UnitEvidence(
         unit_id='U10',
         title='Trust ledger + RI cession cash',
-        status='landed' if u10_core else 'missing',
+        status=(
+            'landed' if u10_durable
+            else ('partial' if u10_core else 'missing')
+        ),
         weight=1.0,
         evidence=[p for p in u10_files if _exists(root, p)] if u10_core else [],
-        notes='trust deficit fail-closed; cession ≠ _EXPENSE_WEIGHTS',
+        notes=(
+            'trust deficit fail-closed; cession ≠ _EXPENSE_WEIGHTS'
+            if u10_durable else
+            'modules present; durable trust/cession restore not landed'
+        ),
     ))
     u11_files = [
         'services/mga/premium_tax.py',
         'tests/test_premium_tax.py',
     ]
     u11_core = _exists(root, 'services/mga/premium_tax.py')
+    # Accrual must be wired into remittance/bordereaux — specimen rates +
+    # unit tests alone are partial (assessment #807).
+    u11_wired = u11_core and (
+        _grep_file(root / 'services' / 'mga' / 'remittance.py', 'accrue_from_bordereau')
+        or _grep_file(root / 'services' / 'mga' / 'bordereaux.py', 'accrue_from_bordereau')
+    )
     units.append(UnitEvidence(
         unit_id='U11',
         title='Premium tax engine',
-        status='landed' if u11_core else 'missing',
+        status=(
+            'landed' if u11_wired
+            else ('partial' if u11_core else 'missing')
+        ),
         weight=1.0,
         evidence=[p for p in u11_files if _exists(root, p)] if u11_core else [],
-        notes='additive GL tax accrual; never rewrites billed premium',
+        notes=(
+            'additive GL tax accrual; never rewrites billed premium'
+            if u11_wired else
+            'engine present; accrual not wired into remittance/bordereaux'
+        ),
     ))
 
     # --- P3 ---
@@ -395,6 +436,9 @@ def compute_integrity_scorecard(
     claimed_points = 0
     band_rows: List[Dict[str, Any]] = []
     progress_points = 0.0
+    # Plan rule: bands are cumulative — a later band cannot claim points when
+    # an earlier band still has a non-landed unit (#807 scorecard honesty).
+    prior_bands_claimed = True
 
     for band in BANDS:
         unit_ids: Sequence[str] = band['units']
@@ -405,8 +449,10 @@ def compute_integrity_scorecard(
             / max(1, len(unit_ids))
         )
         progress_points += float(band['points']) * frac
-        if all_landed:
+        band_claimed = bool(all_landed and prior_bands_claimed)
+        if band_claimed:
             claimed_points += int(band['points'])
+        prior_bands_claimed = prior_bands_claimed and all_landed
         band_rows.append({
             'id': band['id'],
             'label': band['label'],
@@ -414,7 +460,8 @@ def compute_integrity_scorecard(
             'target_cumulative': band['target'],
             'units': list(unit_ids),
             'unit_statuses': {uid: by_id[uid].status for uid in unit_ids if uid in by_id},
-            'claimed': all_landed,
+            'claimed': band_claimed,
+            'units_landed': all_landed,
             'progress_fraction': round(frac, 3),
         })
 

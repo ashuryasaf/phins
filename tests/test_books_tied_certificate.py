@@ -105,9 +105,20 @@ def test_freshness_gate_blocks_high_value_without_cert(monkeypatch):
         )
     assert bt.CERT_MISSING in raised.value.failed_checks
 
+    # Remittance settle is a carrier cash move — same freshness gate.
+    with pytest.raises(MoneyGateError) as remittance_raised:
+        authorize_money_move(
+            'remittance.settle',
+            books=_green_books(),
+            actor='admin',
+            role='admin',
+            platform_ledger=ledger,
+        )
+    assert bt.CERT_MISSING in remittance_raised.value.failed_checks
+
     # Non-high-value ops skip the certificate check.
     verdict = authorize_money_move(
-        'remittance.settle',
+        'books_integrity.evaluate',
         books=_green_books(),
         actor='admin',
         role='admin',
@@ -467,9 +478,20 @@ def test_freshness_exception_fails_closed(monkeypatch):
         )
     assert bt.CERT_MISSING in raised.value.failed_checks
 
+    # Remittance settle is high-value: crash fails closed the same way.
+    with pytest.raises(MoneyGateError) as remittance_raised:
+        authorize_money_move(
+            'remittance.settle',
+            books=_green_books(),
+            actor='admin',
+            role='admin',
+            platform_ledger=_ledger(),
+        )
+    assert bt.CERT_MISSING in remittance_raised.value.failed_checks
+
     # Non-high-value ops must not inherit the cert refusal.
     ok = authorize_money_move(
-        'remittance.settle',
+        'books_integrity.evaluate',
         books=_green_books(),
         actor='admin',
         role='admin',

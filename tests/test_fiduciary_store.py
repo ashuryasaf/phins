@@ -708,49 +708,69 @@ def test_dual_nonempty_books_preserve_absent(sqlite_db, monkeypatch):
 
 def test_dual_full_purge_empty_books_preserve_absent(sqlite_db, monkeypatch):
     """Dual empty fiduciary keys (no db marker): do not resurrect purged ids."""
+    import copy
     import web_portal.server as portal
 
     monkeypatch.setenv('PHINS_FIDUCIARY_MODE', 'dual')
     monkeypatch.setenv('USE_DATABASE', 'true')
-    assert flush_fiduciary_to_db(
-        health_wallets={
-            'CUST-PURGED-ALL': {'customer_id': 'CUST-PURGED-ALL', 'balance': 7},
-        },
-        wallet_withdrawals={},
-        nft_ledger={},
-        investment_accounts={},
-        balance_sheet={'claims_reserve': 1},
-    )['health_wallets']['written'] == 1
+    # Preserve the process-wide balance sheet — clearing it without restore
+    # poisons later suites that share the same portal module (#807 finding 2).
+    sheet_before = copy.deepcopy(dict(portal.PHINS_BALANCE_SHEET))
+    wallets_before = copy.deepcopy(dict(portal.HEALTH_WALLETS))
+    withdrawals_before = copy.deepcopy(dict(portal.WALLET_WITHDRAWALS))
+    nft_before = copy.deepcopy(dict(portal.NFT_LEDGER))
+    investments_before = copy.deepcopy(dict(portal.INVESTMENT_ACCOUNTS))
+    try:
+        assert flush_fiduciary_to_db(
+            health_wallets={
+                'CUST-PURGED-ALL': {'customer_id': 'CUST-PURGED-ALL', 'balance': 7},
+            },
+            wallet_withdrawals={},
+            nft_ledger={},
+            investment_accounts={},
+            balance_sheet={'claims_reserve': 1},
+        )['health_wallets']['written'] == 1
 
-    portal.HEALTH_WALLETS.clear()
-    portal.WALLET_WITHDRAWALS.clear()
-    portal.NFT_LEDGER.clear()
-    portal.INVESTMENT_ACCOUNTS.clear()
-    portal.PHINS_BALANCE_SHEET.clear()
-    portal.PHINS_BALANCE_SHEET['claims_reserve'] = 1
+        portal.HEALTH_WALLETS.clear()
+        portal.WALLET_WITHDRAWALS.clear()
+        portal.NFT_LEDGER.clear()
+        portal.INVESTMENT_ACCOUNTS.clear()
+        portal.PHINS_BALANCE_SHEET.clear()
+        portal.PHINS_BALANCE_SHEET['claims_reserve'] = 1
 
-    called = {'kwargs': None}
+        called = {'kwargs': None}
 
-    def _mark(*_a, **_k):
-        called['kwargs'] = _k
-        return hydrate_fiduciary_from_db(*_a, **_k)
+        def _mark(*_a, **_k):
+            called['kwargs'] = _k
+            return hydrate_fiduciary_from_db(*_a, **_k)
 
-    monkeypatch.setattr(
-        'services.fiduciary.hydrate_fiduciary_from_db',
-        _mark,
-    )
-    portal._hydrate_and_migrate_fiduciary(
-        {
-            'health_wallets': {},
-            'wallet_withdrawals': {},
-            'nft_ledger': {},
-            'investment_accounts': {},
-            'phins_balance_sheet': {'claims_reserve': 1},
-        }
-    )
-    assert called['kwargs'] is not None
-    assert called['kwargs'].get('preserve_absent') is True
-    assert 'CUST-PURGED-ALL' not in portal.HEALTH_WALLETS
+        monkeypatch.setattr(
+            'services.fiduciary.hydrate_fiduciary_from_db',
+            _mark,
+        )
+        portal._hydrate_and_migrate_fiduciary(
+            {
+                'health_wallets': {},
+                'wallet_withdrawals': {},
+                'nft_ledger': {},
+                'investment_accounts': {},
+                'phins_balance_sheet': {'claims_reserve': 1},
+            }
+        )
+        assert called['kwargs'] is not None
+        assert called['kwargs'].get('preserve_absent') is True
+        assert 'CUST-PURGED-ALL' not in portal.HEALTH_WALLETS
+    finally:
+        portal.HEALTH_WALLETS.clear()
+        portal.HEALTH_WALLETS.update(wallets_before)
+        portal.WALLET_WITHDRAWALS.clear()
+        portal.WALLET_WITHDRAWALS.update(withdrawals_before)
+        portal.NFT_LEDGER.clear()
+        portal.NFT_LEDGER.update(nft_before)
+        portal.INVESTMENT_ACCOUNTS.clear()
+        portal.INVESTMENT_ACCOUNTS.update(investments_before)
+        portal.PHINS_BALANCE_SHEET.clear()
+        portal.PHINS_BALANCE_SHEET.update(sheet_before)
 
 
 def test_dual_hydrate_failure_without_file_sor_aborts(monkeypatch):

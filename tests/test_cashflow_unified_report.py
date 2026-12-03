@@ -358,6 +358,21 @@ def test_marketplace_commission_comes_out_of_the_bid():
     assert {"label": "Marketplace commission", "amount": 52.50, "book": "company"} in income["lines"]
 
 
+def test_marketplace_reads_platform_fee_when_commission_absent():
+    """Admin/supply-chain fee stamp ``platform_fee`` still feeds the statement."""
+    orders = [
+        {"id": "ORD-PF", "customer_id": "CUST-U1", "supplier_id": "SUP-1", "status": "completed",
+         "total_amount": 100.00, "platform_fee": 10.00, "supplier_payout": 90.00,
+         "settlement_status": "settled"},
+    ]
+    report = unified_cashflow_report(orders=orders)
+    market = report["marketplace"]
+    assert market["commission"] == 10.00
+    assert market["supplier_payout"] == 90.00
+    assert market["orders_not_tying_count"] == 0
+    assert _check(report, "marketplace_orders_tie")["ok"] is True
+
+
 def test_agent_commission_leaves_referral_rows_to_the_referral_book():
     commissions = [
         {"id": "COMM-1", "agent_id": "AGT-1", "amount": 40.00, "status": "accrued"},
