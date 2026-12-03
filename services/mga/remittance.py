@@ -183,50 +183,92 @@ def _db_settled_entry(
     binder_id: Optional[str] = None,
     period_id: Optional[str] = None,
     ledger: Any = None,
+    fail_closed: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Newest durable ``mga.remittance_settled`` row (peer / restart)."""
+    """Newest durable ``mga.remittance_settled`` row (peer / restart).
+
+    Always looks up by deterministic remittance ``entity_id`` (run id). When
+    only binder/period are known, derive the run id via ``_run_id`` — never
+    a capped event-type scan that can miss an older settle. When the durable
+    ledger is enabled and the query fails, raise (fail closed) so create /
+    settle cannot treat a transient outage as “never settled.”
+    """
     ledger = ledger if ledger is not None else _resolve_platform_ledger()
     if ledger is None:
         return None
+    lookup_id = str(run_id or '').strip()
+    binder = str(binder_id or '').strip()
+    period = str(period_id or '').strip()
+    if not lookup_id and binder and period:
+        lookup_id = _run_id(binder, period)
+    if not lookup_id:
+        return None
     enabled = getattr(ledger, '_database_enabled', None)
     factory = getattr(ledger, '_get_db_manager_factory', None)
+    db_on = False
     try:
         if not callable(enabled) or not enabled() or not callable(factory):
             return None
+        db_on = True
         maker = factory()
         if not callable(maker):
             return None
         with maker() as db:
-            if run_id:
-                rows = db.platform_ledger.get_by_entity_event(
-                    str(run_id), EVENT_SETTLED, limit=1,
-                )
-            else:
-                # Fall back to a capped scan by event type when only binder/period known.
-                getter = getattr(db.platform_ledger, 'get_by_event_types', None)
-                if not callable(getter):
-                    return None
-                rows = getter([EVENT_SETTLED], limit=200) or []
+            # Query the session directly. ``get_by_entity_event`` swallows
+            # SQLAlchemy errors as ``[]``, which would look like “never
+            # settled” and defeat fail-closed create/settle.
+            rows = _query_settled_ledger_rows(db.platform_ledger, lookup_id)
             if not rows:
                 return None
-            candidates = []
-            for row in rows:
-                record = row.to_dict() if hasattr(row, 'to_dict') else None
-                if not isinstance(record, dict):
-                    continue
-                merged = _merge_ledger_record(record)
-                if run_id and str(merged.get('entity_id') or merged.get('run_id') or '') != str(run_id):
-                    continue
-                if binder_id and str(merged.get('binder_id') or '') != str(binder_id):
-                    continue
-                if period_id and str(merged.get('period_id') or '') != str(period_id):
-                    continue
-                candidates.append(merged)
-            if not candidates:
+            record = rows[0].to_dict() if hasattr(rows[0], 'to_dict') else None
+            if not isinstance(record, dict):
                 return None
-            return candidates[0]
-    except Exception:
+            merged = _merge_ledger_record(record)
+            entity = str(merged.get('entity_id') or merged.get('run_id') or '')
+            if entity and entity != lookup_id and str(merged.get('run_id') or '') != lookup_id:
+                return None
+            if binder and str(merged.get('binder_id') or '') not in ('', binder):
+                return None
+            if period and str(merged.get('period_id') or '') not in ('', period):
+                return None
+            return merged
+    except RemittanceError:
+        raise
+    except Exception as exc:
+        logger.exception(
+            'remittance settle restore DB lookup failed run=%s binder=%s period=%s',
+            lookup_id, binder or None, period or None,
+        )
+        if fail_closed and db_on:
+            raise RemittanceError(
+                'ledger_restore_failed',
+                detail={
+                    'run_id': lookup_id,
+                    'binder_id': binder or None,
+                    'period_id': period or None,
+                    'error': str(exc),
+                },
+            ) from exc
         return None
+
+
+def _query_settled_ledger_rows(repo: Any, lookup_id: str) -> List[Any]:
+    """Newest ``mga.remittance_settled`` rows for ``lookup_id`` (raises on DB error)."""
+    from database.models import PlatformLedgerEntry
+
+    session = getattr(repo, 'session', None)
+    if session is None:
+        raise RuntimeError('platform_ledger_session_unavailable')
+    return (
+        session.query(PlatformLedgerEntry)
+        .filter(
+            PlatformLedgerEntry.entity_id == str(lookup_id),
+            PlatformLedgerEntry.event_type == EVENT_SETTLED,
+        )
+        .order_by(PlatformLedgerEntry.sequence_no.desc())
+        .limit(1)
+        .all()
+    )
 
 
 def _run_from_settled_entry(entry: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -280,20 +322,26 @@ def _restore_settled_run_from_ledger(
     run_id: Optional[str] = None,
     binder_id: Optional[str] = None,
     period_id: Optional[str] = None,
+    fail_closed: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Rehydrate a settled remittance from the platform ledger after restart.
 
     Mirrors ``period_close._restore_hard_close_from_ledger``: prefer the
-    in-process ledger, then the durable ``platform_ledger`` table. Only
+    in-process ledger (payload flattened), then the durable
+    ``platform_ledger`` table when memory cannot rebuild a run. Only
     ``mga.remittance_settled`` events restore — a created/payable mirror
-    alone must not invent a settled cash move.
+    alone must not invent a settled cash move. Create/settle pass
+    ``fail_closed=True`` so a durable-ledger outage refuses rather than
+    treating the settle as missing.
     """
     rid = str(run_id or '').strip() or None
     binder = str(binder_id or '').strip() or None
     period = str(period_id or '').strip() or None
     if not rid and not (binder and period):
         return None
-    # Fast path: already in process memory.
+    if not rid and binder and period:
+        rid = _run_id(binder, period)
+    # Fast path: already in process memory as settled.
     with _LOCK:
         if rid and rid in _RUNS and _RUNS[rid].get('status') == STATUS_SETTLED:
             return dict(_RUNS[rid])
@@ -310,24 +358,34 @@ def _restore_settled_run_from_ledger(
     latest: Optional[Dict[str, Any]] = None
     if ledger is not None:
         for entry in _iter_platform_ledger_entries(ledger):
-            event_type = str(entry.get('event_type') or entry.get('type') or '')
+            # Flatten nested payload the way PlatformEventLedgerService stores
+            # it — a raw row may only carry binder/period inside payload.
+            merged = _merge_ledger_record(entry)
+            event_type = str(merged.get('event_type') or merged.get('type') or '')
             if event_type != EVENT_SETTLED:
                 continue
-            entity_id = str(entry.get('entity_id') or entry.get('run_id') or '')
-            if rid and entity_id != rid and str(entry.get('run_id') or '') != rid:
+            entity_id = str(merged.get('entity_id') or merged.get('run_id') or '')
+            if rid and entity_id != rid and str(merged.get('run_id') or '') != rid:
                 continue
-            if binder and str(entry.get('binder_id') or '') != binder:
+            if binder and str(merged.get('binder_id') or '') not in ('', binder):
                 continue
-            if period and str(entry.get('period_id') or '') != period:
+            if period and str(merged.get('period_id') or '') not in ('', period):
                 continue
-            latest = entry
-    if latest is None:
-        latest = _db_settled_entry(
-            run_id=rid, binder_id=binder, period_id=period, ledger=ledger,
+            latest = merged
+    run = _run_from_settled_entry(latest) if latest is not None else None
+    # Always fall through to the durable table when memory cannot rebuild —
+    # nested-only rows or peer settles that never hit this process.
+    if run is None:
+        db_entry = _db_settled_entry(
+            run_id=rid,
+            binder_id=binder,
+            period_id=period,
+            ledger=ledger,
+            fail_closed=fail_closed,
         )
-    if latest is None:
-        return None
-    run = _run_from_settled_entry(latest)
+        if db_entry is not None:
+            latest = db_entry
+            run = _run_from_settled_entry(latest)
     if run is None:
         return None
     with _LOCK:
@@ -339,10 +397,15 @@ def _restore_settled_run_from_ledger(
 
 
 def settled_run_for(binder_id: str, period_id: str) -> Optional[Dict[str, Any]]:
-    """Return the settled remittance for binder/period, if any."""
+    """Return the settled remittance for binder/period, if any.
+
+    Fail closed on durable-ledger outage: build/create must not treat a
+    transient restore miss as a green light to seal a new bordereau.
+    """
     restored = _restore_settled_run_from_ledger(
         binder_id=str(binder_id or ''),
         period_id=str(period_id or ''),
+        fail_closed=True,
     )
     if restored is not None:
         return restored
@@ -398,9 +461,13 @@ def create_remittance_run(
     amount = _money(bordereau.get('carrier_payable'))
     run_id = _run_id(binder_id, period_id)
     # Refuse a second payable after restart when the settle seal is still on
-    # the platform ledger (assessment finding #1 — double-settle).
+    # the platform ledger (assessment finding #1 — double-settle). Fail closed
+    # when the durable ledger is enabled but unreachable.
     prior_settled = _restore_settled_run_from_ledger(
-        run_id=run_id, binder_id=binder_id, period_id=period_id,
+        run_id=run_id,
+        binder_id=binder_id,
+        period_id=period_id,
+        fail_closed=True,
     )
     if prior_settled is not None:
         return {'ok': True, 'already_settled': True, 'run': prior_settled}
@@ -518,13 +585,25 @@ def create_remittance_run(
 
 
 def get_remittance_run(run_id: str) -> Optional[Dict[str, Any]]:
+    """Return a remittance run, preferring a ledger-settled copy over stale payable.
+
+    A peer may still hold ``payable`` in memory after another worker mirrored
+    ``mga.remittance_settled``. Always consult the settle seal before returning
+    a non-settled local row so API status and the cash seal agree.
+    """
     rid = str(run_id or '').strip()
+    with _LOCK:
+        row = _RUNS.get(rid)
+        if row is not None and row.get('status') == STATUS_SETTLED:
+            return dict(row)
+    restored = _restore_settled_run_from_ledger(run_id=rid)
+    if restored is not None:
+        return restored
     with _LOCK:
         row = _RUNS.get(rid)
         if row is not None:
             return dict(row)
-    restored = _restore_settled_run_from_ledger(run_id=rid)
-    return restored
+    return None
 
 
 def list_remittance_runs(
@@ -536,9 +615,15 @@ def list_remittance_runs(
     # Best-effort restore for the requested binder/period so restart views
     # still show the settled run without a second settlement.
     if binder_id and period_id and (status is None or status == STATUS_SETTLED):
-        _restore_settled_run_from_ledger(
-            binder_id=str(binder_id), period_id=str(period_id),
-        )
+        try:
+            _restore_settled_run_from_ledger(
+                binder_id=str(binder_id), period_id=str(period_id),
+            )
+        except RemittanceError:
+            logger.exception(
+                'remittance list restore failed binder=%s period=%s',
+                binder_id, period_id,
+            )
     with _LOCK:
         rows = [dict(v) for v in _RUNS.values()]
     if binder_id:
@@ -564,7 +649,7 @@ def settle_remittance_run(
     from services.erp.money_gate import MoneyGateError, authorize_money_move
 
     rid = str(run_id or '').strip()
-    restored = _restore_settled_run_from_ledger(run_id=rid)
+    restored = _restore_settled_run_from_ledger(run_id=rid, fail_closed=True)
     if restored is not None:
         return {'ok': True, 'already_settled': True, 'run': restored}
 
