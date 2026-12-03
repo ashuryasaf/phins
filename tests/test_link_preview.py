@@ -27,6 +27,10 @@ def test_known_document_names_and_unknown_paths_stay_generic():
     assert lp.preview_title("/phins-customer-150k-one-pager.he.html") == "PHINS Customer Cover US$150,000 (Hebrew)"
     assert lp.preview_title("/investor-deck.html") == "PHINS Investor Deck"
     assert lp.preview_title("/investor-deck.he.html") == "PHINS Investor Deck (Hebrew)"
+    # The Hebrew meeting deck is an alias with no file of its own; it is still named.
+    assert lp.preview_title("/reinsurer-deck.html") == "PHINS Swiss Re Israel Meeting Deck"
+    assert lp.preview_title("/reinsurer-deck.he.html") == "PHINS Swiss Re Israel Meeting Deck (Hebrew)"
+    assert lp.preview_title("/reinsurer-deck.he.html?share=shr_abc") == "PHINS Swiss Re Israel Meeting Deck (Hebrew)"
     assert lp.preview_title("/legal/nda.html") == "PHINS Non-Disclosure Agreement"
     assert lp.preview_title("/no-such-wire-transfer.html") == "PHINS"
     assert lp.preview_title("/index.html") == "PHINS"
@@ -95,6 +99,19 @@ def test_share_links_tab_shows_and_copies_the_card_of_the_page_it_shares():
         assert lp.preview_title(path) != lp.GENERIC_TITLE, path
     assert lp.preview_title("/corporate-legal-dashboard.html") == "PHINS Legal and Funding Document Center"
     assert lp.render_preview_png("/corporate-legal-dashboard.html") != lp.render_preview_png("/")
+    # Both decks are sent from this list, each in English and Hebrew, always
+    # under the NDA and with the Receiving Party named.
+    for deck in ("/investor-deck.html", "/investor-deck.he.html", "/reinsurer-deck.html", "/reinsurer-deck.he.html"):
+        assert deck in paths, deck
+        assert lp.render_preview_png(deck) != lp.render_preview_png("/")
+    assert pitch.count(
+        'indexOf("/investor-deck") === 0 || docPath.indexOf("/reinsurer-deck") === 0;'
+    ) == 1
+    assert pitch.count(
+        'indexOf("/investor-deck") === 0 || docSel.value.indexOf("/reinsurer-deck") === 0;'
+    ) == 1
+    assert "nda_required: isPlan || isDeck || !!(ndaBox && ndaBox.checked)," in pitch
+    assert "var ndaLocked = isPlan || isDeck;" in pitch
 
     helpers = pitch[pitch.index("function bannerPath(pagePath)"):pitch.index("function openSeal(archiveId, button)")]
     assert 'var clean = String(pagePath || "").split("#")[0].split("?")[0];' in helpers
