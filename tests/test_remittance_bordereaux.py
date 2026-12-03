@@ -456,6 +456,84 @@ def test_scorecard_u9_landed_on_this_checkout():
     report = compute_integrity_scorecard()
     by_id = {u['unit_id']: u for u in report['units']}
     assert by_id['U9']['status'] == 'landed', by_id['U9']
-    # Plan complete on this tip — claimed 100.
-    assert report['claimed_score'] == 100
-    assert float(report['progress_score']) >= 100.0
+    # U9 durability gate green; U10/U11 still partial → claimed 82.
+    assert report['claimed_score'] == 82
+    assert float(report['progress_score']) >= 82.0
+
+
+def test_settled_run_restored_from_ledger_after_memory_clear(monkeypatch):
+    """Restart must refuse a second settle for the same binder/period (#807)."""
+    monkeypatch.setenv('PHINS_MONEY_GATE', '1')
+    monkeypatch.setenv('PHINS_BOOKS_TIED_REQUIRE', '0')
+
+    class _FakeLedger:
+        def __init__(self):
+            self.transaction_ledger = {}
+
+        def append_event(self, **kwargs):
+            entry_id = str(kwargs.get('entry_id') or f'evt-{len(self.transaction_ledger)}')
+            payload = kwargs.pop('payload', None) or {}
+            row = dict(payload) if isinstance(payload, dict) else {}
+            row.update(kwargs)
+            row['entry_id'] = entry_id
+            row['type'] = kwargs.get('event_type') or row.get('type')
+            row['event_type'] = kwargs.get('event_type') or row.get('event_type')
+            self.transaction_ledger[entry_id] = row
+            return row
+
+    ledger = _FakeLedger()
+    monkeypatch.setattr(rem, '_resolve_platform_ledger', lambda: ledger)
+    policies, cash_ledger, claims, period_id, binder_id = _fixture_binder()
+    built = rem.build_and_create(
+        binder_id=binder_id,
+        period_id=period_id,
+        policies=policies,
+        ledger_transactions=cash_ledger,
+        claims=claims,
+        actor='accountant',
+    )
+    settled = rem.settle_remittance_run(
+        built['run']['id'],
+        actor='accountant',
+        role='accountant',
+        books=_green_books(),
+    )
+    assert settled['ok'] is True
+    run_id = settled['run']['id']
+    remitted = float(settled['run']['amount'])
+    remitted_sha = settled['run']['bordereau_sha256']
+
+    # Simulate process restart: remittance + bordereaux memory gone; ledger stays.
+    rem.reset_remittance_state()
+    brd.reset_bordereaux_state()
+    trust_mod.reset_trust_state()
+    ces.reset_cession_state()
+    assert rem.get_remittance_run(run_id) is not None
+    assert rem.get_remittance_run(run_id)['status'] == rem.STATUS_SETTLED
+    assert rem.get_remittance_run(run_id).get('restored_from_ledger') is True
+
+    again = rem.build_and_create(
+        binder_id=binder_id,
+        period_id=period_id,
+        policies=policies,
+        ledger_transactions=cash_ledger,
+        claims=claims,
+        actor='accountant',
+    )
+    assert again.get('already_settled') is True
+    assert again['run']['id'] == run_id
+    assert float(again['run']['amount']) == remitted
+    assert again['bordereau']['bordereau_sha256'] == remitted_sha
+
+    settle_again = rem.settle_remittance_run(
+        run_id,
+        actor='accountant',
+        role='accountant',
+        books=_green_books(),
+    )
+    assert settle_again.get('already_settled') is True
+    settle_events = [
+        e for e in ledger.transaction_ledger.values()
+        if e.get('event_type') == rem.EVENT_SETTLED
+    ]
+    assert len(settle_events) == 1
