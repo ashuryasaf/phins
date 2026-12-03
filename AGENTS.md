@@ -1178,6 +1178,23 @@ Environment variables commonly used:
  a scenario whose figures have moved does not play a clip sealed to the plan.
  A reader who cannot assign sees the sheet as a script. A broken seal is
  reset on `POST /api/admin/media/reinsurer-deck` before the next send.
+ The meeting deck is sent from the pitch dashboard **Staff · Share links**
+ list in English and Hebrew (always `nda_required`, label required), so the
+ link, its signature, and its uses are on the **Signed documents** desk
+ under the deck's name (`link_preview._KNOWN_TITLES`; the Hebrew page is an
+ alias with no file). An addressed meeting-deck link is the same reading
+ copy as the investor deck (`confidential_access.reinsurer_deck_share_html`,
+ `data-phins-share-view="reinsurer-deck"`, `deck_share_html` for either
+ deck): the language switch, Previous, Next, and Present. The film
+ selector, the script sheet and its toggle, the per-slide film script, the
+ reinsurance factor panel, the lab, and the editing note are
+ `data-phins-staff-only` and are removed before the page leaves; the lab
+ script is loaded only for a reader who may film. A block named in
+ `REINSURER_DECK_STAFF_BLOCKS` that is still on the page closes the link.
+ The reading copy ignores factors and `sheet=1` in its address and shows
+ the plan the link froze. The presentation API still computes a scenario
+ for a share viewer who asks for a factor the link left adjustable; it
+ writes nothing.
  Presenters are 35 or
  older, with red, blonde, brunette, and black hair in varied styles.
  Slideshow chrome is a separate service (`services/investor_deck_slideshow.py`):
