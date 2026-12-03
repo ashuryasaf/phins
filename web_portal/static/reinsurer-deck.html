@@ -29,6 +29,8 @@
     --line: #d5deea;
   }
   * { box-sizing: border-box; }
+  /* A hidden block stays hidden when its own rule sets display. */
+  [hidden] { display: none !important; }
   html, body { margin: 0; min-height: 100%; }
   body {
     background: #e8eef6;
@@ -229,7 +231,7 @@
 <body>
 <div class="deck-shell">
   <div class="deck-bar">
-    <a class="deck-brand" href="/pitch-dashboard.html#swissre-israel-meeting-8dec2026">
+    <a class="deck-brand" data-phins-staff-link href="/pitch-dashboard.html#swissre-israel-meeting-8dec2026">
       <img src="/phins-logo.svg" alt="PHINS emblem">
       <div>
         <div class="deck-word">PHINS</div>
@@ -237,21 +239,21 @@
       </div>
     </a>
     <div class="deck-actions">
-      <label><span id="deck-mode-label">Film</span>
+      <div data-phins-staff-only><label><span id="deck-mode-label">Film</span>
         <select id="deck-mode" class="deck-select" aria-label="Film">
           <option value="auto" id="deck-mode-auto">Filmed scenes when they exist</option>
           <option value="slide" id="deck-mode-slide">Slides only</option>
         </select>
-      </label>
+      </label></div>
       <a class="deck-btn secondary" id="deck-lang" href="/reinsurer-deck.he.html">עברית</a>
-      <button type="button" class="deck-btn secondary" id="deck-sheet-toggle">Script sheet</button>
+      <button type="button" class="deck-btn secondary" id="deck-sheet-toggle" data-phins-staff-only>Script sheet</button>
       <button type="button" class="deck-btn secondary" id="deck-prev">Previous</button>
       <button type="button" class="deck-btn secondary" id="deck-next">Next</button>
       <button type="button" class="deck-btn" id="deck-full">Present</button>
     </div>
   </div>
   <div class="deck-meeting" id="deck-meeting" hidden></div>
-  <section class="deck-factors" id="deck-factors" hidden aria-label="Adjustable reinsurance factors"></section>
+  <section class="deck-factors" id="deck-factors" hidden data-phins-staff-only aria-label="Adjustable reinsurance factors"></section>
   <div id="deck-warn" class="deck-warn" hidden></div>
   <article class="deck-stage" id="deck-stage" aria-live="polite">
     <header class="deck-banner">
@@ -279,14 +281,14 @@
       <div id="deck-pos"></div>
     </footer>
   </article>
-  <section class="deck-script" id="deck-script" aria-label="Film script for this slide"></section>
-  <section class="deck-sheet" id="deck-sheet" aria-label="Script sheet"></section>
-  <div id="deck-lab" hidden></div>
-  <p class="deck-note" id="deck-note">Figures are filled from the current plan; the quota-share options are scenarios of the same model with their own hash, not changes to the plan. Each paragraph is one 15-second scene, spoken as written, including its figures. Choose which filmed scenes play. Nothing is bound, priced or committed by this deck. The plan, its factors, and the library files are not rewritten.</p>
+  <section class="deck-script" id="deck-script" data-phins-staff-only aria-label="Film script for this slide"></section>
+  <section class="deck-sheet" id="deck-sheet" data-phins-staff-only aria-label="Script sheet"></section>
+  <div id="deck-lab" hidden data-phins-staff-only></div>
+  <p class="deck-note" id="deck-note" data-phins-staff-only>Figures are filled from the current plan; the quota-share options are scenarios of the same model with their own hash, not changes to the plan. Each paragraph is one 15-second scene, spoken as written, including its figures. Choose which filmed scenes play. Nothing is bound, priced or committed by this deck. The plan, its factors, and the library files are not rewritten.</p>
+  <p class="deck-note" id="deck-reader-note" hidden>Figures are filled from the plan; the quota-share options are scenarios of the same model with their own hash, not changes to the plan. Nothing is bound, priced or committed by this deck.</p>
   <p class="deck-status" id="deck-status" role="status"></p>
 </div>
 <script src="/phins-doc-return.js"></script>
-<script src="/investor-deck-lab.js"></script>
 <script>
 (function () {
   function frameAddress() {
@@ -348,7 +350,8 @@
       statusPlan: function (source) { return source + ' plan'; }, statusFilm: ' · filmed scenes', statusSlides: ' · slides',
       statusScenes: function (n, clock) { return ' · ' + n + ' scenes · ' + clock + ' film'; },
       loadError: 'The meeting deck could not be loaded',
-      note: 'Figures are filled from the current plan; the quota-share options are scenarios of the same model with their own hash, not changes to the plan. Each paragraph is one 15-second scene, spoken as written, including its figures. Choose which filmed scenes play. Nothing is bound, priced or committed by this deck. The plan, its factors, and the library files are not rewritten.'
+      note: 'Figures are filled from the current plan; the quota-share options are scenarios of the same model with their own hash, not changes to the plan. Each paragraph is one 15-second scene, spoken as written, including its figures. Choose which filmed scenes play. Nothing is bound, priced or committed by this deck. The plan, its factors, and the library files are not rewritten.',
+      readerNote: 'Figures are filled from the plan; the quota-share options are scenarios of the same model with their own hash, not changes to the plan. Nothing is bound, priced or committed by this deck.'
     },
     he: {
       title: 'PHINS — Swiss Re ישראל · 8 בדצמבר 2026',
@@ -393,7 +396,8 @@
       statusPlan: function (source) { return 'תוכנית · ' + source; }, statusFilm: ' · סצנות מצולמות', statusSlides: ' · שקפים',
       statusScenes: function (n, clock) { return ' · ' + n + ' סצנות · סרט ' + clock; },
       loadError: 'לא ניתן היה לטעון את מצגת הפגישה',
-      note: 'הנתונים ממולאים מהתוכנית הנוכחית; חלופות ביטוח המשנה היחסי הן תרחישים של אותו מודל עם גיבוב משלהם, לא שינויים בתוכנית. כל פסקה היא סצנה אחת של 15 שניות, נאמרת ככתוב, כולל הנתונים. בחרו אילו סצנות מצולמות יוצגו. דבר אינו מחייב, מתומחר או מוסכם במצגת זו. התוכנית, הגורמים שלה וקובצי הספרייה אינם נכתבים מחדש.'
+      note: 'הנתונים ממולאים מהתוכנית הנוכחית; חלופות ביטוח המשנה היחסי הן תרחישים של אותו מודל עם גיבוב משלהם, לא שינויים בתוכנית. כל פסקה היא סצנה אחת של 15 שניות, נאמרת ככתוב, כולל הנתונים. בחרו אילו סצנות מצולמות יוצגו. דבר אינו מחייב, מתומחר או מוסכם במצגת זו. התוכנית, הגורמים שלה וקובצי הספרייה אינם נכתבים מחדש.',
+      readerNote: 'הנתונים ממולאים מהתוכנית; חלופות ביטוח המשנה היחסי הן תרחישים של אותו מודל עם גיבוב משלהם, לא שינויים בתוכנית. דבר אינו מחייב, מתומחר או מוסכם במצגת זו.'
     }
   };
   var T = UI[deckLang];
@@ -402,17 +406,33 @@
     document.documentElement.dir = 'rtl';
     document.body.classList.add('is-he');
   }
+  // An addressed link is served as a reading copy: the language switch,
+  // Previous, Next, and Present. The server removes the rest from it.
+  var readerView = document.documentElement.getAttribute('data-phins-share-view') === 'reinsurer-deck';
+  function setText(id, text) {
+    var node = document.getElementById(id);
+    if (node) node.textContent = text;
+  }
+  function listen(id, type, handler) {
+    var node = document.getElementById(id);
+    if (node) node.addEventListener(type, handler);
+  }
   document.title = T.title;
-  document.getElementById('deck-tag').textContent = T.tag;
-  document.getElementById('deck-mode-label').textContent = T.film;
-  document.getElementById('deck-mode-auto').textContent = T.modeAuto;
-  document.getElementById('deck-mode-slide').textContent = T.modeSlide;
-  document.getElementById('deck-sheet-toggle').textContent = T.sheet;
-  document.getElementById('deck-prev').textContent = T.prev;
-  document.getElementById('deck-next').textContent = T.next;
-  document.getElementById('deck-full').textContent = T.present;
-  document.getElementById('deck-note').textContent = T.note;
-  document.getElementById('deck-count').textContent = T.loading;
+  setText('deck-tag', T.tag);
+  setText('deck-mode-label', T.film);
+  setText('deck-mode-auto', T.modeAuto);
+  setText('deck-mode-slide', T.modeSlide);
+  setText('deck-sheet-toggle', T.sheet);
+  setText('deck-prev', T.prev);
+  setText('deck-next', T.next);
+  setText('deck-full', T.present);
+  setText('deck-note', T.note);
+  setText('deck-count', T.loading);
+  var readerNote = document.getElementById('deck-reader-note');
+  if (readerNote) {
+    readerNote.textContent = T.readerNote;
+    readerNote.hidden = !readerView;
+  }
   var bannerKicker = document.getElementById('deck-banner-kicker');
   if (bannerKicker && bannerKicker.firstChild && bannerKicker.firstChild.nodeType === 3) {
     bannerKicker.firstChild.textContent = T.banner;
@@ -585,9 +605,12 @@
     if (row.stored) return '<span class="script-badge stored">' + esc(T.stored) + '</span>';
     return '<span class="script-badge open">' + esc(T.notFilmed) + '</span>';
   }
+  function canAssign() {
+    return !readerView && !!(state.data && state.data.can_assign);
+  }
   function canFilm() {
     var data = state.data || {};
-    return !!(data.can_assign && !(data.scenario && data.scenario.active));
+    return !!(canAssign() && !(data.scenario && data.scenario.active));
   }
   function engines() {
     var list = state.data && state.data.engines;
@@ -637,7 +660,7 @@
   }
   function sheetToolbar() {
     var data = state.data;
-    if (!data || !data.can_assign) return '';
+    if (!data || !canAssign()) return '';
     if (data.scenario && data.scenario.active) {
       return '<div class="sheet-toolbar"><p class="sheet-status">' + esc(T.sheetSealed) + '</p></div>';
     }
@@ -946,6 +969,10 @@
     box.hidden = !warn;
     box.textContent = warn;
     var hash = plan && plan.content_hash ? String(plan.content_hash).slice(0, 12) : '';
+    if (readerView) {
+      setStatus('');
+      return;
+    }
     setStatus(
       T.statusPlan(plan && plan.factors_source ? plan.factors_source : '') +
       (hash ? ' · ' + hash : '') +
@@ -961,14 +988,24 @@
     state.index = next;
     render();
   }
-  function mountLab(data) {
+  function mountLab() {
     var host = document.getElementById('deck-lab');
     // The media dashboard mounts its own lab under the embedded frame.
-    if (!host || !data.can_assign || !window.InvestorDeckLab || document.body.classList.contains('is-embed')) return;
-    host.hidden = false;
+    if (!host || !canAssign() || document.body.classList.contains('is-embed')) return;
     if (state.labMounted) return;
     state.labMounted = true;
-    InvestorDeckLab.mount(host, { mode: wantEdit ? 'edit' : 'watch', deck: 'reinsurer', lang: deckLang });
+    var mount = function () {
+      if (!window.InvestorDeckLab) { state.labMounted = false; return; }
+      host.hidden = false;
+      InvestorDeckLab.mount(host, { mode: wantEdit ? 'edit' : 'watch', deck: 'reinsurer', lang: deckLang });
+    };
+    if (window.InvestorDeckLab) { mount(); return; }
+    // The lab is loaded only for a reader who may film.
+    var script = document.createElement('script');
+    script.src = '/investor-deck-lab.js';
+    script.onload = mount;
+    script.onerror = function () { state.labMounted = false; };
+    document.body.appendChild(script);
   }
   function applyPayload(data) {
     var firstLoad = !state.data;
@@ -988,7 +1025,7 @@
     renderFactors(data);
     render();
     renderSheet();
-    mountLab(data);
+    mountLab();
   }
   async function load() {
     var seq = ++state.loadSeq;
@@ -1006,12 +1043,13 @@
     applyPayload(data);
   }
   // Factors carried in the URL open the same scenario again (shareable).
+  // A reading copy shows the plan the link was sent with; it moves no factor.
   ['cession_rate', 'ceding_commission', 'expected_loss_ratio', 'insurer_own_expense_ratio'].forEach(function (id) {
     var raw = params.get(id);
-    if (raw !== null && raw !== '' && isFinite(Number(raw))) state.factors[id] = Number(raw);
+    if (!readerView && raw !== null && raw !== '' && isFinite(Number(raw))) state.factors[id] = Number(raw);
   });
-  document.getElementById('deck-prev').addEventListener('click', function () { go(state.index - 1); });
-  document.getElementById('deck-next').addEventListener('click', function () { go(state.index + 1); });
+  listen('deck-prev', 'click', function () { go(state.index - 1); });
+  listen('deck-next', 'click', function () { go(state.index + 1); });
   document.addEventListener('change', function (event) {
     var box = event.target && event.target.getAttribute && event.target.getAttribute('data-scene-show');
     if (!box) return;
@@ -1020,19 +1058,19 @@
     syncUrl();
     render();
   });
-  document.getElementById('deck-mode').addEventListener('change', function (event) {
+  listen('deck-mode', 'change', function (event) {
     state.mode = event.target.value || 'auto';
     render();
   });
-  document.getElementById('deck-sheet-toggle').addEventListener('click', function () {
+  listen('deck-sheet-toggle', 'click', function () {
     var on = document.body.classList.toggle('is-sheet');
     this.classList.toggle('is-on', on);
     this.textContent = on ? T.back : T.sheet;
   });
-  document.getElementById('deck-sheet').addEventListener('change', function (event) {
+  listen('deck-sheet', 'change', function (event) {
     if (event.target && event.target.id === 'deck-sheet-engine') state.engineId = event.target.value;
   });
-  document.getElementById('deck-sheet').addEventListener('click', function (event) {
+  listen('deck-sheet', 'click', function (event) {
     var send = event.target.closest ? event.target.closest('[data-sheet-send]') : null;
     var reset = event.target.closest ? event.target.closest('[data-sheet-reset]') : null;
     var all = event.target.closest ? event.target.closest('#deck-sheet-film') : null;
@@ -1040,12 +1078,12 @@
     else if (reset) resetSheetScene(reset.getAttribute('data-sheet-reset'));
     else if (all) filmScenes(openSceneKeys());
   });
-  document.getElementById('deck-dots').addEventListener('click', function (event) {
+  listen('deck-dots', 'click', function (event) {
     var button = event.target.closest('[data-dot]');
     if (!button) return;
     go(parseInt(button.getAttribute('data-dot'), 10));
   });
-  document.getElementById('deck-full').addEventListener('click', function () {
+  listen('deck-full', 'click', function () {
     var stage = document.getElementById('deck-stage');
     if (document.fullscreenElement) {
       document.exitFullscreen();
@@ -1063,7 +1101,7 @@
     else if (event.key === 'Home') go(0);
     else if (event.key === 'End') go(state.slides.length - 1);
   });
-  if (params.get('sheet') === '1') {
+  if (!readerView && params.get('sheet') === '1') {
     document.body.classList.add('is-sheet');
     var toggle = document.getElementById('deck-sheet-toggle');
     if (toggle) { toggle.classList.add('is-on'); toggle.textContent = T.back; }

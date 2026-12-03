@@ -143,6 +143,9 @@ INVESTOR_DECK_SHARE_VIEW = "investor-deck"
 # The controls an addressed deck link carries: the language switch,
 # Previous, Next, and Present. Any other control closes the page.
 INVESTOR_DECK_READER_CONTROLS = ("deck-lang", "deck-prev", "deck-next", "deck-full")
+# Blocks the page script fills with editing controls. They are marked
+# staff-only on the page; one that is still there closes the page.
+INVESTOR_DECK_STAFF_BLOCKS = ("deck-mode", "deck-assign", "deck-scenes")
 
 # The Swiss Re Israel meeting deck (8 December 2026) in both languages is its
 # own scope: a share of either page also authorises the other language and
@@ -157,6 +160,15 @@ REINSURER_DECK_SCOPE_PATHS = (
 REINSURER_DECK_PAGES = (
     "/reinsurer-deck.html",
     "/reinsurer-deck.he.html",
+)
+REINSURER_DECK_SHARE_VIEW = "reinsurer-deck"
+# An addressed meeting-deck link carries the same four controls as an
+# addressed investor-deck link.
+REINSURER_DECK_READER_CONTROLS = INVESTOR_DECK_READER_CONTROLS
+# The film selector, the script sheet and its toggle, the per-slide film
+# script, the reinsurance factor panel, and the lab stay with staff.
+REINSURER_DECK_STAFF_BLOCKS = (
+    "deck-mode", "deck-sheet-toggle", "deck-factors", "deck-script", "deck-sheet", "deck-lab",
 )
 
 # Request for legal services sent to NBA Law, English and Hebrew. Staff read
@@ -542,6 +554,14 @@ def _unlink_staff_links(html: str) -> str:
     return _STAFF_LINK_TAG.sub(_plain, html)
 
 
+def _body_markup(html: str) -> str:
+    """The page's own markup: the body up to its first script."""
+    found = _BODY_MARKUP.search(html)
+    if not found:
+        raise ValueError("deck page has no body markup to read")
+    return found.group("markup")
+
+
 def _reader_control_ids(html: str) -> list:
     """Ids of the controls in the page's own markup, or raise.
 
@@ -549,11 +569,8 @@ def _reader_control_ids(html: str) -> list:
     script are the slide dots. A control with no id, or a link with an
     address and no id, is refused.
     """
-    found = _BODY_MARKUP.search(html)
-    if not found:
-        raise ValueError("investor deck page has no body markup to read")
     ids = []
-    for control in _CONTROL_TAG.finditer(found.group("markup")):
+    for control in _CONTROL_TAG.finditer(_body_markup(html)):
         attrs = control.group("attrs")
         named = _ID_VALUE.search(attrs)
         if named:
@@ -561,8 +578,42 @@ def _reader_control_ids(html: str) -> list:
             continue
         if control.group("tag").lower() == "a" and not _HREF_VALUE.search(attrs):
             continue
-        raise ValueError("an unnamed control survived the investor deck share view")
+        raise ValueError("an unnamed control survived the deck share view")
     return ids
+
+
+def _deck_reading_copy(path: str, html: str, *, view: str, controls: tuple, staff_blocks: tuple) -> str:
+    """A deck page as the reader of an addressed link receives it, or raise.
+
+    The page is marked ``data-phins-share-view="<view>"``. Elements marked
+    ``data-phins-staff-only`` are removed and a ``data-phins-staff-link``
+    anchor loses its address. What is left must be exactly ``controls``,
+    with none of ``staff_blocks`` still on the page and no link to a staff
+    dashboard. Nothing stored is read or written.
+    """
+    text = str(html or "")
+    match = _HTML_OPEN_TAG.search(text)
+    if not match:
+        raise ValueError(f"{view} page has no <html> element to mark")
+    attrs = match.group("attrs")
+    if "data-phins-share-view" in attrs:
+        raise ValueError(f"{view} page already carries a share-view mark")
+    marked = f'<html{attrs} data-phins-share-view="{view}">'
+    text = text[: match.start()] + marked + text[match.end():]
+    text = _unlink_staff_links(_strip_staff_only(text))
+    if "data-phins-staff-link" in text:
+        raise ValueError(f"a staff link mark survived the {view} share view")
+    if sorted(_reader_control_ids(text)) != sorted(controls):
+        raise ValueError(f"the {view} share view carries a control it should not")
+    present = {
+        next(v for v in (found.group("dq"), found.group("sq"), found.group("bare")) if v is not None)
+        for found in _ID_VALUE.finditer(_body_markup(text))
+    }
+    if present.intersection(staff_blocks):
+        raise ValueError(f"a staff block survived the {view} share view")
+    if _staff_link_survives(path, text):
+        raise ValueError(f"a staff link survived the {view} share view")
+    return text
 
 
 def investor_deck_share_html(path: str, html: str) -> str:
@@ -578,23 +629,44 @@ def investor_deck_share_html(path: str, html: str) -> str:
     """
     if not is_investor_deck_page(path):
         return html
-    text = str(html or "")
-    match = _HTML_OPEN_TAG.search(text)
-    if not match:
-        raise ValueError("investor deck page has no <html> element to mark")
-    attrs = match.group("attrs")
-    if "data-phins-share-view" in attrs:
-        raise ValueError("investor deck page already carries a share-view mark")
-    marked = f'<html{attrs} data-phins-share-view="{INVESTOR_DECK_SHARE_VIEW}">'
-    text = text[: match.start()] + marked + text[match.end():]
-    text = _unlink_staff_links(_strip_staff_only(text))
-    if "data-phins-staff-link" in text:
-        raise ValueError("a staff link mark survived the investor deck share view")
-    if sorted(_reader_control_ids(text)) != sorted(INVESTOR_DECK_READER_CONTROLS):
-        raise ValueError("the investor deck share view carries a control it should not")
-    if _staff_link_survives(path, text):
-        raise ValueError("a staff link survived the investor deck share view")
-    return text
+    return _deck_reading_copy(
+        path,
+        html,
+        view=INVESTOR_DECK_SHARE_VIEW,
+        controls=INVESTOR_DECK_READER_CONTROLS,
+        staff_blocks=INVESTOR_DECK_STAFF_BLOCKS,
+    )
+
+
+def reinsurer_deck_share_html(path: str, html: str) -> str:
+    """The Swiss Re Israel meeting deck as the reader of an addressed link receives it.
+
+    The page is marked ``data-phins-share-view="reinsurer-deck"``. Elements
+    marked ``data-phins-staff-only`` (the film selector, the script sheet and
+    its toggle, the per-slide film script, the reinsurance factor panel, the
+    lab, and the editing note) are removed, and the pitch-dashboard address
+    is dropped. What is left must be exactly the language switch, Previous,
+    Next, and Present. Raises ``ValueError`` otherwise, so the caller serves
+    an error page and not the staff page. Nothing stored is read or written.
+    """
+    if not is_reinsurer_deck_page(path):
+        return html
+    return _deck_reading_copy(
+        path,
+        html,
+        view=REINSURER_DECK_SHARE_VIEW,
+        controls=REINSURER_DECK_READER_CONTROLS,
+        staff_blocks=REINSURER_DECK_STAFF_BLOCKS,
+    )
+
+
+def deck_share_html(path: str, html: str) -> str:
+    """The reading copy of either deck page; any other path is returned as given."""
+    if is_investor_deck_page(path):
+        return investor_deck_share_html(path, html)
+    if is_reinsurer_deck_page(path):
+        return reinsurer_deck_share_html(path, html)
+    return html
 
 
 def is_business_plan_path(path: str) -> bool:

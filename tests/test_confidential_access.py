@@ -1716,6 +1716,102 @@ def test_investor_deck_share_view_refuses_a_control_it_was_not_given():
         ca.investor_deck_share_html("/investor-deck.html", "<body>" + _DECK_READER_BAR + "</body>")
     with pytest.raises(ValueError):
         ca.investor_deck_share_html("/investor-deck.html", '<html lang="en"><p>no body</p></html>')
+    # A block the page script fills with the editor is refused when it has no mark.
+    for block in ca.INVESTOR_DECK_STAFF_BLOCKS:
+        with pytest.raises(ValueError):
+            ca.investor_deck_share_html(
+                "/investor-deck.html", page.format(body=_DECK_READER_BAR + f'<section id="{block}"></section>')
+            )
+
+
+_REINSURER_READER_BAR = _DECK_READER_BAR.replace("/investor-deck.he.html", "/reinsurer-deck.he.html")
+
+
+def test_reinsurer_deck_share_view_keeps_only_the_reader_controls():
+    """The Swiss Re Israel meeting deck as an addressed link opens it."""
+    source = _static_text("reinsurer-deck.html")
+    assert "[hidden] { display: none !important; }" in source
+    markup = source.split("<body>", 1)[1].split("<script", 1)[0]
+    assert markup.count("data-phins-staff-only") == 7
+    assert markup.count("data-phins-staff-link") == 1
+    # The page script names neither mark, so the reading copy carries none.
+    script = source.split("<script>", 1)[1]
+    assert "data-phins-staff" not in script
+    assert ca.REINSURER_DECK_READER_CONTROLS == ca.INVESTOR_DECK_READER_CONTROLS
+    for path in ca.REINSURER_DECK_PAGES:
+        shared = ca.reinsurer_deck_share_html(path, source)
+        assert ca.deck_share_html(path, source) == shared
+        assert shared.count('data-phins-share-view="reinsurer-deck"') == 1
+        assert '<html lang="en" data-phins-share-view="reinsurer-deck">' in shared
+        assert sorted(ca._reader_control_ids(shared)) == sorted(ca.REINSURER_DECK_READER_CONTROLS)
+        kept = shared.split("<body>", 1)[1].split("<script", 1)[0]
+        for gone in (
+            "deck-mode", "deck-sheet", "deck-factors", "deck-script", "deck-lab", 'id="deck-note"',
+            "<select", "<input", "<label", "<fieldset", "data-phins-staff", "pitch-dashboard",
+            "Script sheet", "Filmed scenes", "15-second scene",
+        ):
+            assert gone not in kept, (path, gone)
+        for stays in ('id="deck-stage"', 'id="deck-dots"', 'id="deck-pos"', 'id="deck-warn"',
+                      'id="deck-meeting"', 'id="deck-status"', 'id="deck-reader-note"',
+                      '<a class="deck-brand">'):
+            assert stays in kept, (path, stays)
+        # The lab script is not on the reading copy until the page asks for it,
+        # and the page asks only for a reader who may film.
+        assert '<script src="/investor-deck-lab.js"' not in shared
+        # The slides and the page script are the stored ones.
+        assert shared.split("<script>", 1)[1] == script
+        assert shared.split("<body>", 1)[0].replace(
+            ' data-phins-share-view="reinsurer-deck"', "", 1
+        ) == source.split("<body>", 1)[0]
+        with pytest.raises(ValueError):
+            ca.reinsurer_deck_share_html(path, shared)
+    # Any other page is returned as it is, and each deck keeps its own mark.
+    assert ca.reinsurer_deck_share_html("/investor-deck.html", source) == source
+    assert ca.reinsurer_deck_share_html("/pitch-dashboard.html", "<p>x</p>") == "<p>x</p>"
+    assert ca.deck_share_html("/pitch-dashboard.html", "<p>x</p>") == "<p>x</p>"
+    investor = _static_text("investor-deck.html")
+    assert ca.deck_share_html("/investor-deck.he.html", investor) == ca.investor_deck_share_html(
+        "/investor-deck.he.html", investor
+    )
+
+
+def test_reinsurer_deck_share_view_refuses_a_control_it_was_not_given():
+    page = '<html lang="en"><head></head><body>{body}<script>var a = 1;</script></body></html>'
+    bar = _REINSURER_READER_BAR
+    kept = (
+        '<div data-phins-staff-only><label><span id="deck-mode-label">Film</span>'
+        '<select id="deck-mode"></select></label></div>',
+        '<button type="button" id="deck-sheet-toggle" data-phins-staff-only>Script sheet</button>',
+        '<section id="deck-factors" hidden data-phins-staff-only></section>',
+        '<a class="deck-brand" data-phins-staff-link href="/pitch-dashboard.html#swissre-israel-meeting-8dec2026">PHINS</a>',
+        '<div id="deck-meeting" hidden></div><div id="deck-dots"></div>',
+    )
+    for body in kept:
+        shared = ca.reinsurer_deck_share_html("/reinsurer-deck.he.html", page.format(body=bar + body))
+        assert 'data-phins-share-view="reinsurer-deck"' in shared
+        assert "data-phins-staff" not in shared and "pitch-dashboard" not in shared
+        assert "deck-mode" not in shared and "deck-sheet-toggle" not in shared and "deck-factors" not in shared
+    refused = [
+        # An editing control with no staff-only mark.
+        bar + '<select id="deck-mode"><option>Slides only</option></select>',
+        bar + '<button type="button" id="deck-sheet-toggle">Script sheet</button>',
+        bar + '<input id="factor-cession_rate" type="range">',
+        bar + "<button type=button>Unnamed</button>",
+        # A staff link with no mark, and a staff-only block that would leave its tail.
+        bar + '<a id="deck-home" href="/pitch-dashboard.html#swissre-israel-meeting-8dec2026">Pitch</a>',
+        bar + '<a class="deck-brand" href="/admin-media.html#reinsurer-deck">Lab</a>',
+        bar + '<section data-phins-staff-only><section>inner</section><button id="deck-sheet-film">x</button></section>',
+        # A reader control that is missing or repeated.
+        bar.replace('<button type="button" id="deck-prev">Previous</button>', ""),
+        bar + '<a id="deck-lang" href="/reinsurer-deck.html">English</a>',
+    ]
+    # A block the page script fills (factor sliders, script, sheet, lab) with no mark.
+    refused += [bar + f'<section id="{block}"></section>' for block in ca.REINSURER_DECK_STAFF_BLOCKS]
+    for body in refused:
+        with pytest.raises(ValueError):
+            ca.reinsurer_deck_share_html("/reinsurer-deck.html", page.format(body=body))
+    with pytest.raises(ValueError):
+        ca.reinsurer_deck_share_html("/reinsurer-deck.html", "<body>" + bar + "</body>")
 
 
 # Marker bytes that are in the file and not on the gate page.

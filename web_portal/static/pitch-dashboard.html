@@ -2919,6 +2919,8 @@
               <option value="/phins-customer-150k-one-pager.he.html">Customer cover · US$150,000 · גיל 42 — עברית</option>
               <option value="/investor-deck.html">Investor deck — 13 slides — English (NDA, protected view)</option>
               <option value="/investor-deck.he.html">Investor deck — 13 שקפים — עברית (NDA, protected view)</option>
+              <option value="/reinsurer-deck.html">Swiss Re Israel meeting deck — 12 slides — English (NDA, reading copy)</option>
+              <option value="/reinsurer-deck.he.html">Swiss Re Israel meeting deck — 12 שקפים — עברית (NDA, reading copy)</option>
               <option value="/corporate-legal-dashboard.html">Corporate, Legal &amp; Funding Center — for legal advisers (hub + 15 documents, reading copy)</option>
               <option value="/investor-docs/nba-law-legal-services-request-22nov2026.html">NBA Law · Request for legal services — English</option>
               <option value="/investor-docs/nba-law-legal-services-request-22nov2026.he.html">NBA Law · בקשה לשירותים משפטיים — עברית</option>
@@ -2961,7 +2963,7 @@
         <p id="confidential-share-msg" style="font-size:9pt;margin:10px 0 0;min-height:1.2em;color:var(--text-sub);"></p>
         <div id="confidential-share-result" style="display:none;margin-top:10px;padding:10px;border-radius:8px;background:#f4f7fb;font-size:9.5pt;word-break:break-all;"></div>
         <p id="share-legal-center-note" style="font-size:8.5pt;color:var(--text-sub);margin:8px 0 0;">A <strong>Corporate, Legal &amp; Funding Center</strong> link is for legal advisers. It opens <a href="/corporate-legal-dashboard.html">the hub</a> and the fifteen documents it lists as a reading copy: signing, the signature registry, and downloads stay closed, and it does not open the pitch dashboard, the NDA Center, the admin dashboard, or any other staff page. The label names the adviser or firm that holds the link.</p>
-        <p style="font-size:8.5pt;color:var(--text-sub);margin:8px 0 0;">A business-plan link freezes the document structure and the adjustable factors saved in <a href="/business-plan.html#bp-factor-panel">Admin tools</a> at the moment it is created. An investor-deck link freezes that same factor set onto the 13 slides (English or Hebrew). A later edit does not change a link already sent, and each link needs its own signature — opening one does not open the next.</p>
+        <p style="font-size:8.5pt;color:var(--text-sub);margin:8px 0 0;">A business-plan link freezes the document structure and the adjustable factors saved in <a href="/business-plan.html#bp-factor-panel">Admin tools</a> at the moment it is created. An investor-deck link freezes that same factor set onto the 13 slides (English or Hebrew), and a <strong>Swiss Re Israel meeting deck</strong> link freezes it onto the 12 slides of <a href="#swissre-israel-meeting-8dec2026">the 8 December deck</a>. Either deck opens as a reading copy: the language switch, Previous, Next, and Present. The film selector, the script sheet, the reinsurance factor panel, and the media lab stay with staff. A later edit does not change a link already sent, and each link needs its own signature — opening one does not open the next.</p>
       </div>
 
       <div id="signed-use-section" class="signed-use-card is-collapsed" hidden style="margin-top:16px;padding:16px 18px;border:1px solid var(--border);border-radius:14px;background:var(--bg-card);box-shadow:var(--shadow);">
@@ -13649,7 +13651,7 @@
         var docSel = document.getElementById("share-document");
         var docPath = docSel ? docSel.value : "/pitch-dashboard.html";
         var isPlan = docPath.indexOf("/business-plan") === 0;
-        var isDeck = docPath.indexOf("/investor-deck") === 0;
+        var isDeck = docPath.indexOf("/investor-deck") === 0 || docPath.indexOf("/reinsurer-deck") === 0;
         var isLegalCenter = docPath === "/corporate-legal-dashboard.html";
         var ndaBox = document.getElementById("share-nda");
         var windowHours = parseInt((document.getElementById("share-window") || {}).value || "3", 10) || 3;
@@ -13763,7 +13765,7 @@
         var hint = document.getElementById("share-label-hint");
         if (!docSel || !ndaBox || !modeSel || !winSel) return;
         var isPlan = docSel.value.indexOf("/business-plan") === 0;
-        var isDeck = docSel.value.indexOf("/investor-deck") === 0;
+        var isDeck = docSel.value.indexOf("/investor-deck") === 0 || docSel.value.indexOf("/reinsurer-deck") === 0;
         var ndaLocked = isPlan || isDeck;
         var isLegalCenter = docSel.value === "/corporate-legal-dashboard.html";
         if (ndaLocked) { ndaBox.checked = true; ndaBox.disabled = true; } else { ndaBox.disabled = false; }
