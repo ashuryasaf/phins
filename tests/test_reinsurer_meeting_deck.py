@@ -898,6 +898,66 @@ def test_presentation_page_and_lab_are_wired_for_the_reinsurer_deck():
     assert "investorDeckChoice = 'investor';\n            setInvestorDeckChoice('investor');" not in media
 
 
+@pytest.mark.parametrize(
+    "name, share_html",
+    [
+        ("investor-deck.html", confidential_access.investor_deck_share_html),
+        ("reinsurer-deck.html", confidential_access.reinsurer_deck_share_html),
+    ],
+)
+def test_slide_media_stands_above_the_text_and_present_is_a_scaled_sheet(name, share_html):
+    page = _read(STATIC / name)
+    markup = page.split("<body", 1)[1].split("<script", 1)[0]
+    # One column: heading, the chart / portrait / film band, then the paragraphs.
+    stage = markup.index('id="deck-stage"')
+    canvas = markup.index('id="deck-canvas"')
+    warn = markup.index('id="deck-warn"')
+    body = markup.index('id="deck-body"')
+    head = markup.index('class="deck-head"')
+    side = markup.index('id="deck-side"')
+    bullets = markup.index('id="deck-bullets"')
+    foot = markup.index('class="deck-foot"')
+    assert stage < canvas < warn < body < head < side < bullets < foot
+    assert markup.count('id="deck-side"') == 1 and markup.count('id="deck-bullets"') == 1
+    assert "grid-template-columns: 1.25fr 0.85fr" not in page
+    rule = page.split("  .deck-body {", 1)[1].split("}", 1)[0]
+    assert "flex-direction: column" in rule and "grid" not in rule
+    # A warning about the plan is on the sheet, so it is on screen in Present.
+    assert markup.count('id="deck-warn"') == 1
+    # Every chart, portrait, still and film is a figure in that band.
+    assert '<figure class="deck-media is-chart">' in page
+    assert '<figure class="deck-media is-video">' in page
+    assert "parts.push(current.chart_svg)" not in page
+    # Present: a 1280 x 720 sheet scaled as one piece, sized by the script.
+    assert "var PRESENT_W = 1280;" in page and "var PRESENT_H = 720;" in page
+    assert "transform: scale(var(--deck-scale, 1))" in page
+    for name_ in ("--deck-scale", "--deck-fit", "--deck-media-h"):
+        assert f"setProperty('{name_}'" in page
+    assert "function fitPresent()" in page and "function togglePresent()" in page
+    assert "body.scrollHeight - body.clientHeight" in page
+    # The show adds no control: Previous, Next and Present move into the
+    # sheet's footer and back. The footer slot is empty in the file.
+    assert '<div class="deck-present-nav" id="deck-present-nav"></div>' in markup
+    assert "['deck-prev', 'deck-next', 'deck-full'].forEach" in page
+    for control in confidential_access.INVESTOR_DECK_READER_CONTROLS:
+        assert markup.count(f'id="{control}"') == 1
+    # The addressed link still serves the reading copy, with the same layout.
+    copy_ = share_html("/" + name, page)
+    reader = copy_.split("<body", 1)[1].split("<script", 1)[0]
+    assert reader.index('class="deck-head"') < reader.index('id="deck-side"') < reader.index('id="deck-bullets"')
+    assert 'id="deck-present-nav"' in reader and 'id="deck-warn"' in reader
+    assert "data-phins-staff-only" not in reader
+    # No figure is typed into the page for the layout.
+    assert "content_hash" in page and "9128223e1c22" not in page
+
+
+def test_hebrew_deck_banner_date_reads_right_to_left():
+    page = _read(STATIC / "reinsurer-deck.html")
+    ltr = [line for line in page.splitlines() if "direction: ltr" in line or "body.is-he #deck-pos" in line]
+    assert ltr and not any("#deck-count" in line for line in ltr)
+    assert "'16 בדצמבר 2026 · ' + n + ' שקפים'" in page
+
+
 def test_pitch_bar_addresses_the_unified_plan_and_matches_the_model():
     html = _read(STATIC / "pitch-dashboard.html")
     assert '<a href="#swissre-israel-meeting-16dec2026" class="pitch-nav-link">' in html
