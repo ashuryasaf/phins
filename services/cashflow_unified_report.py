@@ -254,7 +254,13 @@ def _marketplace_section(
         if _status(order) in _ORDER_VOID:
             void_gross += total
             continue
-        fee = _dec(order.get("commission"))
+        # Canonical fee field is ``commission``; supply-chain / admin
+        # normalizers also stamp ``platform_fee`` — read either so the
+        # statement ties without requiring a prior normalize pass.
+        fee_raw = order.get("commission")
+        if fee_raw is None:
+            fee_raw = order.get("platform_fee")
+        fee = _dec(fee_raw)
         due = _dec(order.get("supplier_payout"))
         counted += 1
         gross += total
