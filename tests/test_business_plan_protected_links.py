@@ -908,3 +908,146 @@ def test_http_investor_deck_addressed_link_is_a_reading_copy(closed_gate):
     assert dict(portal.DESIGN_SETTINGS) == design_before
     assert dict(portal.MEDIA_ASSETS) == media_before
     assert bpm.compute_plan()["content_hash"] == canonical
+
+
+_REINSURER_STAFF_MARKUP = (
+    'id="deck-mode"', 'id="deck-mode-label"', 'id="deck-sheet-toggle"', 'id="deck-factors"',
+    'id="deck-script"', 'id="deck-sheet"', 'id="deck-lab"', 'id="deck-note"',
+    "<select", "<input", "<label", "Script sheet", "Filmed scenes when they exist",
+)
+_REINSURER_STAFF_MARKS = (
+    "data-phins-staff-only", "data-phins-staff-link", "/pitch-dashboard.html",
+    '<script src="/investor-deck-lab.js"',
+)
+
+
+def test_http_reinsurer_deck_addressed_link_is_a_reading_copy(closed_gate):
+    """An addressed Swiss Re Israel meeting-deck link carries the language
+    switch, Previous, Next, and Present in both languages. The film selector,
+    the script sheet, the factor panel and the lab are not in the response,
+    the lab routes refuse the reader, and nothing stored moves."""
+    import copy
+
+    import web_portal.server as portal
+
+    design_before = copy.deepcopy(dict(portal.DESIGN_SETTINGS))
+    media_before = copy.deepcopy(dict(portal.MEDIA_ASSETS))
+    canonical = bpm.compute_plan()["content_hash"]
+    admin = _admin_session()
+
+    # The deck cannot be sent without the party the NDA is addressed to.
+    unnamed = admin.post(
+        f"{BASE_URL}/api/confidential/shares",
+        json={"path": "/reinsurer-deck.html", "password": "guest-open", "mode": "multi", "max_uses": 5},
+        timeout=10,
+    )
+    assert unnamed.status_code == 400, unnamed.text
+    create = admin.post(
+        f"{BASE_URL}/api/confidential/shares",
+        json={"path": "/reinsurer-deck.he.html", "password": "guest-open", "mode": "multi",
+              "max_uses": 5, "label": "Swiss Re Israel", "access_window_seconds": 3600, "lang": "he"},
+        timeout=10,
+    )
+    assert create.status_code == 201, create.text
+    share = create.json()["share"]
+    assert share["nda_required"] is True
+    recipient = requests.Session()
+    opened = recipient.post(
+        f"{BASE_URL}/api/confidential/share-unlock",
+        json={"share_id": share["id"], "password": "guest-open", "path": "/reinsurer-deck.he.html",
+              "nda_accepted": True, "signer_name": "Hillel Damelin"},
+        timeout=20,
+    )
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["redirect_to"] == f"/reinsurer-deck.he.html?share={share['id']}"
+
+    for path in ("/reinsurer-deck.html", "/reinsurer-deck.he.html"):
+        for params in (
+            {"share": share["id"]},
+            {},
+            # An address that asks for the script sheet or a moved factor is the same page.
+            {"share": share["id"], "sheet": "1", "edit": "1", "cession_rate": "0.3"},
+        ):
+            page = recipient.get(f"{BASE_URL}{path}", params=params, timeout=10)
+            assert page.status_code == 200, path
+            assert 'data-phins-share-view="reinsurer-deck"' in page.text.split("<head>", 1)[0], path
+            for control in ca.REINSURER_DECK_READER_CONTROLS:
+                assert page.text.count(f'id="{control}"') == 1, (path, control)
+            assert sorted(ca._reader_control_ids(page.text)) == sorted(ca.REINSURER_DECK_READER_CONTROLS)
+            markup = page.text.split("<body", 1)[1].split("<script>", 1)[0]
+            for mark in _REINSURER_STAFF_MARKUP:
+                assert mark not in markup, (path, mark)
+            for mark in _REINSURER_STAFF_MARKS:
+                assert mark not in page.text, (path, mark)
+            assert 'id="deck-stage"' in markup and 'id="deck-meeting"' in markup
+            assert "This link could not be prepared" not in page.text
+            cache = page.headers.get("Cache-Control") or ""
+            assert "private" in cache and "no-store" in cache
+
+    # The slides are the plan the link was sent with, in both languages.
+    for lang in ("en", "he"):
+        shown = recipient.get(
+            f"{BASE_URL}/api/admin/media/reinsurer-deck/presentation", params={"lang": lang}, timeout=30,
+        )
+        assert shown.status_code == 200, shown.text
+        assert shown.json()["can_assign"] is False
+        assert shown.json()["engines"] == []
+        assert shown.json()["plan"]["content_hash"] == canonical
+        assert shown.json()["scenario"]["active"] is False
+    # The lab, the send, and the reset stay closed to the reader.
+    assert recipient.get(f"{BASE_URL}/api/admin/media/reinsurer-deck", timeout=10).status_code in (401, 403)
+    for route, body in (
+        ("/api/admin/media/reinsurer-deck/send",
+         {"scene_key": "re-s05p01", "provider": "replicate", "provider_model": "google/veo-3.1-fast"}),
+        ("/api/admin/media/reinsurer-deck", {"scene_key": "re-s05p01", "reset": True}),
+        ("/api/admin/media/reinsurer-deck", {"scene_key": "re-s05p01", "theme": "Reader"}),
+    ):
+        refused = recipient.post(f"{BASE_URL}{route}", json=body, timeout=10)
+        assert refused.status_code in (401, 403), (route, refused.status_code)
+    assert recipient.get(f"{BASE_URL}/api/media", params={"brief": "1"}, timeout=10).status_code in (401, 403)
+    # The link opens the meeting deck and not the investor deck or the pitch dashboard.
+    for other in ("/investor-deck.html", "/pitch-dashboard.html", "/business-plan.html"):
+        closed = recipient.get(f"{BASE_URL}{other}", timeout=10)
+        assert closed.status_code in (401, 403), other
+        assert 'id="deck-stage"' not in closed.text
+
+    # Staff keep the film selector, the sheet, the factors and the lab on the
+    # deck itself, and see the recipient's page at the address the link was sent as.
+    stored = (Path(__file__).resolve().parents[1] / "web_portal" / "static" / "reinsurer-deck.html").read_text(
+        encoding="utf-8"
+    )
+    for path in ("/reinsurer-deck.html", "/reinsurer-deck.he.html"):
+        staff_page = admin.get(f"{BASE_URL}{path}", timeout=10)
+        assert staff_page.status_code == 200, path
+        assert "data-phins-share-view" not in staff_page.text.split("<head>", 1)[0], path
+        for mark in ('id="deck-mode"', 'id="deck-sheet-toggle"', 'id="deck-factors"', 'id="deck-script"',
+                     'id="deck-sheet"', 'id="deck-lab"', 'id="deck-note"'):
+            assert mark in staff_page.text, (path, mark)
+        assert stored.split("<body>", 1)[1].split("<script", 1)[0] in staff_page.text, path
+        addressed = admin.get(f"{BASE_URL}{path}", params={"share": share["id"]}, timeout=10)
+        assert addressed.status_code == 200, path
+        assert 'data-phins-share-view="reinsurer-deck"' in addressed.text.split("<head>", 1)[0], path
+        for mark in _REINSURER_STAFF_MARKS:
+            assert mark not in addressed.text, (path, mark)
+
+    # The link is on the Signed documents desk under the deck's own name.
+    listed = admin.get(f"{BASE_URL}/api/confidential/shares", timeout=10)
+    assert listed.status_code == 200, listed.text
+    row = next(item for item in listed.json()["items"] if item["id"] == share["id"])
+    assert row["path"] == "/reinsurer-deck.he.html" and row["label"] == "Swiss Re Israel"
+    assert row["share_url_path"] == f"/reinsurer-deck.he.html?share={share['id']}"
+    assert row["nda_required"] is True and row["used_count"] == 1
+    assert len(row["nda_acceptances"]) == 1
+    ledger = admin.get(f"{BASE_URL}/api/confidential/document-ledger", params={"page_size": 200}, timeout=10)
+    assert ledger.status_code == 200, ledger.text
+    assert ledger.json()["intact"] is True
+    events = {entry["action"]: entry for entry in ledger.json()["items"] if entry.get("share_id") == share["id"]}
+    assert {"sent", "used"} <= set(events)
+    for action in ("sent", "used"):
+        assert events[action]["document_path"] == "/reinsurer-deck.he.html"
+        assert events[action]["document_name"] == "PHINS Swiss Re Israel Meeting Deck (Hebrew)"
+        assert events[action]["content_sha256"] == row["nda_sha256"]
+
+    assert dict(portal.DESIGN_SETTINGS) == design_before
+    assert dict(portal.MEDIA_ASSETS) == media_before
+    assert bpm.compute_plan()["content_hash"] == canonical
