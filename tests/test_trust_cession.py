@@ -149,7 +149,8 @@ def test_cession_cash_diverges_from_expense_weights(monkeypatch):
     assert div['divergence_abs'] > 0
 
 
-def test_scorecard_u10_landed_on_this_checkout():
+def test_scorecard_u10_partial_until_durable_restore():
     report = compute_integrity_scorecard()
     by_id = {u['unit_id']: u for u in report['units']}
-    assert by_id['U10']['status'] == 'landed', by_id['U10']
+    # Modules exist; durable trust/cession restore not landed yet (#807).
+    assert by_id['U10']['status'] == 'partial', by_id['U10']

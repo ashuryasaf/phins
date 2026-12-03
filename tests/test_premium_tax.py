@@ -97,9 +97,10 @@ def test_remit_schedule_and_mark():
     assert schedule['remitted'] == pytest.approx(accrued['accrual']['tax_amount'])
 
 
-def test_scorecard_u11_landed_on_this_checkout():
+def test_scorecard_u11_partial_until_wired():
     report = compute_integrity_scorecard()
     by_id = {u['unit_id']: u for u in report['units']}
-    assert by_id['U11']['status'] == 'landed', by_id['U11']
-    # Plan complete with U1–U14 → claimed 100.
-    assert report['claimed_score'] == 100
+    # Engine present; accrual not wired into remittance/bordereaux (#807).
+    assert by_id['U11']['status'] == 'partial', by_id['U11']
+    # P2 does not claim while U10/U11 are partial → claimed 82.
+    assert report['claimed_score'] == 82

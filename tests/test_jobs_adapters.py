@@ -91,10 +91,24 @@ def _run(queue, job):
 # ── Registration / helpers ────────────────────────────────────────────────────
 
 def test_register_all_binds_every_adapter(queue):
+    from services.jobs import (
+        books_integrity_job,
+        books_tied_job,
+        bordereaux_job,
+        commission_clawback_job,
+        durability_guard_job,
+        period_close_job,
+        trust_recon_job,
+    )
+
     register_all(queue)  # no context: bots are not bound
     assert set(queue.handlers()) == {
         risk_report_job.ANALYZE_JOB_TYPE, risk_report_job.GENERATE_JOB_TYPE,
         pension_import_job.JOB_TYPE, video_job.JOB_TYPE, delivery_sla_job.JOB_TYPE,
+        books_integrity_job.JOB_TYPE, books_tied_job.JOB_TYPE,
+        commission_clawback_job.JOB_TYPE, period_close_job.JOB_TYPE,
+        bordereaux_job.JOB_TYPE, trust_recon_job.JOB_TYPE,
+        durability_guard_job.JOB_TYPE,
     }
     register_all(queue, _context())
     assert underwriting_bot_job.JOB_TYPE in queue.handlers()

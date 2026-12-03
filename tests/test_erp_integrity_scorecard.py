@@ -56,17 +56,19 @@ def test_markdown_render_includes_scores():
 
 
 def test_known_landed_units_on_this_checkout():
-    """U1–U14 are expected on the integrity track tip used for review."""
+    """Gate-backed landed units; U10/U11 stay partial until durable/wired."""
     report = compute_integrity_scorecard()
     by_id = {u['unit_id']: u for u in report['units']}
     for uid in (
-        'U1', 'U2', 'U3', 'U4', 'U5', 'U6', 'U7', 'U8', 'U9', 'U10', 'U11',
+        'U1', 'U2', 'U3', 'U4', 'U5', 'U6', 'U7', 'U8', 'U9',
         'U12', 'U13', 'U14',
     ):
         assert by_id[uid]['status'] == 'landed', (uid, by_id[uid])
-    # P3 complete — claimed 100.
-    assert report['claimed_score'] == 100
-    assert float(report['progress_score']) >= 100.0
+    assert by_id['U10']['status'] == 'partial'
+    assert by_id['U11']['status'] == 'partial'
+    # P2 / P3 bands do not claim while U10–U11 lack durability gates.
+    assert report['claimed_score'] == 82
+    assert float(report['progress_score']) >= 82.0
 
 
 def test_scorecard_uses_explicit_repo_root(tmp_path: Path):
@@ -171,6 +173,15 @@ def test_u9_requires_bordereaux_module(tmp_path: Path):
     by_id = {u['unit_id']: u for u in report['units']}
     assert by_id['U9']['status'] == 'missing'
     _write(tmp_path, 'services/mga/bordereaux.py', '# stub\n')
+    report = compute_integrity_scorecard(repo_root=str(tmp_path))
+    by_id = {u['unit_id']: u for u in report['units']}
+    # Modules without settle restore are partial, not landed.
+    assert by_id['U9']['status'] == 'partial'
+    _write(
+        tmp_path,
+        'services/mga/remittance.py',
+        'def _restore_settled_run_from_ledger():\n    return None\n',
+    )
     report = compute_integrity_scorecard(repo_root=str(tmp_path))
     by_id = {u['unit_id']: u for u in report['units']}
     assert by_id['U9']['status'] == 'landed'

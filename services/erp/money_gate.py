@@ -376,15 +376,18 @@ def authorize_money_move(
             ledger = getattr(portal, 'platform_event_ledger', None) if portal else None
         except Exception:
             ledger = None
-    # Keep the high-value op list local so an import failure cannot refuse
-    # every money move (only these payouts / clawbacks need the cert).
-    _BOOKS_TIED_HIGH_VALUE = frozenset({
-        'wallet_withdrawal.release',
-        'agent_commission.settle',
-        'agent_commission.clawback',
-        'claim_payout',
-        'remittance.settle',
-    })
+    # Prefer the single list in books_tied; fall back to a local copy so an
+    # import failure cannot refuse every money move.
+    try:
+        from services.erp.books_tied import HIGH_VALUE_OPERATIONS as _BOOKS_TIED_HIGH_VALUE
+    except Exception:
+        _BOOKS_TIED_HIGH_VALUE = frozenset({
+            'wallet_withdrawal.release',
+            'agent_commission.settle',
+            'agent_commission.clawback',
+            'claim_payout',
+            'remittance.settle',
+        })
     try:
         from services.erp.books_tied import freshness_failures
 

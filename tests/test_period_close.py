@@ -279,9 +279,9 @@ def test_scorecard_u8_landed_on_this_checkout():
     report = compute_integrity_scorecard()
     by_id = {u['unit_id']: u for u in report['units']}
     assert by_id['U8']['status'] == 'landed', by_id['U8']
-    # P3 complete on this tip (U1–U14) — claimed 100.
-    assert report['claimed_score'] == 100
-    assert float(report['progress_score']) >= 100.0
+    # P0+P1 claimed; P2 blocked by U10/U11 partial → claimed 82.
+    assert report['claimed_score'] == 82
+    assert float(report['progress_score']) >= 82.0
 
 
 def test_scorecard_u8_requires_both_files(tmp_path: Path):
