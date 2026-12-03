@@ -27,11 +27,14 @@ CERT_STALE = 'books_tied_certificate_stale'
 CERT_TAMPERED = 'books_tied_certificate_tampered'
 
 # Operations that need a fresh same-day certificate when the gate is on.
+# Keep in lockstep with ``money_gate`` (single list — remittance settle is a
+# carrier cash move and must refuse without a fresh books-tied seal).
 HIGH_VALUE_OPERATIONS = frozenset({
     'wallet_withdrawal.release',
     'agent_commission.settle',
     'agent_commission.clawback',
     'claim_payout',
+    'remittance.settle',
 })
 
 DEFAULT_MAX_AGE_HOURS = 36.0
