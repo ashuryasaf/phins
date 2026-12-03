@@ -60,6 +60,14 @@ from services.aspire_scale_identity import (
 )
 
 PLAN_VERSION = "unified-2026.10-v1"
+
+# Gate 5, the first day of sales in Israel. The model works in plan years and
+# no figure reads this date: plan year 2027 is the twelve months from it
+# (1 June 2027 to 31 May 2028) and each later plan year starts on 1 June.
+# It is not part of the content hash, so moving it leaves every figure and
+# the plan identity as they are.
+SALES_START = "2027-06-01"
+PLAN_YEAR_OFFSET = (int(SALES_START[5:7]) - 1) / 12.0
 PLAN_CURRENCY = "ILS"
 YEARS: Tuple[int, ...] = (2027, 2028, 2029, 2030, 2031)
 ANCHOR_YEARS = 3  # years that must reconcile to the Investor Meeting book
@@ -658,6 +666,7 @@ def compute_plan(overrides: Optional[Mapping[str, Any]] = None, *,
         "plan_version": PLAN_VERSION,
         "currency": PLAN_CURRENCY,
         "years": list(YEARS),
+        "calendar": {"sales_start": SALES_START, "plan_year_offset": PLAN_YEAR_OFFSET},
         "anchor_years": ANCHOR_YEARS,
         "canonical": canonical,
         "errors": errors,
@@ -728,7 +737,9 @@ __all__ = [
     "PLAN_CURRENCY",
     "PLAN_VERSION",
     "ROUND_PRE_MONEY_ILS",
+    "PLAN_YEAR_OFFSET",
     "ROUND_SEED_ILS",
+    "SALES_START",
     "TECHNOLOGY_STANDARD",
     "YEARS",
     "appraisal_pre_money",

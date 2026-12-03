@@ -287,9 +287,9 @@ Section = Dict[str, Any]
 GATES: List[Tuple[str, str]] = [
     ("12 Oct 2026", "Regulatory pre-ruling meeting with the Capital Market, Insurance and Savings Authority (Jerusalem); MGA bridge and filing scope."),
     ("Q4 2026", "Seed close ({seed} on {pre} pre-money); carrier and reinsurance term sheets for the first contract."),
-    ("1 Jan 2027", "Gate 5 — sales begin on the licensed carrier's paper through the PHINS platform (Phin chat intake and classic forms)."),
-    ("H1 2027", "Gate 6 — first 1,000 policies in force; Appointed Actuary review of experience against the kernel."),
-    ("Q4 2027", "Gate 7 — {il_eoy_0} end-of-year in-force; Series A readiness; first partner-market preparation."),
+    ("1 Jun 2027", "Gate 5 — sales begin on the licensed carrier's paper through the PHINS platform (Phin chat intake and classic forms)."),
+    ("H2 2027", "Gate 6 — first 1,000 policies in force; Appointed Actuary review of experience against the kernel."),
+    ("31 May 2028", "Gate 7 — {il_eoy_0} in force at the end of plan year 2027; Series A readiness; first partner-market preparation."),
     ("2028", "First partner market live under a local licensed carrier; Series A ({series_a} indicative) funds scale, not survival."),
     ("2029", "{il_eoy_2} in force in Israel; group EBITDA positive ({first_positive}); {pm_live_2} partner markets live."),
     ("2031", "{markets_2031} markets on one platform; {g_eoy_4} lives; {g_rev_4} PHINS revenue at a {g_margin_4} EBITDA margin."),
@@ -361,7 +361,7 @@ def plan_sections() -> List[Section]:
             "Ten standards define what 'PHINS technology' means in a partner market, listed in Appendix D: one pricing kernel, append-only integrity, AI governance (agents recommend, humans decide), an evidence pipeline with provenance, durable checksummed agent state, one identity writer, shared security utilities, chat intake beside classic forms, marketplace and payments on the ledger, and one document standard. A partner receives the whole set; nothing is forked per market.",
         ]},
         {"id": "gtm", "num": "6", "title": "Go-to-market and partnership model", "paragraphs": [
-            "Israel: direct digital intake (Phin chat and classic application) on the carrier's paper, agents and bancassurance as additional channels, the Authority's pre-ruling track for the filing. The gates are dated (Appendix G): sales 1 January 2027, 1,000 policies, {il_eoy_0} in force by year-end.",
+            "Israel: direct digital intake (Phin chat and classic application) on the carrier's paper, agents and bancassurance as additional channels, the Authority's pre-ruling track for the filing. The gates are dated (Appendix G): sales 1 June 2027, 1,000 policies, {il_eoy_0} in force at the end of plan year 2027 (31 May 2028).",
             "Partner markets: PHINS signs a local licensed carrier and a distribution partner, deploys the platform unchanged, and shares the take — {partner_share} to PHINS, {partner_local_share} to the partner at default. The partner carries distribution and local operations; PHINS carries platform, actuarial and compliance support. A partner market is live when its supervisor has the filing and the carrier has the treaty.",
             "Reinsurance: a quota-share treaty ({cession} cession, {ceding_commission} ceding commission at default) sits behind every carrier from day one; the carrier view in Appendix B is what the reinsurer sees.",
         ]},
@@ -458,8 +458,8 @@ def deck_slides() -> List[Section]:
             "One document standard: navy / gold letterhead, shield emblem, Inter + Space Grotesk — chrome never changes figures.",
         ]},
         {"title": "Milestones", "bullets": [
-            "12 Oct 2026 pre-ruling · Q4 2026 seed close · 1 Jan 2027 sales begin.",
-            "Gate 6 first 1,000 policies · Gate 7 {il_eoy_0} in force and Series A readiness (Q4 2027).",
+            "12 Oct 2026 pre-ruling · Q4 2026 seed close · 1 Jun 2027 sales begin; plan years run 1 June to 31 May.",
+            "Gate 6 first 1,000 policies · Gate 7 {il_eoy_0} in force and Series A readiness (31 May 2028).",
             "2028 first partner market · {first_positive} group EBITDA positive · 2031 {markets_2031} markets.",
         ]},
         {"title": "Financials (ILS)", "bullets": [
@@ -649,6 +649,10 @@ def data_source_rows(plan: Mapping[str, Any]) -> List[Dict[str, str]]:
 
 # Prose shared by both renderers (one string → one translation)
 METHOD_TEXT = ('Method: in-force follows `eoy = round(prior × persistency) + round(new × first-year persistency)`, average in force is the mid-point, risk GWP = average in force × premium, PHINS revenue = GWP × take, opex = intensity (ILS per average life, by plan year) × average in force. Partner cohorts follow the same recursion from their launch year at the ramp scale; group = anchor + partners. Funding is derived from the group cash curve. The appraisal is PV(EBITDA 2027–2029) + exit multiple × 2029 net revenue, discounted at WACC, less prudence.')
+# The model's years are plan years counted from the sales start
+# (``business_plan_model.SALES_START``); this sentence says so wherever the
+# method or the dated gates are printed.
+PLAN_YEAR_NOTE = ("Plan years run from the sales start. Plan year 2027 is 1 June 2027 to 31 May 2028, and each later plan year starts on 1 June. A year in the tables, charts and factors of this plan is a plan year.")
 LINEAGE_INTRO = ('Every class of figure in this document, where it comes from and whether it feeds the model. External research is reference only: the plan counts lives (not market size) from the kernel premium and the persistency identity, so no statistic moves a planning figure and no planning figure rewrites a statistic.')
 
 
@@ -682,6 +686,8 @@ def _render_markdown(plan: Mapping[str, Any]) -> str:
     L.append("")
     L.append("> " + T("Planning identity only. Public market evidence stays in the Scenario Lab, locked and separate; "
              "no figure here writes the platform ledger, the actuarial store or any statistic."))
+    L.append(">")
+    L.append("> " + T(PLAN_YEAR_NOTE))
     L.append("")
     L.append("## " + T("Headline figures"))
     L.append("")
@@ -819,6 +825,8 @@ def _render_markdown(plan: Mapping[str, Any]) -> str:
     L.append("")
     L.append(T(METHOD_TEXT))
     L.append("")
+    L.append(T(PLAN_YEAR_NOTE))
+    L.append("")
     # F
     L.append("## " + T("Appendix F — Financial tables (ILS)"))
     L.append("")
@@ -857,6 +865,8 @@ def _render_markdown(plan: Mapping[str, Any]) -> str:
     L.append("## " + T("Appendix G — Milestone and governance calendar"))
     L.append("")
     L.append(_md_table(["When", "Gate"], [[T(g[0]), f(g[1])] for g in GATES]))
+    L.append("")
+    L.append(T(PLAN_YEAR_NOTE))
     L.append("")
     for chart_id in APPENDIX_CHARTS["G"]:
         L.extend(_md_chart(plan, chart_id))
@@ -1482,6 +1492,7 @@ def _render_html(plan: Mapping[str, Any], lang: str, rtl: bool) -> str:
         + f"<p>{e(T('Factor register — every adjustable assumption, its default and bounds. The panel at the top edits the same register; the API accepts the same ids as query parameters.'))}</p>"
         + _html_table(["Group", "Factor", "Default", "Min", "Max", "Note"], factor_rows, numeric_from=2, raw_cells=True)
         + "<p>" + _CODE_SPAN.sub(r"<code>\1</code>", _html.escape(T(METHOD_TEXT), quote=False)) + "</p>"
+        + f"<p>{e(T(PLAN_YEAR_NOTE))}</p>"
         + "</section>"
     )
     fu = plan["funding"]
@@ -1515,6 +1526,7 @@ def _render_html(plan: Mapping[str, Any], lang: str, rtl: bool) -> str:
     appendix_g = (
         '<section class="bp-section" id="appendix-g">' + h2("G", "Milestone and governance calendar")
         + _html_table(["When", "Gate"], [[e(T(g[0])), f(g[1])] for g in GATES], numeric_from=99, raw_cells=True)
+        + f"<p>{e(T(PLAN_YEAR_NOTE))}</p>"
         + "".join(_html_chart(plan, c) for c in APPENDIX_CHARTS["G"]) + "</section>"
     )
     appendix_h = (
@@ -1594,6 +1606,7 @@ def _render_html(plan: Mapping[str, Any], lang: str, rtl: bool) -> str:
     <h1>{e(T('AI insurtech platform. One-stop-shop technology. Local OECD partnerships.'))}</h1>
     <p>{e(T("Life insurance with a lifelong severe-disability mechanism, long-term care, savings flow and a health marketplace — written on licensed carriers' paper, reinsured by quota share, distributed with a local partner in every market, and run end-to-end on one platform."))}</p>
     <div class="bp-meta">{e(T(DOCUMENT_EDITION))} · {e(T('plan identity'))} <code style="color:#f7e2a0">{e(plan['plan_version'])}</code> · {e(T('hash'))} <code style="color:#f7e2a0" data-bp="content_hash" data-fmt="hash">{e(plan['content_hash'][:16])}</code>… · {e(CONTACT)}</div>
+    <div class="bp-meta">{e(T(PLAN_YEAR_NOTE))}</div>
   </section>
   <div class="bp-gold"></div>
   <div class="bp-kpis">{kpi_html}</div>

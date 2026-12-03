@@ -21,6 +21,7 @@ import math
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from services.business_plan_i18n import current as _current_translator, language_context, translator
+from services.business_plan_model import PLAN_YEAR_OFFSET
 
 
 def _T(text: str) -> str:
@@ -91,37 +92,48 @@ def _rows(plan: Mapping[str, Any], table: str) -> List[Mapping[str, Any]]:
     return list(plan[table]["rows"])
 
 
+def plan_year_offset(plan: Mapping[str, Any]) -> float:
+    """Fraction of a calendar year between 1 January and the start of a plan
+    year (the sales start). 0 when plan years are calendar years."""
+    calendar = plan.get("calendar") or {}
+    return float(calendar.get("plan_year_offset", PLAN_YEAR_OFFSET))
+
+
 def roadmap_items(plan: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Gantt rows derived from the plan: dated gates, Israel sales clock,
     partner cohorts (one bar per launch cohort) and the derived cash gates.
-    Times are decimal years (2027.0 = 1 January 2027)."""
+    Times are decimal calendar years (2027.0 = 1 January 2027). The seed and
+    the regulatory track are calendar dates; everything from the sales start
+    on is a plan year, so it sits ``plan_year_offset`` after 1 January."""
     fu = plan["funding"]
     launches = plan["partner_markets"]["launches"]
     il0 = plan["anchor_book"]["rows"][0]["eoy_in_force"]
-    end = float(plan["years"][-1]) + 1.0
+    shift = plan_year_offset(plan)
+    sales_start = float(plan["years"][0]) + shift
+    end = float(plan["years"][-1]) + 1.0 + shift
     items: List[Dict[str, Any]] = [
         {"label": _T("Regulatory pre-ruling → filing (Israel)"), "start": 2026.78, "end": 2027.5, "kind": "bar", "group": _T("Regulation")},
         {"label": _T("Seed round {seed} on {pre} pre").format(seed=label(fu["seed"], "ilsm0"), pre=label(fu["pre_money"], "ilsm0")), "start": 2026.75, "end": 2027.0, "kind": "bar", "group": _T("Capital")},
-        {"label": _T("Israel sales on the carrier's paper"), "start": 2027.0, "end": end, "kind": "bar", "group": _T("Israel")},
-        {"label": _T("Gate 6 — first 1,000 policies"), "start": 2027.5, "end": 2027.5, "kind": "milestone", "group": _T("Israel")},
-        {"label": _T("Gate 7 — {n} in force · Series A readiness").format(n=label(il0, "int")), "start": 2028.0, "end": 2028.0, "kind": "milestone", "group": _T("Israel")},
+        {"label": _T("Israel sales on the carrier's paper"), "start": sales_start, "end": end, "kind": "bar", "group": _T("Israel")},
+        {"label": _T("Gate 6 — first 1,000 policies"), "start": sales_start + 0.5, "end": sales_start + 0.5, "kind": "milestone", "group": _T("Israel")},
+        {"label": _T("Gate 7 — {n} in force · Series A readiness").format(n=label(il0, "int")), "start": sales_start + 1.0, "end": sales_start + 1.0, "kind": "milestone", "group": _T("Israel")},
     ]
     if fu["series_a_indicative"] > 0:
         items.append({"label": _T("Series A {amount} (indicative)").format(amount=label(fu["series_a_indicative"], "ilsm")),
-                      "start": 2028.0, "end": 2028.5, "kind": "bar", "group": _T("Capital")})
+                      "start": sales_start + 1.0, "end": sales_start + 1.5, "kind": "bar", "group": _T("Capital")})
     for key in sorted(launches):
         count = int(launches[key])
         if count <= 0:
             continue
         year = int(key)
         items.append({"label": (_T("Partner cohort {year} — {count} market live") if count == 1 else _T("Partner cohort {year} — {count} markets live")).format(year=year, count=count),
-                      "start": float(year), "end": end, "kind": "bar", "group": _T("Partners")})
+                      "start": float(year) + shift, "end": end, "kind": "bar", "group": _T("Partners")})
     if fu["first_ebitda_positive_year"]:
         y = int(fu["first_ebitda_positive_year"])
-        items.append({"label": _T("Group EBITDA positive ({y})").format(y=y), "start": y + 1.0, "end": y + 1.0, "kind": "milestone", "group": _T("Cash")})
+        items.append({"label": _T("Group EBITDA positive ({y})").format(y=y), "start": y + 1.0 + shift, "end": y + 1.0 + shift, "kind": "milestone", "group": _T("Cash")})
     if fu["cumulative_positive_year"]:
         y = int(fu["cumulative_positive_year"])
-        items.append({"label": _T("Cumulative EBITDA positive ({y})").format(y=y), "start": y + 1.0, "end": y + 1.0, "kind": "milestone", "group": _T("Cash")})
+        items.append({"label": _T("Cumulative EBITDA positive ({y})").format(y=y), "start": y + 1.0 + shift, "end": y + 1.0 + shift, "kind": "milestone", "group": _T("Cash")})
     items.append({"label": _T("{n} markets on one platform").format(n=plan["partner_markets"]["total_markets_by_2031"]),
                   "start": end, "end": end, "kind": "milestone", "group": _T("Partners")})
     return items
@@ -238,9 +250,9 @@ def chart_specs(plan: Mapping[str, Any]) -> List[Dict[str, Any]]:
     specs.append({
         "id": "roadmap", "kind": "gantt", "unit": "year",
         "title": _T("Roadmap 2026–2031"),
-        "subtitle": _T("Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates."),
+        "subtitle": _T("Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates. Plan years run 1 June to 31 May."),
         "items": roadmap_items(plan),
-        "axis": {"start": 2026.5, "end": float(plan["years"][-1]) + 1.0},
+        "axis": {"start": 2026.5, "end": float(plan["years"][-1]) + 1.0 + plan_year_offset(plan)},
         "source": "GATES; partner_markets.launches; funding",
     })
     return specs
