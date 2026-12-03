@@ -537,3 +537,200 @@ def test_settled_run_restored_from_ledger_after_memory_clear(monkeypatch):
         if e.get('event_type') == rem.EVENT_SETTLED
     ]
     assert len(settle_events) == 1
+
+
+def test_db_settled_entry_uses_run_id_not_capped_scan(monkeypatch):
+    """Binder/period restore must look up by deterministic run id (Bugbot)."""
+    binder_id = brd.DEFAULT_BINDER_ID
+    period_id = '2026-11'
+    run_id = rem._run_id(binder_id, period_id)
+    seen = {}
+
+    class _Repo:
+        def get_by_entity_event(self, entity_id, event_type, limit=1):
+            seen['entity_id'] = entity_id
+            seen['event_type'] = event_type
+            seen['limit'] = limit
+            return []
+
+        def get_by_event_types(self, event_types, limit=200):
+            seen['scanned'] = True
+            raise AssertionError('capped event-type scan must not be used')
+
+    class _DB:
+        platform_ledger = _Repo()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _Ledger:
+        def _database_enabled(self):
+            return True
+
+        def _get_db_manager_factory(self):
+            return lambda: _DB()
+
+    out = rem._db_settled_entry(
+        binder_id=binder_id,
+        period_id=period_id,
+        ledger=_Ledger(),
+    )
+    assert out is None
+    assert seen.get('entity_id') == run_id
+    assert seen.get('event_type') == rem.EVENT_SETTLED
+    assert 'scanned' not in seen
+
+
+def test_db_settled_entry_fail_closed_on_db_error(monkeypatch):
+    """Durable outage must refuse create/settle restore, not look unsettled."""
+
+    class _Repo:
+        def get_by_entity_event(self, entity_id, event_type, limit=1):
+            raise RuntimeError('db down')
+
+    class _DB:
+        platform_ledger = _Repo()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _Ledger:
+        def _database_enabled(self):
+            return True
+
+        def _get_db_manager_factory(self):
+            return lambda: _DB()
+
+    with pytest.raises(rem.RemittanceError) as exc:
+        rem._db_settled_entry(
+            run_id='REM-TEST',
+            ledger=_Ledger(),
+            fail_closed=True,
+        )
+    assert exc.value.message == 'ledger_restore_failed'
+
+    # Soft path (list/get) still returns None and does not raise.
+    assert rem._db_settled_entry(
+        run_id='REM-TEST',
+        ledger=_Ledger(),
+        fail_closed=False,
+    ) is None
+
+
+def test_restore_flattens_nested_payload_then_falls_back_to_db(monkeypatch):
+    """Nested in-memory settle payload must rebuild; else durable DB is used."""
+    binder_id = brd.DEFAULT_BINDER_ID
+    period_id = '2026-11'
+    run_id = rem._run_id(binder_id, period_id)
+
+    class _MemLedger:
+        def __init__(self):
+            # Nested payload only — top-level lacks binder_id/period_id.
+            self.transaction_ledger = {
+                f'{run_id}:settled': {
+                    'event_type': rem.EVENT_SETTLED,
+                    'entity_id': run_id,
+                    'payload': {
+                        'run_id': run_id,
+                        'binder_id': binder_id,
+                        'period_id': period_id,
+                        'status': rem.STATUS_SETTLED,
+                        'amount': 42.0,
+                        'currency': 'USD',
+                        'bordereau_id': 'BRD-NEST',
+                        'bordereau_sha256': 'abc',
+                    },
+                }
+            }
+
+    monkeypatch.setattr(rem, '_resolve_platform_ledger', lambda: _MemLedger())
+    monkeypatch.setattr(
+        rem, '_db_settled_entry',
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError('DB unused when flatten works')),
+    )
+    restored = rem._restore_settled_run_from_ledger(run_id=run_id)
+    assert restored is not None
+    assert restored['status'] == rem.STATUS_SETTLED
+    assert restored['binder_id'] == binder_id
+    assert float(restored['amount']) == 42.0
+
+    rem.reset_remittance_state()
+
+    class _BrokenMem:
+        transaction_ledger = {
+            f'{run_id}:settled': {
+                'event_type': rem.EVENT_SETTLED,
+                'entity_id': run_id,
+                # No flattenable binder/period → rebuild fails.
+                'payload': {'status': rem.STATUS_SETTLED},
+            }
+        }
+
+    db_hit = {'called': False}
+
+    def _db_ok(**kwargs):
+        db_hit['called'] = True
+        return {
+            'event_type': rem.EVENT_SETTLED,
+            'entity_id': run_id,
+            'run_id': run_id,
+            'binder_id': binder_id,
+            'period_id': period_id,
+            'status': rem.STATUS_SETTLED,
+            'amount': 99.0,
+            'currency': 'USD',
+            'bordereau_id': 'BRD-DB',
+            'bordereau_sha256': 'dbsha',
+        }
+
+    monkeypatch.setattr(rem, '_resolve_platform_ledger', lambda: _BrokenMem())
+    monkeypatch.setattr(rem, '_db_settled_entry', _db_ok)
+    from_db = rem._restore_settled_run_from_ledger(run_id=run_id)
+    assert db_hit['called'] is True
+    assert from_db is not None
+    assert float(from_db['amount']) == 99.0
+    assert from_db.get('restored_from_ledger') is True
+
+
+def test_get_remittance_run_upgrades_stale_payable_from_ledger(monkeypatch):
+    """Peer lag: local payable must not mask a settled seal on the ledger."""
+    binder_id = brd.DEFAULT_BINDER_ID
+    period_id = '2026-11'
+    run_id = rem._run_id(binder_id, period_id)
+    with rem._LOCK:
+        rem._RUNS[run_id] = {
+            'id': run_id,
+            'status': rem.STATUS_PAYABLE,
+            'binder_id': binder_id,
+            'period_id': period_id,
+            'amount': 10.0,
+            'currency': 'USD',
+        }
+
+    class _Ledger:
+        transaction_ledger = {
+            f'{run_id}:settled': {
+                'event_type': rem.EVENT_SETTLED,
+                'entity_id': run_id,
+                'run_id': run_id,
+                'binder_id': binder_id,
+                'period_id': period_id,
+                'status': rem.STATUS_SETTLED,
+                'amount': 10.0,
+                'currency': 'USD',
+                'bordereau_id': 'BRD-PEER',
+                'bordereau_sha256': 'peer',
+            }
+        }
+
+    monkeypatch.setattr(rem, '_resolve_platform_ledger', lambda: _Ledger())
+    got = rem.get_remittance_run(run_id)
+    assert got is not None
+    assert got['status'] == rem.STATUS_SETTLED
+    assert got.get('restored_from_ledger') is True
