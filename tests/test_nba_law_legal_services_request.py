@@ -88,7 +88,7 @@ def test_listed_materials_exist():
                  "legal/esop-agreement.html", "legal/hr-policies.html", "terms-of-use.html",
                  "privacy-policy.html", "legal/ip-assignment.html", "legal/trademark-ip.html",
                  "legal/nda.html", "legal/financial-model.html", "business-plan.html",
-                 "investor-docs/swiss-re-israel-meeting-8dec2026-deck.pdf",
+                 "investor-docs/swiss-re-israel-meeting-16dec2026-deck.pdf",
                  "investor-docs/israel-regulatory-application-he.pdf"):
         assert (STATIC / path).is_file(), path
 

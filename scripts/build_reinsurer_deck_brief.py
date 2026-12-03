@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Build the Swiss Re Israel meeting pack (8 December 2026) from the plan model.
+Build the Swiss Re Israel meeting pack (16 December 2026) from the plan model.
 ============================================================================
-Writes ``web_portal/static/investor-docs/swiss-re-israel-meeting-8dec2026-deck.md``
+Writes ``web_portal/static/investor-docs/swiss-re-israel-meeting-16dec2026-deck.md``
 and its Hebrew edition ``…-deck.he.md`` from
 ``services/reinsurer_meeting_deck.render_markdown(compute_plan(), lang=…)``: the
 twelve slides with every placeholder filled, the spoken paragraph of each
@@ -35,8 +35,8 @@ from services.business_plan_model import compute_plan  # noqa: E402
 from services.reinsurer_meeting_deck import render_markdown  # noqa: E402
 
 DOCS = ROOT / "web_portal" / "static" / "investor-docs"
-MD_PATH = DOCS / "swiss-re-israel-meeting-8dec2026-deck.md"
-MD_PATH_HE = DOCS / "swiss-re-israel-meeting-8dec2026-deck.he.md"
+MD_PATH = DOCS / "swiss-re-israel-meeting-16dec2026-deck.md"
+MD_PATH_HE = DOCS / "swiss-re-israel-meeting-16dec2026-deck.he.md"
 
 
 def outputs() -> dict[Path, str]:

@@ -187,13 +187,13 @@ DOCUMENTS = [
      # word joins that word's left-to-right run and would display inside it.
      'PHINS — בקשה לשירותים משפטיים · 22 בנובמבר 2026 · '
      "נשיץ, ברנדס, אמיר ושות' (NBA Law)"),
-    ('investor-docs/swiss-re-israel-meeting-8dec2026-deck.md',
-     'investor-docs/swiss-re-israel-meeting-8dec2026-deck.pdf',
-     'PHINS × Swiss Re Israel — Meeting Deck and Film Script (8 December 2026) · '
+    ('investor-docs/swiss-re-israel-meeting-16dec2026-deck.md',
+     'investor-docs/swiss-re-israel-meeting-16dec2026-deck.pdf',
+     'PHINS × Swiss Re Israel — Meeting Deck and Film Script (16 December 2026) · '
      'Mr. Hillel Damelin, Regional CEO Israel'),
-    ('investor-docs/swiss-re-israel-meeting-8dec2026-deck.he.md',
-     'investor-docs/swiss-re-israel-meeting-8dec2026-deck.he.pdf',
-     'PHINS × Swiss Re ישראל — מצגת הפגישה ותסריט הסרט (8 בדצמבר 2026) · '
+    ('investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md',
+     'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.pdf',
+     'PHINS × Swiss Re ישראל — מצגת הפגישה ותסריט הסרט (16 בדצמבר 2026) · '
      'מר הלל דמלין, מנכ"ל אזורי ישראל'),
 ]
 
@@ -250,17 +250,17 @@ DESIGNED_BRIEFS = {
         'footer': 'PHINS · סודי · בקשה לשירותים משפטיים · 22 בנובמבר 2026 · הוכן עבור NBA Law · אינו ייעוץ משפטי או מכתב התקשרות',
         'lang': 'he',
     },
-    'investor-docs/swiss-re-israel-meeting-8dec2026-deck.md': {
-        'html': 'investor-docs/swiss-re-israel-meeting-8dec2026-deck.html',
-        'eyebrow': 'Meeting deck and film script · 8 December 2026',
+    'investor-docs/swiss-re-israel-meeting-16dec2026-deck.md': {
+        'html': 'investor-docs/swiss-re-israel-meeting-16dec2026-deck.html',
+        'eyebrow': 'Meeting deck and film script · 16 December 2026',
         'subtitle': 'Mr. Hillel Damelin · Regional CEO Israel · Swiss Re · Israel pilot and the five-year plan',
-        'footer': 'PHINS · Confidential · Swiss Re Israel meeting deck · 8 December 2026 · canonical defaults of unified-2026.10-v1 · scenarios labelled',
+        'footer': 'PHINS · Confidential · Swiss Re Israel meeting deck · 16 December 2026 · canonical defaults of unified-2026.10-v1 · scenarios labelled',
     },
-    'investor-docs/swiss-re-israel-meeting-8dec2026-deck.he.md': {
-        'html': 'investor-docs/swiss-re-israel-meeting-8dec2026-deck.he.html',
-        'eyebrow': 'מצגת הפגישה ותסריט הסרט · 8 בדצמבר 2026',
+    'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md': {
+        'html': 'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.html',
+        'eyebrow': 'מצגת הפגישה ותסריט הסרט · 16 בדצמבר 2026',
         'subtitle': 'מר הלל דמלין · מנכ"ל אזורי ישראל · Swiss Re · הפיילוט בישראל ותוכנית החומש',
-        'footer': 'PHINS · סודי · מצגת הפגישה עם Swiss Re ישראל · 8 בדצמבר 2026 · ברירות המחדל הקנוניות של unified-2026.10-v1 · התרחישים מסומנים',
+        'footer': 'PHINS · סודי · מצגת הפגישה עם Swiss Re ישראל · 16 בדצמבר 2026 · ברירות המחדל הקנוניות של unified-2026.10-v1 · התרחישים מסומנים',
         'lang': 'he',
     },
 }
@@ -275,7 +275,7 @@ RTL_DOCUMENTS = {
     'investor-docs/aspire-invest-meeting-sep2026-brief-he.md',
     'investor-docs/aspire-invest-business-plan-sep2026-he.md',
     'investor-docs/aspire-invest-nda-sep2026-he.md',
-    'investor-docs/swiss-re-israel-meeting-8dec2026-deck.he.md',
+    'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md',
     'investor-docs/nba-law-legal-services-request-22nov2026.he.md',
 }
 

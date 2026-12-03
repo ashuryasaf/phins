@@ -18,7 +18,7 @@ PHINS is an insurance technology company building an insurance operating system 
 
 - **Product.** The first contract is life insurance with a lifelong disability mechanism (permanent loss of three or more activities of daily living). The wording is in actuarial draft (Draft 3.1) and is not yet approved.
 - **Model.** PHINS intends to operate as a digital managing general agent (MGA) on the paper of a designated licensed Israeli insurer, with reinsurance behind that insurer. PHINS is not a licensed insurer. The planned economics are 25% of risk premium to PHINS and 75% to the insurer; no insurer agreement is signed.
-- **Regulator.** A pre-ruling track with the Capital Market, Insurance and Savings Authority opened on 12 October 2026. Sales are planned from 1 January 2027, subject to approval.
+- **Regulator.** A pre-ruling track with the Capital Market, Insurance and Savings Authority opened on 12 October 2026. Sales are planned from 1 June 2027, subject to approval.
 - **Capital.** A proposed seed round of ILS 6,000,000 on a pre-money valuation of ILS 24,000,000 (ILS 30,000,000 post-money), with an indicative Series A of ILS 18,000,000 later. Neither round is closed.
 - **Adjacent services on the platform.** An optional savings add-on with an investment company, a customer health wallet, customer referral rewards, and an agent network.
 
@@ -26,11 +26,11 @@ PHINS is an insurance technology company building an insurance operating system 
 
 | # | Practice area | Services requested | Timing |
 |---|---|---|---|
-| 1 | Corporate and contracts | Entity structure, founder and shareholder documents, seed and later rounds, customer, employee, and privacy contracts | Entity and seed documents before the seed closes; customer and privacy documents before 1 January 2027 |
+| 1 | Corporate and contracts | Entity structure, founder and shareholder documents, seed and later rounds, customer, employee, and privacy contracts | Entity and seed documents before the seed closes; customer and privacy documents before 1 June 2027 |
 | 2 | Intellectual property | Ownership chain, protection strategy, licensing, and confidentiality documents | Ownership chain before investor diligence |
 | 3 | Tax | Structuring, round, revenue, employee equity, incentives, and cross-border advice | Structure advice before the seed closes |
-| 4 | Israeli and segmented regulation | A licence and compliance map per business segment, and support on the Authority track | Ongoing to 1 January 2027 |
-| 5 | Insurance and reinsurance commercial | Insurer (MGA / binding authority) agreement and reinsurance terms | First reinsurer papers before 8 December 2026; insurer agreement before 1 January 2027 |
+| 4 | Israeli and segmented regulation | A licence and compliance map per business segment, and support on the Authority track | Ongoing to 1 June 2027 |
+| 5 | Insurance and reinsurance commercial | Insurer (MGA / binding authority) agreement and reinsurance terms | First reinsurer papers before 16 December 2026; insurer agreement before 1 June 2027 |
 
 ## 1. Corporate and contracts
 
@@ -100,17 +100,17 @@ PHINS is an insurance technology company building an insurance operating system 
 - Liability: errors-and-omissions insurance, caps, indemnities, and claims disputes.
 - Term, exclusivity, termination, run-off, and an option after year three to move the insurance share to a PHINS-group Israeli insurer.
 - Reinsurance terms with the insurer as cedent. The plan assumes an 18% quota share of risk premium with a 25% ceding commission (ILS 9,758,880 of ceded premium in 2027). Scope includes bordereaux, claims cooperation, profit commission, and lead-reinsurer terms.
-- Review of the NDA and any non-binding indication letter before the meeting with Swiss Re Israel on 8 December 2026.
+- Review of the NDA and any non-binding indication letter before the meeting with Swiss Re Israel on 16 December 2026.
 - The agreement with the investment company for the savings add-on, and agency distribution agreements.
 
-**Deliverables:** insurer agreement term sheet and draft; reinsurance term sheet review; NDA and indication-letter review before 8 December 2026; distribution and savings partner agreements.
+**Deliverables:** insurer agreement term sheet and draft; reinsurance term sheet review; NDA and indication-letter review before 16 December 2026; distribution and savings partner agreements.
 
 ## Engagement capacity requested
 
 - **Team.** One coordinating partner and a named partner for each of the five areas. Corporate, IP, tax, regulatory, and insurance commercial work proceed in parallel.
 - **Conflicts.** A conflict check covering the Capital Market, Insurance and Savings Authority, Swiss Re, D.N.R. Insurance Agency, the prospective designated insurers, and the prospective seed investors (names provided on request).
 - **Fees.** A fee proposal per area, with a fixed or capped fee for defined deliverables where possible and an hourly basis for open-ended work.
-- **Sequence.** First deliverables in this order: entity and tax structure; IP ownership chain; seed documents; the reinsurer papers before 8 December 2026; the regulatory map; the insurer agreement.
+- **Sequence.** First deliverables in this order: entity and tax structure; IP ownership chain; seed documents; the reinsurer papers before 16 December 2026; the regulatory map; the insurer agreement.
 - **Working method.** English and Hebrew documents; a fortnightly working call; markup of existing drafts rather than new drafting where a draft exists.
 - **Confidentiality.** All materials are shared under NDA.
 
@@ -124,7 +124,7 @@ PHINS is an insurance technology company building an insurance operating system 
 | Intellectual property | IP assignment agreement, trademark and IP register, NDA template |
 | Regulatory | Regulatory memorandum (English and Hebrew), pre-ruling materials, policy wording Draft 3.1 |
 | Business plan | Unified business plan, investor deck, appendices, financial model |
-| Reinsurance | Swiss Re Israel meeting deck (8 December 2026) |
+| Reinsurance | Swiss Re Israel meeting deck (16 December 2026) |
 
 ## Key dates
 
@@ -133,8 +133,8 @@ PHINS is an insurance technology company building an insurance operating system 
 | 12 October 2026 | Authority pre-ruling track opened |
 | 25 October 2026 | Introduction meeting with Adv. Keshet Sirota-Leviner |
 | 22 November 2026 | Scoping meeting with NBA Law |
-| 8 December 2026 | Meeting with Swiss Re Israel |
-| 1 January 2027 | Planned start of sales, subject to approval |
+| 16 December 2026 | Meeting with Swiss Re Israel |
+| 1 June 2027 | Planned start of sales, subject to approval |
 
 ## Notice
 

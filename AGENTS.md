@@ -1144,6 +1144,14 @@ Environment variables commonly used:
  Both presentation pages choose which filmed scenes play (`hide` on the
  page URL, a scene key list). An absent list plays every scene whose seal
  still matches. The choice is not stored and does not rewrite a seal.
+ On both pages a slide is one column: heading, then the chart, portrait,
+ still, and film as `figure.deck-media` in `#deck-side`, then the
+ paragraphs. Present shows `#deck-canvas` as a 1280×720 sheet scaled to the
+ screen (`fitPresent` sizes the type and the media band until the slide
+ fits; a refused fullscreen fills the window). It moves Previous, Next, and
+ Present into the sheet footer and adds no control. `#deck-warn` is on the
+ sheet. Chart SVG is `direction:ltr` (`render_svg`), so a Hebrew page does
+ not move its labels.
  Hebrew is a second
  catalog (`?lang=he`, scene keys `he-sNNpNN`, store `investor_deck_scenes_he`).
  The spoken line is the Hebrew deck paragraph filled the same way. The prompt says to

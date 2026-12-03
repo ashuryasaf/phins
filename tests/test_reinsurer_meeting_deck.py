@@ -1,4 +1,4 @@
-"""The Swiss Re Israel meeting deck (8 December 2026) is filled from the plan,
+"""The Swiss Re Israel meeting deck (16 December 2026) is filled from the plan,
 filmed with the investor-deck method, and never writes the plan."""
 
 import copy
@@ -69,8 +69,8 @@ from services.reinsurer_meeting_deck import (
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "web_portal" / "static"
 DOCS = STATIC / "investor-docs"
-MD_PATH = DOCS / "swiss-re-israel-meeting-8dec2026-deck.md"
-MD_PATH_HE = DOCS / "swiss-re-israel-meeting-8dec2026-deck.he.md"
+MD_PATH = DOCS / "swiss-re-israel-meeting-16dec2026-deck.md"
+MD_PATH_HE = DOCS / "swiss-re-israel-meeting-16dec2026-deck.he.md"
 HEBREW = re.compile(r"[\u0590-\u05FF]")
 
 
@@ -175,7 +175,7 @@ def test_catalog_is_one_scene_per_paragraph_with_the_meeting_in_slide_one():
     assert all(row["duration_seconds"] == SCENE_SECONDS == 15 for row in rows)
     assert all(row["lang"] == "en" for row in rows)
     assert MEETING["counterpart"] in slides[0]["kicker"]
-    assert MEETING["date"] == "2026-12-08"
+    assert MEETING["date"] == "2026-12-16"
     charted = {row["slide_title"] for row in rows if row["chart_id"]}
     assert charted == set(SLIDE_CHARTS)
     assert {spec["chart_id"] for spec in slide_specs() if spec["chart_id"]} == set(SLIDE_CHARTS.values())
@@ -869,7 +869,7 @@ def test_presentation_page_and_lab_are_wired_for_the_reinsurer_deck():
     assert "openDeckMedia" in page
     assert "data-deck-src" in page and "playAssigned" in page
     assert 'id="deck-lang"' in page and "is-he" in page
-    assert "Swiss Re ישראל · מצגת הפגישה · 8 בדצמבר 2026" in page
+    assert "Swiss Re ישראל · מצגת הפגישה · 16 בדצמבר 2026" in page
     assert "dir=\"rtl\"" in page or "dir='rtl'" in page or "direction: rtl" in page or "dir = 'rtl'" in page
     # Adjustable factors: the panel reads the register from the API and syncs the URL.
     assert 'id="deck-factors"' in page
@@ -898,30 +898,90 @@ def test_presentation_page_and_lab_are_wired_for_the_reinsurer_deck():
     assert "investorDeckChoice = 'investor';\n            setInvestorDeckChoice('investor');" not in media
 
 
+@pytest.mark.parametrize(
+    "name, share_html",
+    [
+        ("investor-deck.html", confidential_access.investor_deck_share_html),
+        ("reinsurer-deck.html", confidential_access.reinsurer_deck_share_html),
+    ],
+)
+def test_slide_media_stands_above_the_text_and_present_is_a_scaled_sheet(name, share_html):
+    page = _read(STATIC / name)
+    markup = page.split("<body", 1)[1].split("<script", 1)[0]
+    # One column: heading, the chart / portrait / film band, then the paragraphs.
+    stage = markup.index('id="deck-stage"')
+    canvas = markup.index('id="deck-canvas"')
+    warn = markup.index('id="deck-warn"')
+    body = markup.index('id="deck-body"')
+    head = markup.index('class="deck-head"')
+    side = markup.index('id="deck-side"')
+    bullets = markup.index('id="deck-bullets"')
+    foot = markup.index('class="deck-foot"')
+    assert stage < canvas < warn < body < head < side < bullets < foot
+    assert markup.count('id="deck-side"') == 1 and markup.count('id="deck-bullets"') == 1
+    assert "grid-template-columns: 1.25fr 0.85fr" not in page
+    rule = page.split("  .deck-body {", 1)[1].split("}", 1)[0]
+    assert "flex-direction: column" in rule and "grid" not in rule
+    # A warning about the plan is on the sheet, so it is on screen in Present.
+    assert markup.count('id="deck-warn"') == 1
+    # Every chart, portrait, still and film is a figure in that band.
+    assert '<figure class="deck-media is-chart">' in page
+    assert '<figure class="deck-media is-video">' in page
+    assert "parts.push(current.chart_svg)" not in page
+    # Present: a 1280 x 720 sheet scaled as one piece, sized by the script.
+    assert "var PRESENT_W = 1280;" in page and "var PRESENT_H = 720;" in page
+    assert "transform: scale(var(--deck-scale, 1))" in page
+    for name_ in ("--deck-scale", "--deck-fit", "--deck-media-h"):
+        assert f"setProperty('{name_}'" in page
+    assert "function fitPresent()" in page and "function togglePresent()" in page
+    assert "body.scrollHeight - body.clientHeight" in page
+    # The show adds no control: Previous, Next and Present move into the
+    # sheet's footer and back. The footer slot is empty in the file.
+    assert '<div class="deck-present-nav" id="deck-present-nav"></div>' in markup
+    assert "['deck-prev', 'deck-next', 'deck-full'].forEach" in page
+    for control in confidential_access.INVESTOR_DECK_READER_CONTROLS:
+        assert markup.count(f'id="{control}"') == 1
+    # The addressed link still serves the reading copy, with the same layout.
+    copy_ = share_html("/" + name, page)
+    reader = copy_.split("<body", 1)[1].split("<script", 1)[0]
+    assert reader.index('class="deck-head"') < reader.index('id="deck-side"') < reader.index('id="deck-bullets"')
+    assert 'id="deck-present-nav"' in reader and 'id="deck-warn"' in reader
+    assert "data-phins-staff-only" not in reader
+    # No figure is typed into the page for the layout.
+    assert "content_hash" in page and "9128223e1c22" not in page
+
+
+def test_hebrew_deck_banner_date_reads_right_to_left():
+    page = _read(STATIC / "reinsurer-deck.html")
+    ltr = [line for line in page.splitlines() if "direction: ltr" in line or "body.is-he #deck-pos" in line]
+    assert ltr and not any("#deck-count" in line for line in ltr)
+    assert "'16 בדצמבר 2026 · ' + n + ' שקפים'" in page
+
+
 def test_pitch_bar_addresses_the_unified_plan_and_matches_the_model():
     html = _read(STATIC / "pitch-dashboard.html")
-    assert '<a href="#swissre-israel-meeting-8dec2026" class="pitch-nav-link">' in html
-    assert '"swissre-israel-meeting-8dec2026",' in html
-    start = html.index('<section id="swissre-israel-meeting-8dec2026"')
+    assert '<a href="#swissre-israel-meeting-16dec2026" class="pitch-nav-link">' in html
+    assert '"swissre-israel-meeting-16dec2026",' in html
+    start = html.index('<section id="swissre-israel-meeting-16dec2026"')
     end = html.index("</section>", start)
     section = html[start:end]
     assert "Hillel Damelin" in section
-    assert "8 December 2026" in section
+    assert "16 December 2026" in section
     assert 'href="#unified-business-plan-card"' in section
     assert 'href="#reinsurer-ceo-assessment-nov2026"' in section
     assert 'href="/reinsurer-deck.html"' in section
     assert 'href="/reinsurer-deck.he.html"' in section
     assert 'href="/reinsurer-deck.html?cession_rate=0.3"' in section
-    assert "swiss-re-israel-meeting-8dec2026-deck.pdf" in section
-    assert "swiss-re-israel-meeting-8dec2026-deck.html" in section
-    assert "swiss-re-israel-meeting-8dec2026-deck.he.pdf" in section
-    assert "swiss-re-israel-meeting-8dec2026-deck.he.html" in section
+    assert "swiss-re-israel-meeting-16dec2026-deck.pdf" in section
+    assert "swiss-re-israel-meeting-16dec2026-deck.html" in section
+    assert "swiss-re-israel-meeting-16dec2026-deck.he.pdf" in section
+    assert "swiss-re-israel-meeting-16dec2026-deck.he.html" in section
     assert "reinsurer_deck_scenes_he" in section
     assert "labelled a scenario" in section
     assert "exec-integrity-note" in section
     assert "does not write the platform ledger" in section
     # The one-standard card links the meeting.
-    assert 'Swiss Re Israel · Damelin · 8 Dec · meeting deck' in html
+    assert 'Swiss Re Israel · Damelin · 16 Dec · meeting deck' in html
     plan = compute_plan()
     view = reinsurer_view(plan)
     fx = view["fx_usd_ils"]
@@ -947,10 +1007,12 @@ def test_pitch_bar_addresses_the_unified_plan_and_matches_the_model():
 
 def test_diary_seeds_the_swiss_re_meeting_on_v10():
     html = _read(STATIC / "pitch-dashboard.html")
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v11"' in html
+    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in html
     assert 'localStorage.getItem("phins.il.meeting.diary.v10") || localStorage.getItem("phins.il.meeting.diary.v9")' in html
-    assert 'date: "2026-12-08"' in html
-    assert "Mr. Hillel Damelin — Regional CEO Israel, Swiss Re" in html
+    assert 'date: "2026-12-16", time: "TBC · 60 min", counterparty: SWISSRE_COUNTERPARTY' in html
+    assert 'var SWISSRE_COUNTERPARTY = "Mr. Hillel Damelin — Regional CEO Israel, Swiss Re"' in html
+    assert 'purpose: "Wednesday 16 December 2026.' in html
+    assert 'date: "2026-12-08"' not in html
     assert "ILS 9,758,880" in html
 
 
@@ -981,10 +1043,10 @@ def test_meeting_pack_markdown_is_a_fresh_render_and_is_registered():
     sys.modules[gen.name] = gen_module
     gen.loader.exec_module(gen_module)
     sources = {src for src, _, _ in gen_module.DOCUMENTS}
-    assert "investor-docs/swiss-re-israel-meeting-8dec2026-deck.md" in sources
-    assert "investor-docs/swiss-re-israel-meeting-8dec2026-deck.md" in gen_module.DESIGNED_BRIEFS
-    assert (DOCS / "swiss-re-israel-meeting-8dec2026-deck.pdf").is_file()
-    designed = _read(DOCS / "swiss-re-israel-meeting-8dec2026-deck.html")
+    assert "investor-docs/swiss-re-israel-meeting-16dec2026-deck.md" in sources
+    assert "investor-docs/swiss-re-israel-meeting-16dec2026-deck.md" in gen_module.DESIGNED_BRIEFS
+    assert (DOCS / "swiss-re-israel-meeting-16dec2026-deck.pdf").is_file()
+    designed = _read(DOCS / "swiss-re-israel-meeting-16dec2026-deck.html")
     assert "Hillel Damelin" in designed
     assert fmt(view["totals"]["ceded_premium"], "ilsm", fx) in designed
     assert '<html lang="en">' in designed
@@ -1023,12 +1085,61 @@ def test_hebrew_meeting_pack_is_a_fresh_render_bound_to_the_same_hash():
     sys.modules[gen.name] = gen_module
     gen.loader.exec_module(gen_module)
     sources = {src for src, _, _ in gen_module.DOCUMENTS}
-    assert "investor-docs/swiss-re-israel-meeting-8dec2026-deck.he.md" in sources
-    assert "investor-docs/swiss-re-israel-meeting-8dec2026-deck.he.md" in gen_module.RTL_DOCUMENTS
-    brief = gen_module.DESIGNED_BRIEFS["investor-docs/swiss-re-israel-meeting-8dec2026-deck.he.md"]
+    assert "investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md" in sources
+    assert "investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md" in gen_module.RTL_DOCUMENTS
+    brief = gen_module.DESIGNED_BRIEFS["investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md"]
     assert brief["lang"] == "he"
-    assert (DOCS / "swiss-re-israel-meeting-8dec2026-deck.he.pdf").is_file()
-    designed = _read(DOCS / "swiss-re-israel-meeting-8dec2026-deck.he.html")
+    assert (DOCS / "swiss-re-israel-meeting-16dec2026-deck.he.pdf").is_file()
+    designed = _read(DOCS / "swiss-re-israel-meeting-16dec2026-deck.he.html")
     assert '<html lang="he" dir="rtl">' in designed
     assert "מר הלל דמלין" in designed
     assert "phins-doc-gold" in designed  # the same letterhead
+
+
+def test_pilot_starts_on_1_june_2027_and_the_figures_are_the_plans_own():
+    plan = compute_plan()
+    for lang, first_day, old_day in (("en", "1 June 2027", "1 January 2027"), ("he", "1 ביוני 2027", "1 בינואר 2027")):
+        pack = render_markdown(plan, lang=lang)
+        assert first_day in pack and old_day not in pack
+        spoken = " ".join(text for slide in presentation_of(plan, lang=lang)["slides"] for text in slide["bullets"])
+        assert first_day in spoken and old_day not in spoken
+    english = " ".join(text for slide in presentation_of(plan)["slides"] for text in slide["bullets"])
+    assert "at the end of plan year 2027 (31 May 2028)" in english
+    assert "Plan years run 1 June to 31 May." in english
+    # The pilot-year ceded line is still the plan's first row.
+    first = reinsurer_view(plan)["rows"][0]
+    assert first["year"] == 2027 and first["risk_gwp"] == plan["anchor_book"]["rows"][0]["risk_gwp"] == 54216000.0
+    dashboard = _read(STATIC / "pitch-dashboard.html")
+    section = dashboard[dashboard.index('id="swissre-israel-meeting-16dec2026"'):]
+    section = section[:section.index('id="swissre-16dec-film"')]
+    assert "Gate 5 sales on 1 June 2027" in section and "1 January 2027" not in section
+
+
+def test_the_old_meeting_pack_address_goes_to_the_renamed_pack():
+    """The meeting moved from 8 to 16 December and the pack was renamed. A
+    link already sent to the old address lands on the same pack."""
+    import http.client
+    import os
+    from urllib.parse import urlsplit
+
+    base = urlsplit(os.environ.get("TEST_BASE_URL", "http://127.0.0.1:8000"))
+    for suffix in ("html", "he.html", "pdf", "he.pdf", "md", "he.md"):
+        conn = http.client.HTTPConnection(base.hostname, base.port, timeout=10)
+        try:
+            conn.request("GET", f"/investor-docs/swiss-re-israel-meeting-8dec2026-deck.{suffix}")
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 302, suffix
+            assert resp.getheader("Location") == f"/investor-docs/swiss-re-israel-meeting-16dec2026-deck.{suffix}"
+        finally:
+            conn.close()
+        assert (DOCS / f"swiss-re-israel-meeting-16dec2026-deck.{suffix}").is_file()
+        assert not (DOCS / f"swiss-re-israel-meeting-8dec2026-deck.{suffix}").exists()
+    conn = http.client.HTTPConnection(base.hostname, base.port, timeout=10)
+    try:
+        conn.request("GET", "/investor-docs/swiss-re-israel-meeting-8dec2026-deck.exe")
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status != 302
+    finally:
+        conn.close()
