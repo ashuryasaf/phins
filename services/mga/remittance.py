@@ -214,9 +214,10 @@ def _db_settled_entry(
         if not callable(maker):
             return None
         with maker() as db:
-            rows = db.platform_ledger.get_by_entity_event(
-                lookup_id, EVENT_SETTLED, limit=1,
-            )
+            # Query the session directly. ``get_by_entity_event`` swallows
+            # SQLAlchemy errors as ``[]``, which would look like “never
+            # settled” and defeat fail-closed create/settle.
+            rows = _query_settled_ledger_rows(db.platform_ledger, lookup_id)
             if not rows:
                 return None
             record = rows[0].to_dict() if hasattr(rows[0], 'to_dict') else None
@@ -249,6 +250,25 @@ def _db_settled_entry(
                 },
             ) from exc
         return None
+
+
+def _query_settled_ledger_rows(repo: Any, lookup_id: str) -> List[Any]:
+    """Newest ``mga.remittance_settled`` rows for ``lookup_id`` (raises on DB error)."""
+    from database.models import PlatformLedgerEntry
+
+    session = getattr(repo, 'session', None)
+    if session is None:
+        raise RuntimeError('platform_ledger_session_unavailable')
+    return (
+        session.query(PlatformLedgerEntry)
+        .filter(
+            PlatformLedgerEntry.entity_id == str(lookup_id),
+            PlatformLedgerEntry.event_type == EVENT_SETTLED,
+        )
+        .order_by(PlatformLedgerEntry.sequence_no.desc())
+        .limit(1)
+        .all()
+    )
 
 
 def _run_from_settled_entry(entry: Mapping[str, Any]) -> Optional[Dict[str, Any]]:

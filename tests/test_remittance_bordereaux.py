@@ -546,12 +546,31 @@ def test_db_settled_entry_uses_run_id_not_capped_scan(monkeypatch):
     run_id = rem._run_id(binder_id, period_id)
     seen = {}
 
-    class _Repo:
-        def get_by_entity_event(self, entity_id, event_type, limit=1):
-            seen['entity_id'] = entity_id
-            seen['event_type'] = event_type
-            seen['limit'] = limit
+    class _Query:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def limit(self, n):
+            seen['limit'] = n
+            return self
+
+        def all(self):
             return []
+
+    class _Session:
+        def query(self, model):
+            seen['model'] = model
+            return _Query()
+
+    class _Repo:
+        session = _Session()
+
+        def get_by_entity_event(self, *args, **kwargs):
+            seen['soft_helper'] = True
+            raise AssertionError('soft get_by_entity_event must not be used')
 
         def get_by_event_types(self, event_types, limit=200):
             seen['scanned'] = True
@@ -573,6 +592,13 @@ def test_db_settled_entry_uses_run_id_not_capped_scan(monkeypatch):
         def _get_db_manager_factory(self):
             return lambda: _DB()
 
+    real_query = rem._query_settled_ledger_rows
+
+    def _capture_query(repo, lookup_id):
+        seen['entity_id'] = lookup_id
+        return real_query(repo, lookup_id)
+
+    monkeypatch.setattr(rem, '_query_settled_ledger_rows', _capture_query)
     out = rem._db_settled_entry(
         binder_id=binder_id,
         period_id=period_id,
@@ -580,19 +606,30 @@ def test_db_settled_entry_uses_run_id_not_capped_scan(monkeypatch):
     )
     assert out is None
     assert seen.get('entity_id') == run_id
-    assert seen.get('event_type') == rem.EVENT_SETTLED
+    assert seen.get('limit') == 1
     assert 'scanned' not in seen
+    assert 'soft_helper' not in seen
 
 
 def test_db_settled_entry_fail_closed_on_db_error(monkeypatch):
-    """Durable outage must refuse create/settle restore, not look unsettled."""
+    """Durable outage must refuse create/settle restore, not look unsettled.
 
-    class _Repo:
+    Includes the Bugbot case where the soft repository helper would swallow
+    the error as ``[]`` — remittance restore must query in a way that raises.
+    """
+
+    class _SoftSwallowRepo:
+        """Mirrors ``get_by_entity_event``: errors become an empty list."""
+
         def get_by_entity_event(self, entity_id, event_type, limit=1):
+            return []  # would defeat fail-closed if used
+
+        @property
+        def session(self):
             raise RuntimeError('db down')
 
     class _DB:
-        platform_ledger = _Repo()
+        platform_ledger = _SoftSwallowRepo()
 
         def __enter__(self):
             return self
