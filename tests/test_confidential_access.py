@@ -1783,7 +1783,7 @@ def test_reinsurer_deck_share_view_refuses_a_control_it_was_not_given():
         '<select id="deck-mode"></select></label></div>',
         '<button type="button" id="deck-sheet-toggle" data-phins-staff-only>Script sheet</button>',
         '<section id="deck-factors" hidden data-phins-staff-only></section>',
-        '<a class="deck-brand" data-phins-staff-link href="/pitch-dashboard.html#swissre-israel-meeting-8dec2026">PHINS</a>',
+        '<a class="deck-brand" data-phins-staff-link href="/pitch-dashboard.html#swissre-israel-meeting-16dec2026">PHINS</a>',
         '<div id="deck-meeting" hidden></div><div id="deck-dots"></div>',
     )
     for body in kept:
@@ -1798,7 +1798,7 @@ def test_reinsurer_deck_share_view_refuses_a_control_it_was_not_given():
         bar + '<input id="factor-cession_rate" type="range">',
         bar + "<button type=button>Unnamed</button>",
         # A staff link with no mark, and a staff-only block that would leave its tail.
-        bar + '<a id="deck-home" href="/pitch-dashboard.html#swissre-israel-meeting-8dec2026">Pitch</a>',
+        bar + '<a id="deck-home" href="/pitch-dashboard.html#swissre-israel-meeting-16dec2026">Pitch</a>',
         bar + '<a class="deck-brand" href="/admin-media.html#reinsurer-deck">Lab</a>',
         bar + '<section data-phins-staff-only><section>inner</section><button id="deck-sheet-film">x</button></section>',
         # A reader control that is missing or repeated.

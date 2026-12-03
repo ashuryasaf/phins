@@ -147,7 +147,7 @@ INVESTOR_DECK_READER_CONTROLS = ("deck-lang", "deck-prev", "deck-next", "deck-fu
 # staff-only on the page; one that is still there closes the page.
 INVESTOR_DECK_STAFF_BLOCKS = ("deck-mode", "deck-assign", "deck-scenes")
 
-# The Swiss Re Israel meeting deck (8 December 2026) in both languages is its
+# The Swiss Re Israel meeting deck (16 December 2026) in both languages is its
 # own scope: a share of either page also authorises the other language and
 # the read-only presentation API, and nothing else. The reinsurer lab and its
 # write routes stay outside this scope.
