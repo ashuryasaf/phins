@@ -7,6 +7,7 @@ import pytest
 from services.cyber_books_posture import (
     BOOK_CONTROLS,
     collect_books_posture,
+    fresh_books_posture,
     points_for,
     score_books,
     unreadable_posture,
@@ -183,6 +184,55 @@ def test_score_pipeline_generation_unreadable_fails_closed():
     result = score_pipeline(telemetry)
     assert result["pipeline"]["session_generation"] == "down"
     assert any("generation" in f.lower() for f in result["findings"])
+
+
+def _green_readers(counter):
+    def money():
+        counter["n"] += 1
+        return {"state": "up", "note": "money ok"}
+
+    return dict(
+        policies={},
+        ledger=object(),
+        money_reader=money,
+        books_tied_reader=lambda _ledger: {"state": "up", "note": "fresh"},
+        period_reader=lambda: {"state": "up", "note": "open"},
+        trust_reader=lambda: {"state": "up", "note": "trust ok"},
+        kernel_reader=lambda _policies: {"state": "up", "note": "pins ok"},
+        ledger_reader=lambda _ledger: {"state": "up", "note": "chain ok"},
+    )
+
+
+def test_fresh_books_posture_reuses_a_readable_pass():
+    import services.cyber_books_posture as mod
+
+    mod._LAST.clear()
+    mod._READ_MONO = 0.0
+    counter = {"n": 0}
+    kwargs = _green_readers(counter)
+    first = fresh_books_posture(60, **kwargs)
+    second = fresh_books_posture(60, **kwargs)
+    assert counter["n"] == 1
+    assert second["stages"] == first["stages"]
+    assert first["readable"] is True
+    third = fresh_books_posture(0, **kwargs)
+    assert counter["n"] == 2
+    assert third["readable"] is True
+
+
+def test_fresh_books_posture_retries_when_the_last_pass_was_unreadable():
+    import time
+
+    import services.cyber_books_posture as mod
+
+    mod._LAST.clear()
+    mod._LAST.update(unreadable_posture())
+    mod._READ_MONO = time.monotonic()
+    counter = {"n": 0}
+    posture = fresh_books_posture(60, **_green_readers(counter))
+    assert counter["n"] == 1
+    assert posture["readable"] is True
+    assert posture["stages"]["money_gate"] == "up"
 
 
 def test_points_for_caps_at_books_score_cap():

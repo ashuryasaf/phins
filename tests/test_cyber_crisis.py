@@ -13,6 +13,7 @@ from services.cyber_crisis import (
     CrisisCenter,
     checksum_ok,
     fingerprint_records,
+    operation_findings,
     seal,
     score_pipeline,
 )
@@ -323,6 +324,43 @@ def test_page_exposes_the_drop_and_the_autopilot():
     assert 'id="autopilot"' in html
     assert "does not close sessions" in html
     assert "signs me out as well" in html
+
+
+def test_operation_findings_watch_a_backed_up_ledger_without_scoring_it():
+    quiet = operation_findings({
+        "persistence": {"file_on_volume": False, "database_copy": "ok"},
+        "media": {"failed_jobs": 1, "callback_configured": False, "readable": True},
+    })
+    assert quiet["points"] == 0
+    assert any("database copy is intact" in item for item in quiet["findings"])
+    assert any("video generation" in item for item in quiet["findings"])
+    assert any("callback" in item for item in quiet["findings"])
+    pending = operation_findings({
+        "persistence": {"file_on_volume": False, "database_copy": "pending"},
+    })
+    assert pending["points"] == 0
+    assert any("write throttle" in item for item in pending["findings"])
+    missing = operation_findings({
+        "persistence": {"file_on_volume": False, "database_copy": "error"},
+    })
+    assert missing["points"] == 10
+    assert operation_findings({"persistence": {"file_on_volume": True, "database_copy": "ok"}})["findings"] == []
+    unread = operation_findings({"media": {"readable": False, "failed_jobs": 0}})
+    assert unread["points"] == 0
+    assert any("could not be read" in item for item in unread["findings"])
+
+
+def test_page_does_not_paint_inactive_controls_as_active():
+    html = (ROOT / "web_portal" / "static" / "cyber-security.html").read_text(encoding="utf-8")
+    assert "includes('ACTIVE')" not in html
+    assert "function protectionTone" in html
+    assert r"\bINACTIVE\b" in html
+    assert 'id="operations"' in html
+    assert "data-alert-id" in html
+    assert "onclick=\"acknowledgeAlert" not in html
+    assert "video jobs unread" in html
+    assert "copy === 'pending'" in html
+    assert "media.readable !== false" in html
 
 
 def _login(base: str, username: str, password: str) -> str:

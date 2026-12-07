@@ -89,7 +89,20 @@ reader that fails is `down`, not green. Those stages are on
 `books_posture` in `GET /api/security/dashboard`. A red book does not
 close a session and does not by itself recommend Drop all. The page
 renders the new stages with the pipeline chips and the protections grid
-it already has.
+it already has. A label that says `INACTIVE` is not treated as active.
+
+The desk also shows an Operations strip (`operations` on the same
+dashboard, and the service flags on `GET /api/system/status`). It reads
+whether the ledger file is on a mounted volume, whether the database
+copy is intact, which service modules loaded, optional connectors, and
+the media pipeline (failed video jobs, callback URL). A volume that is
+missing while the database copy is intact (`ok` or `pending`) is a watch,
+not a crisis score. ``pending`` means a newer snapshot is waiting on the
+write throttle; the last stored copy still counts. An unread media
+pipeline is reported as down, not green. A failed video job is reported
+the same way and does not add crisis score. A readable books posture is
+reused for one autopilot cadence so a dashboard refresh does not walk
+those controls again. Tests always re-read.
 
 ### 2.3 Password storage
 
