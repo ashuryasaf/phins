@@ -391,7 +391,7 @@
         return root && root.dataset && root.dataset.idlLang === 'he' ? 'he' : 'en';
     }
 
-    // The reinsurer meeting deck (Swiss Re Israel, 8 December 2026) runs on
+    // The reinsurer meeting deck (Swiss Re Israel, 16 December 2026) runs on
     // the same scene machinery under its own routes and page.
     function deckOf(root) {
         return root && root.dataset && root.dataset.idlDeck === 'reinsurer' ? 'reinsurer' : 'investor';
@@ -470,8 +470,8 @@
         var presentPath = presentPage + (mode === 'edit' ? '?edit=1' : '');
         var note = deck === 'reinsurer'
             ? (lang === 'he'
-                ? 'Swiss Re ישראל · 8 בדצמבר 2026. סצנה של 15 שניות לכל פסקה של מצגת הפגישה. השורה המדוברת היא הפסקה כפי שהתוכנית ממלאת אותה, כולל הנתונים. דבר אינו נוסף סביבה. חותם עברי לעולם אינו מחליף חותם אנגלי.'
-                : 'Swiss Re Israel · 8 December 2026. One 15-second scene per paragraph of the meeting deck. The film plays the scenes that exist, in order, and skips the rest. Charts are the plan’s own, shown beside the clip. The spoken line is the paragraph as the plan fills it, including its figures.')
+                ? 'Swiss Re ישראל · 16 בדצמבר 2026. סצנה של 15 שניות לכל פסקה של מצגת הפגישה. השורה המדוברת היא הפסקה כפי שהתוכנית ממלאת אותה, כולל הנתונים. דבר אינו נוסף סביבה. חותם עברי לעולם אינו מחליף חותם אנגלי.'
+                : 'Swiss Re Israel · 16 December 2026. One 15-second scene per paragraph of the meeting deck. The film plays the scenes that exist, in order, and skips the rest. Charts are the plan’s own, shown beside the clip. The spoken line is the paragraph as the plan fills it, including its figures.')
             : lang === 'he'
                 ? 'חלק ב׳, סצנה של 15 שניות לכל פסקה. השורה המדוברת היא הפסקה העברית של המצגת, כולל הנתונים. דבר אינו נוסף סביבה.'
                 : 'Part II, one 15-second scene per paragraph. The film plays the scenes that exist, in order, and skips the rest. Charts and the founder portrait are the plan’s own, shown beside the clip. The spoken line is the paragraph as the plan fills it, including its figures.';

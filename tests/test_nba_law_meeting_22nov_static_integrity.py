@@ -56,7 +56,7 @@ def test_section_is_wired_into_the_dashboard():
     order = [
         html.index('<section id="reinsurer-ceo-assessment-nov2026"'),
         html.index(f'<section id="{SECTION_ID}"'),
-        html.index('<section id="swissre-israel-meeting-8dec2026"'),
+        html.index('<section id="swissre-israel-meeting-16dec2026"'),
     ]
     assert order == sorted(order)
     card = html[html.index('id="unified-business-plan-card"'):]
@@ -87,7 +87,7 @@ def test_meeting_facts_and_the_five_issues():
         assert slot in section
     for href in (f"/investor-docs/{STEM}.html", f"/investor-docs/{STEM}.pdf",
                  "#unified-business-plan-card", "/business-plan.html",
-                 "#swissre-israel-meeting-8dec2026", "#il-meeting-diary"):
+                 "#swissre-israel-meeting-16dec2026", "#il-meeting-diary"):
         assert f'href="{href}"' in section, href
 
 
@@ -99,7 +99,7 @@ def test_every_cited_artefact_exists():
     for path in set(re.findall(r"`(/(?:legal/)?[a-z0-9-]+\.html)`", brief)):
         assert (STATIC / path.lstrip("/")).is_file(), path
     for anchor in ("nba-law-meeting-25oct", "regulatory-preruling-avi-ovadia",
-                   "swissre-israel-meeting-8dec2026", "unified-business-plan-card"):
+                   "swissre-israel-meeting-16dec2026", "unified-business-plan-card"):
         assert f'id="{anchor}"' in _html()
 
 
@@ -185,22 +185,24 @@ def test_designed_html_is_a_fresh_render_of_the_markdown(tmp_path):
     assert out.read_text(encoding="utf-8") == (DOCS / f"{STEM}.html").read_text(encoding="utf-8")
 
 
-def test_diary_row_on_v11():
+def test_diary_row_on_v12():
     html = _html()
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v11"' in html
-    assert 'var PREVIOUS_STORAGE_ID = "phins.il.meeting.diary.v10"' in html
+    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in html
+    assert 'var PREVIOUS_STORAGE_ID = "phins.il.meeting.diary.v11"' in html
+    assert 'var OLDER_STORAGE_ID = "phins.il.meeting.diary.v10"' in html
     assert f'var NBA_22NOV_COUNTERPARTY = "{COUNTERPARTY}"' in html
     assert 'date: "2026-11-22", time: "12:00–13:00 · 60 min", counterparty: NBA_22NOV_COUNTERPARTY' in html
-    assert 'localStorage.getItem("phins.il.meeting.diary.v11") || localStorage.getItem("phins.il.meeting.diary.v10")' in html
+    assert ('localStorage.getItem("phins.il.meeting.diary.v12") || localStorage.getItem("phins.il.meeting.diary.v11")'
+            ' || localStorage.getItem("phins.il.meeting.diary.v10")') in html
 
 
 def _run_diary_load(saved: dict) -> list:
-    """Run the diary's own buildDefaults / carryForward / load against a fake localStorage."""
+    """Run the diary's own buildDefaults / carryForward / reschedule / load against a fake localStorage."""
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
     html = _html()
-    start = html.index('var STORAGE_ID = "phins.il.meeting.diary.v11"')
+    start = html.index('var STORAGE_ID = "phins.il.meeting.diary.v12"')
     end = html.index("function save(rows)", start)
     script = (
         "var store = " + json.dumps(saved) + ";\n"
@@ -213,33 +215,64 @@ def _run_diary_load(saved: dict) -> list:
     return json.loads(out.stdout)
 
 
+SWISS_RE = "Mr. Hillel Damelin — Regional CEO Israel, Swiss Re"
+
+
 def test_saved_v10_rows_carry_forward_with_only_the_new_row():
     edited = [
         {"date": "2026-11-12", "time": "10:00", "counterparty": "Mr. Yosi Ben Zvi — CEO, D.N.R. Insurance Agency",
          "location": "Edited", "purpose": "Edited by the user", "status": "Held"},
-        {"date": "2026-12-08", "time": "TBC · 60 min", "counterparty": "Mr. Hillel Damelin — Regional CEO Israel, Swiss Re",
+        {"date": "2026-12-08", "time": "TBC · 60 min", "counterparty": SWISS_RE,
          "location": "TBC", "purpose": "kept", "status": "Scheduled"},
     ]
     rows = _run_diary_load({"phins.il.meeting.diary.v10": json.dumps(edited)})
     assert len(rows) == 3
-    assert rows[0] == edited[0] and rows[2] == edited[1]
+    assert rows[0] == edited[0]
+    # The Swiss Re row keeps everything the browser saved except the meeting date.
+    assert rows[2] == dict(edited[1], date="2026-12-16")
     assert rows[1]["date"] == "2026-11-22" and rows[1]["counterparty"] == COUNTERPARTY
     assert rows[1]["time"] == "12:00–13:00 · 60 min" and rows[1]["status"] == "Scheduled"
 
-    again = _run_diary_load({"phins.il.meeting.diary.v10": json.dumps(rows)})
+    again = _run_diary_load({"phins.il.meeting.diary.v12": json.dumps(rows)})
     assert again == rows
 
-    v11 = [edited[0]]
+    v12 = [edited[0]]
     assert _run_diary_load({
-        "phins.il.meeting.diary.v11": json.dumps(v11),
+        "phins.il.meeting.diary.v12": json.dumps(v12),
+        "phins.il.meeting.diary.v11": json.dumps(edited),
         "phins.il.meeting.diary.v10": json.dumps(edited),
-    }) == v11
+    }) == v12
+
+
+def test_saved_v11_rows_move_only_the_swiss_re_meeting_date():
+    saved = [
+        {"date": "2026-11-22", "time": "12:00", "counterparty": COUNTERPARTY, "location": "Tel Aviv",
+         "purpose": "My notes, including the Swiss Re papers before 8 December. 8 December is also a birthday.",
+         "status": "Held"},
+        {"date": "2026-12-08", "time": "09:30 · 60 min", "counterparty": SWISS_RE, "location": "Edited by the user",
+         "purpose": ("Tuesday 8 December 2026. My own note. Pack: Swiss Re Israel 8.12 section + "
+                     "/investor-docs/swiss-re-israel-meeting-8dec2026-deck.pdf (+ .he.pdf)."),
+         "status": "Confirmed"},
+        {"date": "2026-12-08", "time": "18:00", "counterparty": "Someone else", "location": "x",
+         "purpose": "A different meeting on 8 December", "status": "Scheduled"},
+    ]
+    rows = _run_diary_load({"phins.il.meeting.diary.v11": json.dumps(saved)})
+    assert len(rows) == 3
+    assert rows[0] == dict(saved[0], purpose=(
+        "My notes, including the Swiss Re papers before 16 December. 8 December is also a birthday."))
+    assert rows[1] == dict(saved[1], date="2026-12-16", purpose=(
+        "Wednesday 16 December 2026. My own note. Pack: Swiss Re Israel 16.12 section + "
+        "/investor-docs/swiss-re-israel-meeting-16dec2026-deck.pdf (+ .he.pdf)."))
+    # Another meeting on the old date is not this meeting and stays where it is.
+    assert rows[2] == saved[2]
+    # The saved v11 rows are read, not written: the same input gives the same rows again.
+    assert _run_diary_load({"phins.il.meeting.diary.v11": json.dumps(saved)}) == rows
 
 
 def test_fresh_browser_gets_the_full_seed():
     rows = _run_diary_load({})
     dates = [r["date"] for r in rows]
     assert dates.count("2026-11-22") == 1
-    assert dates.index("2026-11-12") < dates.index("2026-11-22") < dates.index("2026-12-08")
+    assert dates.index("2026-11-12") < dates.index("2026-11-22") < dates.index("2026-12-16")
     nba_25 = next(r for r in rows if r["date"] == "2026-10-25")
     assert nba_25["status"] == "Held"

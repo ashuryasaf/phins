@@ -26839,6 +26839,17 @@ For claims or questions, please contact:
             self.end_headers()
             return
 
+        # The Swiss Re Israel meeting moved from 8 to 16 December 2026 and the
+        # meeting pack was renamed with it. A link to the old address goes to
+        # the same pack; the access gate then reads the new address.
+        if path.startswith('/investor-docs/swiss-re-israel-meeting-8dec2026-deck.'):
+            suffix = path[len('/investor-docs/swiss-re-israel-meeting-8dec2026-deck.'):]
+            if suffix in ('html', 'he.html', 'pdf', 'he.pdf', 'md', 'he.md'):
+                self.send_response(302)
+                self.send_header('Location', '/investor-docs/swiss-re-israel-meeting-16dec2026-deck.' + suffix)
+                self.end_headers()
+                return
+
         # Friendly route → durable-objects deep link on the Document Center.
         # The Customer Document Vault is rendered as a tab inside
         # /documents.html so a stable shortcut keeps external links and

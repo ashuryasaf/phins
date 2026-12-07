@@ -6,6 +6,8 @@
 **Companion:** the live, adjustable edition is `/business-plan.html`; the model is `GET /api/business-plan/model`. This file is generated from the same model by `scripts/build_business_plan.py` and must not be edited by hand.
 
 > Planning identity only. Public market evidence stays in the Scenario Lab, locked and separate; no figure here writes the platform ledger, the actuarial store or any statistic.
+>
+> Plan years run from the sales start. Plan year 2027 is 1 June 2027 to 31 May 2028, and each later plan year starts on 1 June. A year in the tables, charts and factors of this plan is a plan year.
 
 ## Headline figures
 
@@ -77,13 +79,13 @@ Marketplace and wallet. Suppliers are invited, network-governed participants; th
 
 ## 5. Technology — the one standard
 
-The technology section is the same in every PHINS document because it is read from the repository, not written: 166 service modules in 9 packages, 15 API modules, 23 repositories, 15 security modules and 326 test files at the time of rendering. The platform is a single Python service with a database-backed durable layer (PostgreSQL / SQLite), a generalized job queue, and a hash-chained ledger.
+The technology section is the same in every PHINS document because it is read from the repository, not written: 166 service modules in 9 packages, 15 API modules, 23 repositories, 15 security modules and 328 test files at the time of rendering. The platform is a single Python service with a database-backed durable layer (PostgreSQL / SQLite), a generalized job queue, and a hash-chained ledger.
 
 Ten standards define what 'PHINS technology' means in a partner market, listed in Appendix D: one pricing kernel, append-only integrity, AI governance (agents recommend, humans decide), an evidence pipeline with provenance, durable checksummed agent state, one identity writer, shared security utilities, chat intake beside classic forms, marketplace and payments on the ledger, and one document standard. A partner receives the whole set; nothing is forked per market.
 
 ## 6. Go-to-market and partnership model
 
-Israel: direct digital intake (Phin chat and classic application) on the carrier's paper, agents and bancassurance as additional channels, the Authority's pre-ruling track for the filing. The gates are dated (Appendix G): sales 1 January 2027, 1,000 policies, 24,000 in force by year-end.
+Israel: direct digital intake (Phin chat and classic application) on the carrier's paper, agents and bancassurance as additional channels, the Authority's pre-ruling track for the filing. The gates are dated (Appendix G): sales 1 June 2027, 1,000 policies, 24,000 in force at the end of plan year 2027 (31 May 2028).
 
 Partner markets: PHINS signs a local licensed carrier and a distribution partner, deploys the platform unchanged, and shares the take — 60% to PHINS, 40% to the partner at default. The partner carries distribution and local operations; PHINS carries platform, actuarial and compliance support. A partner market is live when its supervisor has the filing and the carrier has the treaty.
 
@@ -186,31 +188,31 @@ The team is sized by the opex intensity of the anchor book (platform, actuarial,
 |---|---|
 | 12 Oct 2026 | Regulatory pre-ruling meeting with the Capital Market, Insurance and Savings Authority (Jerusalem); MGA bridge and filing scope. |
 | Q4 2026 | Seed close (₪6.0M on ₪24M pre-money); carrier and reinsurance term sheets for the first contract. |
-| 1 Jan 2027 | Gate 5 — sales begin on the licensed carrier's paper through the PHINS platform (Phin chat intake and classic forms). |
-| H1 2027 | Gate 6 — first 1,000 policies in force; Appointed Actuary review of experience against the kernel. |
-| Q4 2027 | Gate 7 — 24,000 end-of-year in-force; Series A readiness; first partner-market preparation. |
+| 1 Jun 2027 | Gate 5 — sales begin on the licensed carrier's paper through the PHINS platform (Phin chat intake and classic forms). |
+| H2 2027 | Gate 6 — first 1,000 policies in force; Appointed Actuary review of experience against the kernel. |
+| 31 May 2028 | Gate 7 — 24,000 in force at the end of plan year 2027; Series A readiness; first partner-market preparation. |
 | 2028 | First partner market live under a local licensed carrier; Series A (₪18.0M indicative) funds scale, not survival. |
 | 2029 | 230,554 in force in Israel; group EBITDA positive (2029); 3 partner markets live. |
 | 2031 | 10 markets on one platform; 1,057,350 lives; ₪749.1M PHINS revenue at a 57% EBITDA margin. |
 
-<!-- phins-chart {"axis": {"end": 2032.0, "start": 2026.5}, "id": "roadmap", "items": [{"end": 2027.5, "group": "Regulation", "kind": "bar", "label": "Regulatory pre-ruling → filing (Israel)", "start": 2026.78}, {"end": 2027.0, "group": "Capital", "kind": "bar", "label": "Seed round ₪6M on ₪24M pre", "start": 2026.75}, {"end": 2032.0, "group": "Israel", "kind": "bar", "label": "Israel sales on the carrier's paper", "start": 2027.0}, {"end": 2027.5, "group": "Israel", "kind": "milestone", "label": "Gate 6 — first 1,000 policies", "start": 2027.5}, {"end": 2028.0, "group": "Israel", "kind": "milestone", "label": "Gate 7 — 24,000 in force · Series A readiness", "start": 2028.0}, {"end": 2028.5, "group": "Capital", "kind": "bar", "label": "Series A ₪18.0M (indicative)", "start": 2028.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2028 — 1 market live", "start": 2028.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2029 — 2 markets live", "start": 2029.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2030 — 3 markets live", "start": 2030.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2031 — 3 markets live", "start": 2031.0}, {"end": 2030.0, "group": "Cash", "kind": "milestone", "label": "Group EBITDA positive (2029)", "start": 2030.0}, {"end": 2030.0, "group": "Cash", "kind": "milestone", "label": "Cumulative EBITDA positive (2029)", "start": 2030.0}, {"end": 2032.0, "group": "Partners", "kind": "milestone", "label": "10 markets on one platform", "start": 2032.0}], "kind": "gantt", "source": "GATES; partner_markets.launches; funding", "subtitle": "Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates.", "title": "Roadmap 2026–2031", "unit": "year"} -->
-**Roadmap 2026–2031.** Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates.
+<!-- phins-chart {"axis": {"end": 2032.4166666666667, "start": 2026.5}, "id": "roadmap", "items": [{"end": 2027.5, "group": "Regulation", "kind": "bar", "label": "Regulatory pre-ruling → filing (Israel)", "start": 2026.78}, {"end": 2027.0, "group": "Capital", "kind": "bar", "label": "Seed round ₪6M on ₪24M pre", "start": 2026.75}, {"end": 2032.4166666666667, "group": "Israel", "kind": "bar", "label": "Israel sales on the carrier's paper", "start": 2027.4166666666667}, {"end": 2027.9166666666667, "group": "Israel", "kind": "milestone", "label": "Gate 6 — first 1,000 policies", "start": 2027.9166666666667}, {"end": 2028.4166666666667, "group": "Israel", "kind": "milestone", "label": "Gate 7 — 24,000 in force · Series A readiness", "start": 2028.4166666666667}, {"end": 2028.9166666666667, "group": "Capital", "kind": "bar", "label": "Series A ₪18.0M (indicative)", "start": 2028.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2028 — 1 market live", "start": 2028.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2029 — 2 markets live", "start": 2029.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2030 — 3 markets live", "start": 2030.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2031 — 3 markets live", "start": 2031.4166666666667}, {"end": 2030.4166666666667, "group": "Cash", "kind": "milestone", "label": "Group EBITDA positive (2029)", "start": 2030.4166666666667}, {"end": 2030.4166666666667, "group": "Cash", "kind": "milestone", "label": "Cumulative EBITDA positive (2029)", "start": 2030.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "milestone", "label": "10 markets on one platform", "start": 2032.4166666666667}], "kind": "gantt", "source": "GATES; partner_markets.launches; funding", "subtitle": "Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates. Plan years run 1 June to 31 May.", "title": "Roadmap 2026–2031", "unit": "year"} -->
+**Roadmap 2026–2031.** Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates. Plan years run 1 June to 31 May.
 
 | Track | Item | Type | When |
 |---|---|---|---|
 | Regulation | Regulatory pre-ruling → filing (Israel) | phase | Q4 2026 → Q2 2027 |
 | Capital | Seed round ₪6M on ₪24M pre | phase | Q4 2026 → end-2026 |
-| Israel | Israel sales on the carrier's paper | phase | 2027 → end-2031 |
-| Israel | Gate 6 — first 1,000 policies | milestone | Q2 2027 |
-| Israel | Gate 7 — 24,000 in force · Series A readiness | milestone | end-2027 |
-| Capital | Series A ₪18.0M (indicative) | phase | 2028 → Q2 2028 |
-| Partners | Partner cohort 2028 — 1 market live | phase | 2028 → end-2031 |
-| Partners | Partner cohort 2029 — 2 markets live | phase | 2029 → end-2031 |
-| Partners | Partner cohort 2030 — 3 markets live | phase | 2030 → end-2031 |
-| Partners | Partner cohort 2031 — 3 markets live | phase | 2031 → end-2031 |
-| Cash | Group EBITDA positive (2029) | milestone | end-2029 |
-| Cash | Cumulative EBITDA positive (2029) | milestone | end-2029 |
-| Partners | 10 markets on one platform | milestone | end-2031 |
+| Israel | Israel sales on the carrier's paper | phase | Q2 2027 → Q2 2032 |
+| Israel | Gate 6 — first 1,000 policies | milestone | Q4 2027 |
+| Israel | Gate 7 — 24,000 in force · Series A readiness | milestone | Q2 2028 |
+| Capital | Series A ₪18.0M (indicative) | phase | Q2 2028 → Q4 2028 |
+| Partners | Partner cohort 2028 — 1 market live | phase | Q2 2028 → Q2 2032 |
+| Partners | Partner cohort 2029 — 2 markets live | phase | Q2 2029 → Q2 2032 |
+| Partners | Partner cohort 2030 — 3 markets live | phase | Q2 2030 → Q2 2032 |
+| Partners | Partner cohort 2031 — 3 markets live | phase | Q2 2031 → Q2 2032 |
+| Cash | Group EBITDA positive (2029) | milestone | Q2 2030 |
+| Cash | Cumulative EBITDA positive (2029) | milestone | Q2 2030 |
+| Partners | 10 markets on one platform | milestone | Q2 2032 |
 
 *Figure roadmap — source: GATES; partner_markets.launches; funding*
 
@@ -226,7 +228,7 @@ Insurance broker and lawyer who designed the PHINS contract family and built the
 |---|---|
 | Licensed insurance broker | Life, disability and long-term-care distribution practice in Israel; the anchor contract's 1:4 / 1:1 disability mechanism and the ADL-3 trigger are his product design. |
 | Advocate (Adv.) | Israeli Bar; drafted the regulatory application memorandum in actuarial form (Draft 3.1, EN + HE) and opened the pre-ruling track with the Capital Market, Insurance and Savings Authority (12 October 2026). |
-| Platform author | Built the production platform at www.phins.ai — 166 service modules, 15 API modules, 23 repositories, 15 security modules, 326 test files at this render — including the pricing kernel, the hash-chained ledger and the AI agents that recommend while humans decide. |
+| Platform author | Built the production platform at www.phins.ai — 166 service modules, 15 API modules, 23 repositories, 15 security modules, 328 test files at this render — including the pricing kernel, the hash-chained ledger and the AI agents that recommend while humans decide. |
 
 ---
 
@@ -255,13 +257,13 @@ Insurance broker and lawyer who designed the PHINS contract family and built the
 
 - Supervisor engaged: pre-ruling track with the Capital Market, Insurance and Savings Authority opened 12 October 2026.
 - Demographics and public spend make the gap legible to regulators, partners and customers.
-- AI operating model is built: 166 service modules, 326 test files, golden sets gating CI.
+- AI operating model is built: 166 service modules, 328 test files, golden sets gating CI.
 
 ## Slide 5 — Founder
 *Asaf Ashury, Adv. · Founder & CEO · PHINS Technologies*
 
 - Licensed insurance broker and advocate; designed the contract family (1:4 / 1:1 disability mechanism, ADL-3 trigger) and drafted the regulatory memorandum in actuarial form.
-- Built the production platform end-to-end — 166 service modules, 326 test files at this render; pricing kernel, hash-chained ledger, AI agents that recommend while humans decide.
+- Built the production platform end-to-end — 166 service modules, 328 test files at this render; pricing kernel, hash-chained ledger, AI agents that recommend while humans decide.
 - Opened the pre-ruling track with the Capital Market, Insurance and Savings Authority on 12 October 2026.
 
 ## Slide 6 — Product and pricing
@@ -293,11 +295,11 @@ Insurance broker and lawyer who designed the PHINS contract family and built the
 
 ## Slide 10 — Milestones
 
-- 12 Oct 2026 pre-ruling · Q4 2026 seed close · 1 Jan 2027 sales begin.
-- Gate 6 first 1,000 policies · Gate 7 24,000 in force and Series A readiness (Q4 2027).
+- 12 Oct 2026 pre-ruling · Q4 2026 seed close · 1 Jun 2027 sales begin; plan years run 1 June to 31 May.
+- Gate 6 first 1,000 policies · Gate 7 24,000 in force and Series A readiness (31 May 2028).
 - 2028 first partner market · 2029 group EBITDA positive · 2031 10 markets.
 
-<!-- phins-chart {"axis": {"end": 2032.0, "start": 2026.5}, "id": "roadmap", "items": [{"end": 2027.5, "group": "Regulation", "kind": "bar", "label": "Regulatory pre-ruling → filing (Israel)", "start": 2026.78}, {"end": 2027.0, "group": "Capital", "kind": "bar", "label": "Seed round ₪6M on ₪24M pre", "start": 2026.75}, {"end": 2032.0, "group": "Israel", "kind": "bar", "label": "Israel sales on the carrier's paper", "start": 2027.0}, {"end": 2027.5, "group": "Israel", "kind": "milestone", "label": "Gate 6 — first 1,000 policies", "start": 2027.5}, {"end": 2028.0, "group": "Israel", "kind": "milestone", "label": "Gate 7 — 24,000 in force · Series A readiness", "start": 2028.0}, {"end": 2028.5, "group": "Capital", "kind": "bar", "label": "Series A ₪18.0M (indicative)", "start": 2028.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2028 — 1 market live", "start": 2028.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2029 — 2 markets live", "start": 2029.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2030 — 3 markets live", "start": 2030.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2031 — 3 markets live", "start": 2031.0}, {"end": 2030.0, "group": "Cash", "kind": "milestone", "label": "Group EBITDA positive (2029)", "start": 2030.0}, {"end": 2030.0, "group": "Cash", "kind": "milestone", "label": "Cumulative EBITDA positive (2029)", "start": 2030.0}, {"end": 2032.0, "group": "Partners", "kind": "milestone", "label": "10 markets on one platform", "start": 2032.0}], "kind": "gantt", "source": "GATES; partner_markets.launches; funding", "subtitle": "Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates.", "title": "Roadmap 2026–2031", "unit": "year"} -->
+<!-- phins-chart {"axis": {"end": 2032.4166666666667, "start": 2026.5}, "id": "roadmap", "items": [{"end": 2027.5, "group": "Regulation", "kind": "bar", "label": "Regulatory pre-ruling → filing (Israel)", "start": 2026.78}, {"end": 2027.0, "group": "Capital", "kind": "bar", "label": "Seed round ₪6M on ₪24M pre", "start": 2026.75}, {"end": 2032.4166666666667, "group": "Israel", "kind": "bar", "label": "Israel sales on the carrier's paper", "start": 2027.4166666666667}, {"end": 2027.9166666666667, "group": "Israel", "kind": "milestone", "label": "Gate 6 — first 1,000 policies", "start": 2027.9166666666667}, {"end": 2028.4166666666667, "group": "Israel", "kind": "milestone", "label": "Gate 7 — 24,000 in force · Series A readiness", "start": 2028.4166666666667}, {"end": 2028.9166666666667, "group": "Capital", "kind": "bar", "label": "Series A ₪18.0M (indicative)", "start": 2028.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2028 — 1 market live", "start": 2028.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2029 — 2 markets live", "start": 2029.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2030 — 3 markets live", "start": 2030.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2031 — 3 markets live", "start": 2031.4166666666667}, {"end": 2030.4166666666667, "group": "Cash", "kind": "milestone", "label": "Group EBITDA positive (2029)", "start": 2030.4166666666667}, {"end": 2030.4166666666667, "group": "Cash", "kind": "milestone", "label": "Cumulative EBITDA positive (2029)", "start": 2030.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "milestone", "label": "10 markets on one platform", "start": 2032.4166666666667}], "kind": "gantt", "source": "GATES; partner_markets.launches; funding", "subtitle": "Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates. Plan years run 1 June to 31 May.", "title": "Roadmap 2026–2031", "unit": "year"} -->
 *Chart: Roadmap 2026–2031 — data in Part I and Appendix F.*
 
 ## Slide 11 — Financials (ILS)
@@ -411,7 +413,7 @@ The carrier books 100% of risk GWP, pays the PHINS fee (25%), expects claims of 
 | API modules (`web_portal/api_*.py`) | 15 |
 | Repositories (`database/repositories/*_repository.py`) | 23 |
 | Security modules (`security/*.py`) | 15 |
-| Test files | 326 |
+| Test files | 328 |
 | Agents with golden sets | 3 |
 
 | Pillar | Standard |
@@ -481,6 +483,8 @@ Factor register (every adjustable assumption, its default and bounds):
 | Presentation | Planning FX (ILS per USD) | 3.68 | 2 | 6 | Planning pin shared with the Scenario Lab; not live FX, never written into evidence. |
 
 Method: in-force follows `eoy = round(prior × persistency) + round(new × first-year persistency)`, average in force is the mid-point, risk GWP = average in force × premium, PHINS revenue = GWP × take, opex = intensity (ILS per average life, by plan year) × average in force. Partner cohorts follow the same recursion from their launch year at the ramp scale; group = anchor + partners. Funding is derived from the group cash curve. The appraisal is PV(EBITDA 2027–2029) + exit multiple × 2029 net revenue, discounted at WACC, less prudence.
+
+Plan years run from the sales start. Plan year 2027 is 1 June 2027 to 31 May 2028, and each later plan year starts on 1 June. A year in the tables, charts and factors of this plan is a plan year.
 
 ## Appendix F — Financial tables (ILS)
 
@@ -580,31 +584,33 @@ Method: in-force follows `eoy = round(prior × persistency) + round(new × first
 |---|---|
 | 12 Oct 2026 | Regulatory pre-ruling meeting with the Capital Market, Insurance and Savings Authority (Jerusalem); MGA bridge and filing scope. |
 | Q4 2026 | Seed close (₪6.0M on ₪24M pre-money); carrier and reinsurance term sheets for the first contract. |
-| 1 Jan 2027 | Gate 5 — sales begin on the licensed carrier's paper through the PHINS platform (Phin chat intake and classic forms). |
-| H1 2027 | Gate 6 — first 1,000 policies in force; Appointed Actuary review of experience against the kernel. |
-| Q4 2027 | Gate 7 — 24,000 end-of-year in-force; Series A readiness; first partner-market preparation. |
+| 1 Jun 2027 | Gate 5 — sales begin on the licensed carrier's paper through the PHINS platform (Phin chat intake and classic forms). |
+| H2 2027 | Gate 6 — first 1,000 policies in force; Appointed Actuary review of experience against the kernel. |
+| 31 May 2028 | Gate 7 — 24,000 in force at the end of plan year 2027; Series A readiness; first partner-market preparation. |
 | 2028 | First partner market live under a local licensed carrier; Series A (₪18.0M indicative) funds scale, not survival. |
 | 2029 | 230,554 in force in Israel; group EBITDA positive (2029); 3 partner markets live. |
 | 2031 | 10 markets on one platform; 1,057,350 lives; ₪749.1M PHINS revenue at a 57% EBITDA margin. |
 
-<!-- phins-chart {"axis": {"end": 2032.0, "start": 2026.5}, "id": "roadmap", "items": [{"end": 2027.5, "group": "Regulation", "kind": "bar", "label": "Regulatory pre-ruling → filing (Israel)", "start": 2026.78}, {"end": 2027.0, "group": "Capital", "kind": "bar", "label": "Seed round ₪6M on ₪24M pre", "start": 2026.75}, {"end": 2032.0, "group": "Israel", "kind": "bar", "label": "Israel sales on the carrier's paper", "start": 2027.0}, {"end": 2027.5, "group": "Israel", "kind": "milestone", "label": "Gate 6 — first 1,000 policies", "start": 2027.5}, {"end": 2028.0, "group": "Israel", "kind": "milestone", "label": "Gate 7 — 24,000 in force · Series A readiness", "start": 2028.0}, {"end": 2028.5, "group": "Capital", "kind": "bar", "label": "Series A ₪18.0M (indicative)", "start": 2028.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2028 — 1 market live", "start": 2028.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2029 — 2 markets live", "start": 2029.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2030 — 3 markets live", "start": 2030.0}, {"end": 2032.0, "group": "Partners", "kind": "bar", "label": "Partner cohort 2031 — 3 markets live", "start": 2031.0}, {"end": 2030.0, "group": "Cash", "kind": "milestone", "label": "Group EBITDA positive (2029)", "start": 2030.0}, {"end": 2030.0, "group": "Cash", "kind": "milestone", "label": "Cumulative EBITDA positive (2029)", "start": 2030.0}, {"end": 2032.0, "group": "Partners", "kind": "milestone", "label": "10 markets on one platform", "start": 2032.0}], "kind": "gantt", "source": "GATES; partner_markets.launches; funding", "subtitle": "Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates.", "title": "Roadmap 2026–2031", "unit": "year"} -->
-**Roadmap 2026–2031.** Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates.
+Plan years run from the sales start. Plan year 2027 is 1 June 2027 to 31 May 2028, and each later plan year starts on 1 June. A year in the tables, charts and factors of this plan is a plan year.
+
+<!-- phins-chart {"axis": {"end": 2032.4166666666667, "start": 2026.5}, "id": "roadmap", "items": [{"end": 2027.5, "group": "Regulation", "kind": "bar", "label": "Regulatory pre-ruling → filing (Israel)", "start": 2026.78}, {"end": 2027.0, "group": "Capital", "kind": "bar", "label": "Seed round ₪6M on ₪24M pre", "start": 2026.75}, {"end": 2032.4166666666667, "group": "Israel", "kind": "bar", "label": "Israel sales on the carrier's paper", "start": 2027.4166666666667}, {"end": 2027.9166666666667, "group": "Israel", "kind": "milestone", "label": "Gate 6 — first 1,000 policies", "start": 2027.9166666666667}, {"end": 2028.4166666666667, "group": "Israel", "kind": "milestone", "label": "Gate 7 — 24,000 in force · Series A readiness", "start": 2028.4166666666667}, {"end": 2028.9166666666667, "group": "Capital", "kind": "bar", "label": "Series A ₪18.0M (indicative)", "start": 2028.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2028 — 1 market live", "start": 2028.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2029 — 2 markets live", "start": 2029.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2030 — 3 markets live", "start": 2030.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "bar", "label": "Partner cohort 2031 — 3 markets live", "start": 2031.4166666666667}, {"end": 2030.4166666666667, "group": "Cash", "kind": "milestone", "label": "Group EBITDA positive (2029)", "start": 2030.4166666666667}, {"end": 2030.4166666666667, "group": "Cash", "kind": "milestone", "label": "Cumulative EBITDA positive (2029)", "start": 2030.4166666666667}, {"end": 2032.4166666666667, "group": "Partners", "kind": "milestone", "label": "10 markets on one platform", "start": 2032.4166666666667}], "kind": "gantt", "source": "GATES; partner_markets.launches; funding", "subtitle": "Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates. Plan years run 1 June to 31 May.", "title": "Roadmap 2026–2031", "unit": "year"} -->
+**Roadmap 2026–2031.** Dated gates, the Israel sales clock, one bar per partner-market cohort, and the derived cash gates. Plan years run 1 June to 31 May.
 
 | Track | Item | Type | When |
 |---|---|---|---|
 | Regulation | Regulatory pre-ruling → filing (Israel) | phase | Q4 2026 → Q2 2027 |
 | Capital | Seed round ₪6M on ₪24M pre | phase | Q4 2026 → end-2026 |
-| Israel | Israel sales on the carrier's paper | phase | 2027 → end-2031 |
-| Israel | Gate 6 — first 1,000 policies | milestone | Q2 2027 |
-| Israel | Gate 7 — 24,000 in force · Series A readiness | milestone | end-2027 |
-| Capital | Series A ₪18.0M (indicative) | phase | 2028 → Q2 2028 |
-| Partners | Partner cohort 2028 — 1 market live | phase | 2028 → end-2031 |
-| Partners | Partner cohort 2029 — 2 markets live | phase | 2029 → end-2031 |
-| Partners | Partner cohort 2030 — 3 markets live | phase | 2030 → end-2031 |
-| Partners | Partner cohort 2031 — 3 markets live | phase | 2031 → end-2031 |
-| Cash | Group EBITDA positive (2029) | milestone | end-2029 |
-| Cash | Cumulative EBITDA positive (2029) | milestone | end-2029 |
-| Partners | 10 markets on one platform | milestone | end-2031 |
+| Israel | Israel sales on the carrier's paper | phase | Q2 2027 → Q2 2032 |
+| Israel | Gate 6 — first 1,000 policies | milestone | Q4 2027 |
+| Israel | Gate 7 — 24,000 in force · Series A readiness | milestone | Q2 2028 |
+| Capital | Series A ₪18.0M (indicative) | phase | Q2 2028 → Q4 2028 |
+| Partners | Partner cohort 2028 — 1 market live | phase | Q2 2028 → Q2 2032 |
+| Partners | Partner cohort 2029 — 2 markets live | phase | Q2 2029 → Q2 2032 |
+| Partners | Partner cohort 2030 — 3 markets live | phase | Q2 2030 → Q2 2032 |
+| Partners | Partner cohort 2031 — 3 markets live | phase | Q2 2031 → Q2 2032 |
+| Cash | Group EBITDA positive (2029) | milestone | Q2 2030 |
+| Cash | Cumulative EBITDA positive (2029) | milestone | Q2 2030 |
+| Partners | 10 markets on one platform | milestone | Q2 2032 |
 
 *Figure roadmap — source: GATES; partner_markets.launches; funding*
 
@@ -635,7 +641,7 @@ Every class of figure in this document, where it comes from and whether it feeds
 | Insurer / reinsurer economics: expected claims 62%, cession 18%, ceding commission 25%, carrier own expenses 5% | Factor register defaults (`insurer` group) — to be replaced by the carrier's and the reinsurer's term sheets | Planning assumption | yes | Appendix B and the carrier waterfall restate on every change; identity `ceded_plus_retained_equals_gwp`. |
 | OECD partnership expansion: launch counts by year, 50% ramp scale, 60% platform share, 35% opex intensity | Factor register defaults (`expansion` group) | Planning assumption | yes | Zero launches collapse the group to the anchor book exactly (identity `group_equals_anchor_plus_partners`). |
 | Technology census: service modules, packages, API modules, repositories, security modules, test files | Repository census at render time (`technology_census`) and `GET /api/platform/facts` in the browser | Platform fact (live) | reference only | Displayed, never typed; rebuilding the plan after a code change refreshes it. |
-| Regulatory and commercial gates: pre-ruling 12 Oct 2026, seed close Q4 2026, sales clock 1 Jan 2027, Gates 6–7 | Internal meeting records (`investor-docs/regulatory-preruling-avi-ovadia-brief.md`, `investor-docs/regulatory-meeting-27jul-brief.md`) and the Investor Meeting pack | Internal record | reference only | Dates drive the roadmap chart only; the in-force path is independent of them. |
+| Regulatory and commercial gates: pre-ruling 12 Oct 2026, seed close Q4 2026, sales clock 1 Jun 2027, Gates 6–7 | Internal meeting records (`investor-docs/regulatory-preruling-avi-ovadia-brief.md`, `investor-docs/regulatory-meeting-27jul-brief.md`) and the Investor Meeting pack | Internal record | reference only | Dates drive the roadmap chart only; the in-force path is independent of them. |
 | Market context: demographics, long-term-care spend, disability prevalence, insurance market sizes by market | External research registry below — the Scenario Lab's `sourceRegistry` on the pitch dashboard | External research (reference only) | reference only | The plan plans lives, not TAM; no statistic here moves a planning figure and no planning figure rewrites a statistic. |
 
 External research registry behind the market section — the same registry the Scenario Lab cites on the pitch dashboard, by planning market:

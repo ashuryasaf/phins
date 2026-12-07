@@ -53,7 +53,7 @@ LINEAGE: List[Dict[str, Any]] = [
      "source": "Repository census at render time (`technology_census`) and `GET /api/platform/facts` in the browser",
      "kind": "Platform fact (live)", "feeds_model": False,
      "note": "Displayed, never typed; rebuilding the plan after a code change refreshes it."},
-    {"figure": "Regulatory and commercial gates: pre-ruling 12 Oct 2026, seed close Q4 2026, sales clock 1 Jan 2027, Gates 6–7",
+    {"figure": "Regulatory and commercial gates: pre-ruling 12 Oct 2026, seed close Q4 2026, sales clock 1 Jun 2027, Gates 6–7",
      "source": "Internal meeting records (`investor-docs/regulatory-preruling-avi-ovadia-brief.md`, `investor-docs/regulatory-meeting-27jul-brief.md`) and the Investor Meeting pack",
      "kind": "Internal record", "feeds_model": False,
      "note": "Dates drive the roadmap chart only; the in-force path is independent of them."},

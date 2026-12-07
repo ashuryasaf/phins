@@ -18,7 +18,7 @@
 | Status | Scheduled |
 | Pack | Pitch dashboard — NBA Law 22.11 section |
 
-**Purpose.** Take the five legal issues below from questions to a written scope: who at NBA owns each issue, which existing draft they mark up first, and what must be signed before Gate 5 on 1 January 2027. Tax stays with Keshet's desk.
+**Purpose.** Take the five legal issues below from questions to a written scope: who at NBA owns each issue, which existing draft they mark up first, and what must be signed before Gate 5 on 1 June 2027. Tax stays with Keshet's desk.
 
 ## Where PHINS is on 22 November
 
@@ -27,7 +27,7 @@
 - The pre-ruling track with the Capital Market, Insurance and Savings Authority opened on 12 October 2026. No outcome is recorded here.
 - PHINS is not a licensed insurer. Risk sits with a designated licensed Israeli carrier and approved reinsurance. The 25% PHINS / 75% carrier split is the economic identity, not a signed agreement.
 - The open capital step is the seed: ILS 6,000,000 on ILS 24,000,000 pre-money (ILS 30,000,000 post, 20%). The Series A indication is ILS 18,000,000. Neither is recorded as closed.
-- Diary rows since 25 October: Aspire (26 October), Meir Uzan (28 October), D.N.R. (12 November), and the Swiss Re Israel meeting set for 8 December 2026. This brief records none of them as an outcome.
+- Diary rows since 25 October: Aspire (26 October), Meir Uzan (28 October), D.N.R. (12 November), and the Swiss Re Israel meeting set for 16 December 2026. This brief records none of them as an outcome.
 
 ## The five legal issues at a glance
 
@@ -80,7 +80,7 @@ Keshet's desk. Do not state a tax rate in the meeting; ask what she needs.
 | 3.4 | Employee equity. A section 102 trustee track for Israeli employees and the treatment of US-law option documents. | `/legal/esop-agreement.html` (section 4, tax and plan terms) |
 | 3.5 | Grants and incentives. Approved or preferred technology enterprise status, and Innovation Authority funding with its limits on moving IP abroad. | None filed |
 | 3.6 | Reward and savings flows. Referral rewards paid to customers (platform default $650 per acquired customer across up to three layers, held 3 months), health-wallet withdrawals, and the savings add-on. Reporting and withholding. | Referral reward book; health wallet; savings add-on |
-| 3.7 | Cross-border. Reinsurance premiums paid abroad and a later partner market. | Swiss Re Israel meeting on 8 December 2026 |
+| 3.7 | Cross-border. Reinsurance premiums paid abroad and a later partner market. | Swiss Re Israel meeting on 16 December 2026 |
 
 ## Issue 4 — Israeli and segmented regulation
 
@@ -109,8 +109,8 @@ The carrier holds 75% of risk GWP and the risk. The reinsurer follows the carrie
 | 5.4 | Service levels and audit. Service levels, the carrier's audit and inspection rights, and the regulator's access to records. | Ledger, audit trail, evidence on every recommendation |
 | 5.5 | Liability. Errors-and-omissions cover for PHINS, liability caps, indemnities, and claims disputes. | None signed |
 | 5.6 | Exclusivity and change. Exclusivity, term, termination, run-off, and the option after year 3 to move the 75% insurance take to a PHINS-group Israeli insurer. | Turnover option in the plan (an option, not a promise) |
-| 5.7 | Reinsurance. The plan's quota share is 18% of risk GWP with a 25% ceding commission (2027 ceded premium ILS 9,758,880). The cedent is the carrier. Bordereaux, claims cooperation, profit commission, lead-reinsurer terms. | Swiss Re Israel meeting deck (8 December 2026) |
-| 5.8 | Before 8 December. Review the NDA and the non-binding indication letter for the Swiss Re Israel meeting so nothing reads as bound. | `/reinsurer-deck.html`; platform NDA |
+| 5.7 | Reinsurance. The plan's quota share is 18% of risk GWP with a 25% ceding commission (2027 ceded premium ILS 9,758,880). The cedent is the carrier. Bordereaux, claims cooperation, profit commission, lead-reinsurer terms. | Swiss Re Israel meeting deck (16 December 2026) |
+| 5.8 | Before 16 December. Review the NDA and the non-binding indication letter for the Swiss Re Israel meeting so nothing reads as bound. | `/reinsurer-deck.html`; platform NDA |
 | 5.9 | Savings and distribution partners. The separate agreement with the investment company for the savings flow, and the agency distribution agreement. | Savings add-on; agent ecosystem |
 
 ## 60-minute run of show
@@ -122,7 +122,7 @@ The carrier holds 75% of risk GWP and the risk. The reinsurer follows the carrie
 | 12:17–12:27 | Issue 2 · Intellectual property | Assignments, AI-assisted code, open source, policy wording, trademark, NDA set. |
 | 12:27–12:37 | Issue 3 · Tax | Keshet's desk. Structure, round, 25% take, section 102, reward flows. No rate stated. |
 | 12:37–12:47 | Issue 4 · Regulation | Segment map: insurance, MGA and distribution, referrals, savings, wallet, data and AI, outsourcing. |
-| 12:47–12:55 | Issue 5 · Insurer and reinsurer | Carrier MGA agreement, money, data, liability, exclusivity, 18% quota share; Swiss Re papers before 8 December. |
+| 12:47–12:55 | Issue 5 · Insurer and reinsurer | Carrier MGA agreement, money, data, liability, exclusivity, 18% quota share; Swiss Re papers before 16 December. |
 | 12:55–13:00 | Close | Scope per issue, the first draft each desk marks up, fee basis, next date. Log the Meeting Diary. |
 
 ## Do not open
@@ -137,7 +137,7 @@ The carrier holds 75% of risk GWP and the risk. The reinsurer follows the carrie
 - Conflict status and a named NBA partner for each of the five issues.
 - A written scope per issue, ordered by Gate 5: entity and founders, IP assignments, seed documents, regulation map, carrier agreement, tax.
 - The first draft each desk will mark up.
-- Whether the Swiss Re NDA and indication letter are reviewed before 8 December 2026.
+- Whether the Swiss Re NDA and indication letter are reviewed before 16 December 2026.
 - The note logged in the Meeting Diary. This meeting does not write the ledger.
 
 ## The one standard this meeting addresses
@@ -150,8 +150,8 @@ The carrier holds 75% of risk GWP and the risk. The reinsurer follows the carrie
 | Pitch-dashboard bar | [Unified Business Plan bar](/pitch-dashboard.html#unified-business-plan-card) |
 | Plan identity | `unified-2026.10-v1` |
 | Model | `/api/business-plan/model` |
-| Earlier bars | `#nba-law-meeting-25oct` · `#regulatory-preruling-avi-ovadia` · `#swissre-israel-meeting-8dec2026` · `/corporate-legal-dashboard.html` |
+| Earlier bars | `#nba-law-meeting-25oct` · `#regulatory-preruling-avi-ovadia` · `#swissre-israel-meeting-16dec2026` · `/corporate-legal-dashboard.html` |
 
 ## Data integrity
 
-Every figure in this brief is a canonical default of plan identity `unified-2026.10-v1` or a stated platform default. Israel anchor: annual risk premium ILS 4,518; PHINS take 25% and carrier share 75%; 2027 risk GWP ILS 54,216,000. Seed ILS 6,000,000; pre-money ILS 24,000,000; post-money ILS 30,000,000; dilution 20%. Use of seed: product and technology ILS 2,400,000; regulatory, actuarial and reinsurance ILS 1,200,000; distribution and local partnerships ILS 1,500,000; operations and reserve ILS 900,000; sum ILS 6,000,000. Series A indication ILS 18,000,000. Reinsurance plan defaults: quota-share cession 18% of risk GWP and ceding commission 25% of ceded premium; 2027 ceded premium 54,216,000 × 0.18 = ILS 9,758,880. Platform defaults: referral acquisition fee $650 per acquired customer across up to three layers, held 3 months; health-wallet withdrawal retention 3 days. Dates: 25 October 2026 introduction meeting; 12 October 2026 pre-ruling track; 22 November 2026 this meeting; 8 December 2026 Swiss Re Israel meeting; 1 January 2027 Gate 5. No legal conclusion, tax rate, fee, or engagement is recorded. A live factor edit on the plan page is a scenario and does not rewrite this brief. This brief does not write the platform ledger, the actuarial store, or public evidence.
+Every figure in this brief is a canonical default of plan identity `unified-2026.10-v1` or a stated platform default. Israel anchor: annual risk premium ILS 4,518; PHINS take 25% and carrier share 75%; 2027 risk GWP ILS 54,216,000. Seed ILS 6,000,000; pre-money ILS 24,000,000; post-money ILS 30,000,000; dilution 20%. Use of seed: product and technology ILS 2,400,000; regulatory, actuarial and reinsurance ILS 1,200,000; distribution and local partnerships ILS 1,500,000; operations and reserve ILS 900,000; sum ILS 6,000,000. Series A indication ILS 18,000,000. Reinsurance plan defaults: quota-share cession 18% of risk GWP and ceding commission 25% of ceded premium; 2027 ceded premium 54,216,000 × 0.18 = ILS 9,758,880. Platform defaults: referral acquisition fee $650 per acquired customer across up to three layers, held 3 months; health-wallet withdrawal retention 3 days. Dates: 25 October 2026 introduction meeting; 12 October 2026 pre-ruling track; 22 November 2026 this meeting; 16 December 2026 Swiss Re Israel meeting; 1 June 2027 Gate 5 (plan year 2027 runs from that day to 31 May 2028). No legal conclusion, tax rate, fee, or engagement is recorded. A live factor edit on the plan page is a scenario and does not rewrite this brief. This brief does not write the platform ledger, the actuarial store, or public evidence.

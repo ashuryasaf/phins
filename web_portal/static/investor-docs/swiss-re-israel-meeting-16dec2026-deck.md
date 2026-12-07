@@ -1,17 +1,17 @@
-# PHINS × Swiss Re Israel — Meeting Deck and Film Script (8 December 2026)
+# PHINS × Swiss Re Israel — Meeting Deck and Film Script (16 December 2026)
 
-> **Internal · Confidential.** The presentation for the meeting with Mr. Hillel Damelin, Regional CEO, Israel — Swiss Re, on Tuesday 8 December 2026: the Israel pilot from 1 January 2027 and the five-year plan to 2031, read from the reinsurer's seat. Every figure is a default of plan identity `unified-2026.10-v1` (canonical; content hash `9128223e1c222388…`) and regenerates from the same model as the unified business plan. Nothing is bound by this deck; no limit, ticket or price is set. The plan is not written by this meeting.
+> **Internal · Confidential.** The presentation for the meeting with Mr. Hillel Damelin, Regional CEO, Israel — Swiss Re, on Wednesday 16 December 2026: the Israel pilot from 1 June 2027 and the five-year plan to 2031, read from the reinsurer's seat. Every figure is a default of plan identity `unified-2026.10-v1` (canonical; content hash `9128223e1c222388…`) and regenerates from the same model as the unified business plan. Nothing is bound by this deck; no limit, ticket or price is set. The plan is not written by this meeting.
 
 ## Meeting facts
 
 | Item | Detail |
 |---|---|
-| Date | Tuesday 8 December 2026 |
+| Date | Wednesday 16 December 2026 |
 | Counterpart | Mr. Hillel Damelin — Regional CEO, Israel — Swiss Re |
 | PHINS | Asaf Ashury, Adv. — Founder & CEO, PHINS Technologies |
 | Subject | Israel pilot and the five-year plan — quota share, options, next steps |
 | Format | 12 slides · one 15-second scene per paragraph · short film plays the filmed scenes in order |
-| Pack | `/reinsurer-deck.html` (presentation + script sheet) · pitch dashboard — Swiss Re Israel 8.12 section · Group CEO assessment (7 Nov) · unified business plan Appendix B |
+| Pack | `/reinsurer-deck.html` (presentation + script sheet) · pitch dashboard — Swiss Re Israel 16.12 section · Group CEO assessment (7 Nov) · unified business plan Appendix B |
 | Status | Scheduled |
 
 ## The ceded line the reinsurer sees — Israel anchor book, default factors
@@ -26,6 +26,8 @@ Quota share 18% · expected claims 62% · ceding commission 25%. Technical resul
 | 2030 | ₪1.33B | ₪238.5M | ₪147.9M | ₪59.6M | ₪31.0M | $8.4M |
 | 2031 | ₪1.87B | ₪336.6M | ₪208.7M | ₪84.1M | ₪43.8M | $11.9M |
 | Five years | ₪4.25B | ₪764.9M | ₪474.2M | ₪191.2M | ₪99.4M | $27.0M |
+
+A year in this table is a plan year: 2027 is 1 June 2027 to 31 May 2028, and each later plan year starts on 1 June.
 
 ## Quota-share options for the pilot — scenarios of the same model
 
@@ -54,7 +56,7 @@ One 15-second scene per paragraph. The spoken line is that paragraph filled from
 
 ### Slide 01 — PHINS × Swiss Re Israel
 
-*Tuesday 8 December 2026 · Mr. Hillel Damelin, Regional CEO Israel · Israel pilot and the five-year plan*
+*Wednesday 16 December 2026 · Mr. Hillel Damelin, Regional CEO Israel · Israel pilot and the five-year plan*
 
 **Paragraph 1 · scene `re-s01p01` · 15 s**
 
@@ -63,8 +65,8 @@ One 15-second scene per paragraph. The spoken line is that paragraph filled from
 
 **Paragraph 2 · scene `re-s01p02` · 15 s**
 
-- On the slide: A pilot in Israel from 1 January 2027 and a five-year plan to 2031. Every figure in this deck is a default of unified-2026.10-v1 · hash 9128223e1c222388…; nothing is typed by hand.
-- Spoken: A pilot in Israel from 1 January 2027 and a five-year plan to 2031. Every figure in this deck is a default of unified-2026.10-v1 · hash 9128223e1c222388…; nothing is typed by hand.
+- On the slide: A pilot in Israel from 1 June 2027 and a five-year plan to 2031. Every figure in this deck is a default of unified-2026.10-v1 · hash 9128223e1c222388…; nothing is typed by hand.
+- Spoken: A pilot in Israel from 1 June 2027 and a five-year plan to 2031. Every figure in this deck is a default of unified-2026.10-v1 · hash 9128223e1c222388…; nothing is typed by hand.
 
 ### Slide 02 — Why a reinsurer, why now
 
@@ -84,8 +86,8 @@ Chart beside the clip: `in_force`.
 
 **Paragraph 1 · scene `re-s03p01` · 15 s**
 
-- On the slide: Gate 5 — sales begin on 1 January 2027 on the licensed carrier's paper; Gate 6 — the first 1,000 policies in force with an Appointed Actuary review against the kernel; Gate 7 — 24,000 policies in force at year end.
-- Spoken: Gate 5 — sales begin on 1 January 2027 on the licensed carrier's paper; Gate 6 — the first 1,000 policies in force with an Appointed Actuary review against the kernel; Gate 7 — 24,000 policies in force at year end.
+- On the slide: Gate 5 — sales begin on 1 June 2027 on the licensed carrier's paper; Gate 6 — the first 1,000 policies in force with an Appointed Actuary review against the kernel; Gate 7 — 24,000 policies in force at the end of plan year 2027 (31 May 2028). Plan years run 1 June to 31 May.
+- Spoken: Gate 5 — sales begin on 1 June 2027 on the licensed carrier's paper; Gate 6 — the first 1,000 policies in force with an Appointed Actuary review against the kernel; Gate 7 — 24,000 policies in force at the end of plan year 2027 (31 May 2028). Plan years run 1 June to 31 May.
 
 **Paragraph 2 · scene `re-s03p02` · 15 s**
 
@@ -195,10 +197,10 @@ Chart beside the clip: `roadmap`.
 
 **Paragraph 2 · scene `re-s11p02` · 15 s**
 
-- On the slide: 12 October 2026 pre-ruling · Q4 2026 seed close and term sheets · 1 January 2027 sales begin · Q4 2027 Gate 7 · 2028 first partner market · 2031 10 markets.
-- Spoken: 12 October 2026 pre-ruling · Q4 2026 seed close and term sheets · 1 January 2027 sales begin · Q4 2027 Gate 7 · 2028 first partner market · 2031 10 markets.
+- On the slide: 12 October 2026 pre-ruling · Q4 2026 seed close and term sheets · 1 June 2027 sales begin · 31 May 2028 Gate 7 · 2028 first partner market · 2031 10 markets.
+- Spoken: 12 October 2026 pre-ruling · Q4 2026 seed close and term sheets · 1 June 2027 sales begin · 31 May 2028 Gate 7 · 2028 first partner market · 2031 10 markets.
 
-### Slide 12 — Next steps after 8 December
+### Slide 12 — Next steps after 16 December
 
 **Paragraph 1 · scene `re-s12p01` · 15 s**
 

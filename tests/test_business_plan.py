@@ -444,6 +444,52 @@ def test_roadmap_gantt_follows_the_factors():
     assert "1 markets on one platform" in labels0
 
 
+def test_sales_start_is_a_calendar_fact_outside_the_plan_identity():
+    """Gate 5 moved from 1 January to 1 June 2027. The model works in plan
+    years, so the date is told beside the figures and never read by them."""
+    plan = bpm.compute_plan()
+    assert bpm.SALES_START == "2027-06-01"
+    assert plan["calendar"] == {"sales_start": "2027-06-01", "plan_year_offset": 5 / 12.0}
+    # The plan identity and the first-year book are the ones issued before the move.
+    assert plan["content_hash"] == "9128223e1c2223881e0eca64ae6922654b79d52bb2eed151beb726f3c4c1589f"
+    first = plan["anchor_book"]["rows"][0]
+    assert (first["year"], first["eoy_in_force"], first["risk_gwp"]) == (2027, 24000, 54216000.0)
+    moved = dict(plan, calendar={"sales_start": "2027-01-01", "plan_year_offset": 0.0})
+    assert bpm.content_hash(moved) == plan["content_hash"]
+
+    gates = dict((when, text) for when, text in doc.GATES)
+    assert gates["1 Jun 2027"].startswith("Gate 5 — sales begin")
+    assert gates["H2 2027"].startswith("Gate 6")
+    assert "end of plan year 2027" in gates["31 May 2028"]
+    assert "1 Jan 2027" not in gates and "Q4 2027" not in gates
+
+    items = {i["label"]: i for i in charts.roadmap_items(plan)}
+    shift = 5 / 12.0
+    sales = items["Israel sales on the carrier's paper"]
+    assert sales["start"] == pytest.approx(2027 + shift) and sales["end"] == pytest.approx(2032 + shift)
+    assert items["Gate 7 — 24,000 in force · Series A readiness"]["start"] == pytest.approx(2028 + shift)
+    assert items["Partner cohort 2028 — 1 market live"]["start"] == pytest.approx(2028 + shift)
+    assert items["Group EBITDA positive (2029)"]["start"] == pytest.approx(2030 + shift)
+    # The seed and the regulatory track are calendar dates and stay where they were.
+    assert items["Seed round ₪6M on ₪24M pre"]["end"] == 2027.0
+    assert items["Regulatory pre-ruling → filing (Israel)"]["start"] == 2026.78
+    spec = charts.chart_by_id(plan, "roadmap")
+    assert spec["axis"]["end"] == pytest.approx(2032 + shift)
+    # A plan dict without the block reads the model's own offset.
+    bare = {k: v for k, v in plan.items() if k != "calendar"}
+    assert charts.plan_year_offset(bare) == pytest.approx(shift)
+
+    for edition, first_day, last_day in (
+        (doc.render_markdown(plan), "1 June 2027", "31 May 2028"),
+        (doc.render_markdown(plan, lang="he"), "1 ביוני 2027", "31 במאי 2028"),
+        (doc.render_html(plan), "1 June 2027", "31 May 2028"),
+        (doc.render_html(plan, lang="he"), "1 ביוני 2027", "31 במאי 2028"),
+    ):
+        assert first_day in edition and last_day in edition
+        assert "1 Jan 2027" not in edition and "1 January 2027" not in edition
+        assert "1 בינואר 2027" not in edition
+
+
 def test_chart_svg_and_reportlab_share_one_layout():
     plan = bpm.compute_plan()
     for spec in charts.chart_specs(plan):
@@ -451,6 +497,9 @@ def test_chart_svg_and_reportlab_share_one_layout():
         svg = charts.render_svg(spec)
         assert svg.startswith("<svg") and svg.endswith("</svg>")
         assert f'data-chart="{spec["id"]}"' in svg
+        # The layout is in left-to-right coordinates. On a right-to-left page
+        # the chart keeps that direction, or its labels anchor off the frame.
+        assert "direction:ltr" in svg.split(">", 1)[0]
         texts = [op[3] for op in ops if op[0] == "text"]
         for t in texts:
             assert charts._esc(t) in svg

@@ -1,4 +1,4 @@
-"""Swiss Re Israel meeting deck — 8 December 2026.
+"""Swiss Re Israel meeting deck — 16 December 2026.
 
 A reinsurer-facing presentation built the way the investor deck is built
 (``services/investor_deck_video.py``): one slide list whose bullets are
@@ -89,8 +89,8 @@ ADJUSTABLE_FACTORS: Tuple[str, ...] = (
 )
 
 MEETING: Dict[str, str] = {
-    "date": "2026-12-08",
-    "date_text": "Tuesday 8 December 2026",
+    "date": "2026-12-16",
+    "date_text": "Wednesday 16 December 2026",
     "counterpart": "Mr. Hillel Damelin",
     "counterpart_role": "Regional CEO, Israel — Swiss Re",
     "organization": "Swiss Re",
@@ -171,17 +171,17 @@ def deck_slides() -> List[Section]:
     """The meeting deck. Templates are unfilled; figures are never typed."""
     return [
         {"title": "PHINS × Swiss Re Israel",
-         "kicker": "Tuesday 8 December 2026 · Mr. Hillel Damelin, Regional CEO Israel · Israel pilot and the five-year plan",
+         "kicker": "Wednesday 16 December 2026 · Mr. Hillel Damelin, Regional CEO Israel · Israel pilot and the five-year plan",
          "bullets": [
             "One regulated contract family — life with a lifelong ADL-3 disability mechanism, long-term care and a savings flow — carried by a licensed Israeli insurer and reinsured by quota share; PHINS is the technology and the administrator.",
-            "A pilot in Israel from 1 January 2027 and a five-year plan to 2031. Every figure in this deck is a default of {plan_version} · hash {hash}…; nothing is typed by hand.",
+            "A pilot in Israel from 1 June 2027 and a five-year plan to 2031. Every figure in this deck is a default of {plan_version} · hash {hash}…; nothing is typed by hand.",
          ]},
         {"title": "Why a reinsurer, why now", "bullets": [
             "The pre-ruling track with the Capital Market, Insurance and Savings Authority opened on 12 October 2026; carrier and reinsurance term sheets are the Q4 2026 gate before any sale.",
             "Severe disability and long-term care are the protection gap public systems leave open. A quota share on a new, digitally underwritten book is the reinsurer's way into that gap without carrying distribution on its own balance sheet.",
          ]},
         {"title": "The pilot in Israel — 2027", "bullets": [
-            "Gate 5 — sales begin on 1 January 2027 on the licensed carrier's paper; Gate 6 — the first 1,000 policies in force with an Appointed Actuary review against the kernel; Gate 7 — {il_eoy_0} policies in force at year end.",
+            "Gate 5 — sales begin on 1 June 2027 on the licensed carrier's paper; Gate 6 — the first 1,000 policies in force with an Appointed Actuary review against the kernel; Gate 7 — {il_eoy_0} policies in force at the end of plan year 2027 (31 May 2028). Plan years run 1 June to 31 May.",
             "Pilot-year risk GWP {il_gwp_0}; ceded premium at the plan's {cession} quota share {cv_ceded_0}; reinsurer technical result {re_result_0} ({re_result_usd_0} at planning FX {fx}).",
          ]},
         {"title": "The contract the reinsurer underwrites", "bullets": [
@@ -214,9 +214,9 @@ def deck_slides() -> List[Section]:
          ]},
         {"title": "Capital and timeline", "bullets": [
             "Seed {seed} on {pre} pre-money ({post} post); Series A {series_a} indicative in 2028; group EBITDA positive in {first_positive}. The reinsurer's capacity carries the book; it does not fund PHINS.",
-            "12 October 2026 pre-ruling · Q4 2026 seed close and term sheets · 1 January 2027 sales begin · Q4 2027 Gate 7 · 2028 first partner market · 2031 {markets_2031} markets.",
+            "12 October 2026 pre-ruling · Q4 2026 seed close and term sheets · 1 June 2027 sales begin · 31 May 2028 Gate 7 · 2028 first partner market · 2031 {markets_2031} markets.",
          ]},
-        {"title": "Next steps after 8 December", "bullets": [
+        {"title": "Next steps after 16 December", "bullets": [
             "Proposed: within two weeks, NDA, data room and a kernel walkthrough with the Appointed Actuary; within six weeks, a non-binding indication on the quota share; before Gate 5, a signed term sheet with the carrier of record named.",
             "Nothing is bound today. No limit, ticket or price is set in this deck; every figure regenerates from {plan_version}, and the plan is not written by this meeting.",
          ]},
@@ -231,20 +231,20 @@ def deck_slides() -> List[Section]:
 HE: Dict[str, str] = {
     # Slide titles, kicker and bullets
     "PHINS × Swiss Re Israel": "PHINS × Swiss Re ישראל",
-    "Tuesday 8 December 2026 · Mr. Hillel Damelin, Regional CEO Israel · Israel pilot and the five-year plan":
-        "יום שלישי, 8 בדצמבר 2026 · מר הלל דמלין, מנכ\"ל אזורי ישראל · הפיילוט בישראל ותוכנית החומש",
+    "Wednesday 16 December 2026 · Mr. Hillel Damelin, Regional CEO Israel · Israel pilot and the five-year plan":
+        "יום רביעי, 16 בדצמבר 2026 · מר הלל דמלין, מנכ\"ל אזורי ישראל · הפיילוט בישראל ותוכנית החומש",
     "One regulated contract family — life with a lifelong ADL-3 disability mechanism, long-term care and a savings flow — carried by a licensed Israeli insurer and reinsured by quota share; PHINS is the technology and the administrator.":
         "משפחת חוזים מפוקחת אחת — ביטוח חיים עם מנגנון נכות ADL-3 לכל החיים, סיעוד וזרם חיסכון — הנישאת על ידי מבטח ישראלי מורשה ומבוטחת בביטוח משנה יחסי (quota share); PHINS היא הטכנולוגיה והמנהלת.",
-    "A pilot in Israel from 1 January 2027 and a five-year plan to 2031. Every figure in this deck is a default of {plan_version} · hash {hash}…; nothing is typed by hand.":
-        "פיילוט בישראל מ-1 בינואר 2027 ותוכנית חומש עד 2031. כל נתון במצגת זו הוא ברירת מחדל של {plan_version} · גיבוב {hash}…; דבר אינו מוקלד ביד.",
+    "A pilot in Israel from 1 June 2027 and a five-year plan to 2031. Every figure in this deck is a default of {plan_version} · hash {hash}…; nothing is typed by hand.":
+        "פיילוט בישראל מ-1 ביוני 2027 ותוכנית חומש עד 2031. כל נתון במצגת זו הוא ברירת מחדל של {plan_version} · גיבוב {hash}…; דבר אינו מוקלד ביד.",
     "Why a reinsurer, why now": "למה מבטח משנה, ולמה עכשיו",
     "The pre-ruling track with the Capital Market, Insurance and Savings Authority opened on 12 October 2026; carrier and reinsurance term sheets are the Q4 2026 gate before any sale.":
         "מסלול הפרה-רולינג מול רשות שוק ההון, ביטוח וחיסכון נפתח ב-12 באוקטובר 2026; גיליונות תנאים עם המבטח ועם מבטח המשנה הם שער הרבעון הרביעי של 2026, לפני כל מכירה.",
     "Severe disability and long-term care are the protection gap public systems leave open. A quota share on a new, digitally underwritten book is the reinsurer's way into that gap without carrying distribution on its own balance sheet.":
         "נכות קשה וסיעוד הם פער ההגנה שהמערכות הציבוריות משאירות פתוח. ביטוח משנה יחסי על ספר חדש, המחותם דיגיטלית, הוא הדרך של מבטח המשנה אל הפער הזה בלי לשאת הפצה על המאזן שלו.",
     "The pilot in Israel — 2027": "הפיילוט בישראל — 2027",
-    "Gate 5 — sales begin on 1 January 2027 on the licensed carrier's paper; Gate 6 — the first 1,000 policies in force with an Appointed Actuary review against the kernel; Gate 7 — {il_eoy_0} policies in force at year end.":
-        "שער 5 — המכירות מתחילות ב-1 בינואר 2027 על הנייר של המבטח המורשה; שער 6 — 1,000 הפוליסות הראשונות בתוקף עם סקירת אקטואר ממונה מול הליבה; שער 7 — {il_eoy_0} פוליסות בתוקף בסוף השנה.",
+    "Gate 5 — sales begin on 1 June 2027 on the licensed carrier's paper; Gate 6 — the first 1,000 policies in force with an Appointed Actuary review against the kernel; Gate 7 — {il_eoy_0} policies in force at the end of plan year 2027 (31 May 2028). Plan years run 1 June to 31 May.":
+        "שער 5 — המכירות מתחילות ב-1 ביוני 2027 על הנייר של המבטח המורשה; שער 6 — 1,000 הפוליסות הראשונות בתוקף עם סקירת אקטואר ממונה מול הליבה; שער 7 — {il_eoy_0} פוליסות בתוקף בסוף שנת התוכנית 2027 (31 במאי 2028). שנות התוכנית נמשכות מ-1 ביוני עד 31 במאי.",
     "Pilot-year risk GWP {il_gwp_0}; ceded premium at the plan's {cession} quota share {cv_ceded_0}; reinsurer technical result {re_result_0} ({re_result_usd_0} at planning FX {fx}).":
         "פרמיית סיכון ברוטו בשנת הפיילוט {il_gwp_0}; פרמיה מועברת בשיעור ההעברה של התוכנית {cession} — {cv_ceded_0}; תוצאה טכנית למבטח המשנה {re_result_0} ({re_result_usd_0} בשער תכנון {fx}).",
     "The contract the reinsurer underwrites": "החוזה שמבטח המשנה מחתם",
@@ -285,9 +285,9 @@ HE: Dict[str, str] = {
     "Capital and timeline": "הון ולוח זמנים",
     "Seed {seed} on {pre} pre-money ({post} post); Series A {series_a} indicative in 2028; group EBITDA positive in {first_positive}. The reinsurer's capacity carries the book; it does not fund PHINS.":
         "סיד {seed} על שווי {pre} לפני הכסף ({post} אחרי); סבב A {series_a} אינדיקטיבי ב-2028; EBITDA קבוצתי חיובי ב-{first_positive}. הקיבולת של מבטח המשנה נושאת את הספר; היא אינה מממנת את PHINS.",
-    "12 October 2026 pre-ruling · Q4 2026 seed close and term sheets · 1 January 2027 sales begin · Q4 2027 Gate 7 · 2028 first partner market · 2031 {markets_2031} markets.":
-        "12 באוקטובר 2026 פרה-רולינג · רבעון רביעי 2026 סגירת סיד וגיליונות תנאים · 1 בינואר 2027 תחילת מכירות · רבעון רביעי 2027 שער 7 · 2028 שוק שותף ראשון · 2031 {markets_2031} שווקים.",
-    "Next steps after 8 December": "הצעדים הבאים אחרי 8 בדצמבר",
+    "12 October 2026 pre-ruling · Q4 2026 seed close and term sheets · 1 June 2027 sales begin · 31 May 2028 Gate 7 · 2028 first partner market · 2031 {markets_2031} markets.":
+        "12 באוקטובר 2026 פרה-רולינג · רבעון רביעי 2026 סגירת סיד וגיליונות תנאים · 1 ביוני 2027 תחילת מכירות · 31 במאי 2028 שער 7 · 2028 שוק שותף ראשון · 2031 {markets_2031} שווקים.",
+    "Next steps after 16 December": "הצעדים הבאים אחרי 16 בדצמבר",
     "Proposed: within two weeks, NDA, data room and a kernel walkthrough with the Appointed Actuary; within six weeks, a non-binding indication on the quota share; before Gate 5, a signed term sheet with the carrier of record named.":
         "מוצע: בתוך שבועיים — NDA, חדר נתונים וסקירת ליבה עם האקטואר הממונה; בתוך שישה שבועות — אינדיקציה לא מחייבת על ביטוח המשנה היחסי; לפני שער 5 — גיליון תנאים חתום עם שם המבטח הרושם.",
     "Nothing is bound today. No limit, ticket or price is set in this deck; every figure regenerates from {plan_version}, and the plan is not written by this meeting.":
@@ -301,7 +301,7 @@ HE: Dict[str, str] = {
     "Ceding commission": "עמלת העברה",
     "Technical result": "תוצאה טכנית",
     # Meeting strip and presentation chrome
-    "Tuesday 8 December 2026": "יום שלישי, 8 בדצמבר 2026",
+    "Wednesday 16 December 2026": "יום רביעי, 16 בדצמבר 2026",
     "Mr. Hillel Damelin": "מר הלל דמלין",
     "Regional CEO, Israel — Swiss Re": "מנכ\"ל אזורי, ישראל — Swiss Re",
     "Swiss Re": "Swiss Re",
@@ -309,17 +309,17 @@ HE: Dict[str, str] = {
         "הפיילוט בישראל ותוכנית החומש — ביטוח משנה יחסי, חלופות, צעדים הבאים",
     "Asaf Ashury, Adv. — Founder & CEO, PHINS Technologies": "עו\"ד אסף אשורי — מייסד ומנכ\"ל, PHINS Technologies",
     "Scheduled": "מתוכננת",
-    "Swiss Re Israel · 8 December 2026": "Swiss Re ישראל · 8 בדצמבר 2026",
+    "Swiss Re Israel · 16 December 2026": "Swiss Re ישראל · 16 בדצמבר 2026",
     # Factor panel
     "Reinsurance factors — a viewer scenario of the same model": "גורמי ביטוח המשנה — תרחיש צופה של אותו מודל",
     "Move a factor and every figure on the slides, the ceded line and the scenarios re-renders from the plan model under its own hash. The plan's saved factors are not written; the film is sealed to the plan, not to a scenario.":
         "הזיזו גורם — וכל נתון בשקפים, בקו המועבר ובתרחישים מופק מחדש ממודל התוכנית תחת גיבוב משלו. הגורמים השמורים של התוכנית אינם נכתבים; הסרט חתום לתוכנית, לא לתרחיש.",
     # Markdown pack
-    "PHINS × Swiss Re Israel — Meeting Deck and Film Script (8 December 2026)":
-        "PHINS × Swiss Re ישראל — מצגת הפגישה ותסריט הסרט (8 בדצמבר 2026)",
+    "PHINS × Swiss Re Israel — Meeting Deck and Film Script (16 December 2026)":
+        "PHINS × Swiss Re ישראל — מצגת הפגישה ותסריט הסרט (16 בדצמבר 2026)",
     "Internal · Confidential.": "פנימי · סודי.",
-    "The presentation for the meeting with {counterpart}, {role}, on {date}: the Israel pilot from 1 January 2027 and the five-year plan to 2031, read from the reinsurer's seat. Every figure is a default of plan identity `{plan_version}` ({canonical}; content hash `{hash}…`) and regenerates from the same model as the unified business plan. Nothing is bound by this deck; no limit, ticket or price is set. The plan is not written by this meeting.":
-        "המצגת לפגישה עם {counterpart}, {role}, {date}: הפיילוט בישראל מ-1 בינואר 2027 ותוכנית החומש עד 2031, נקראים ממושב מבטח המשנה. כל נתון הוא ברירת מחדל של זהות התוכנית `{plan_version}` ({canonical}; גיבוב תוכן `{hash}…`) ומופק מחדש מאותו מודל כמו התוכנית העסקית המאוחדת. דבר אינו מחייב במצגת זו; לא נקבעים גבול, כרטיס או מחיר. התוכנית אינה נכתבת על ידי פגישה זו.",
+    "The presentation for the meeting with {counterpart}, {role}, on {date}: the Israel pilot from 1 June 2027 and the five-year plan to 2031, read from the reinsurer's seat. Every figure is a default of plan identity `{plan_version}` ({canonical}; content hash `{hash}…`) and regenerates from the same model as the unified business plan. Nothing is bound by this deck; no limit, ticket or price is set. The plan is not written by this meeting.":
+        "המצגת לפגישה עם {counterpart}, {role}, {date}: הפיילוט בישראל מ-1 ביוני 2027 ותוכנית החומש עד 2031, נקראים ממושב מבטח המשנה. כל נתון הוא ברירת מחדל של זהות התוכנית `{plan_version}` ({canonical}; גיבוב תוכן `{hash}…`) ומופק מחדש מאותו מודל כמו התוכנית העסקית המאוחדת. דבר אינו מחייב במצגת זו; לא נקבעים גבול, כרטיס או מחיר. התוכנית אינה נכתבת על ידי פגישה זו.",
     "Meeting facts": "פרטי הפגישה",
     "Item": "פריט",
     "Detail": "פירוט",
@@ -331,13 +331,15 @@ HE: Dict[str, str] = {
     "{n} slides · one 15-second scene per paragraph · short film plays the filmed scenes in order":
         "{n} שקפים · סצנה אחת של 15 שניות לכל פסקה · הסרט הקצר מנגן את הסצנות המצולמות לפי הסדר",
     "Pack": "חבילה",
-    "`{page}` (presentation + script sheet) · pitch dashboard — Swiss Re Israel 8.12 section · Group CEO assessment (7 Nov) · unified business plan Appendix B":
-        "`{page}` (מצגת + דף תסריט) · לוח הפיץ' — מקטע Swiss Re ישראל 8.12 · הערכת מנכ\"ל הקבוצה (7 בנובמבר) · נספח ב׳ לתוכנית העסקית המאוחדת",
+    "`{page}` (presentation + script sheet) · pitch dashboard — Swiss Re Israel 16.12 section · Group CEO assessment (7 Nov) · unified business plan Appendix B":
+        "`{page}` (מצגת + דף תסריט) · לוח הפיץ' — מקטע Swiss Re ישראל 16.12 · הערכת מנכ\"ל הקבוצה (7 בנובמבר) · נספח ב׳ לתוכנית העסקית המאוחדת",
     "Status": "סטטוס",
     "The ceded line the reinsurer sees — Israel anchor book, default factors":
         "הקו המועבר שמבטח המשנה רואה — ספר העוגן בישראל, גורמי ברירת מחדל",
     "Quota share {cession} · expected claims {loss_ratio} · ceding commission {ceding_commission}. Technical result = ceded premium − ceded claims − ceding commission = {margin} of ceded premium; break-even claims ratio {breakeven}.":
         "ביטוח משנה יחסי {cession} · תביעות צפויות {loss_ratio} · עמלת העברה {ceding_commission}. תוצאה טכנית = פרמיה מועברת − תביעות מועברות − עמלת העברה = {margin} מהפרמיה המועברת; יחס תביעות לנקודת איזון {breakeven}.",
+    "A year in this table is a plan year: 2027 is 1 June 2027 to 31 May 2028, and each later plan year starts on 1 June.":
+        "שנה בטבלה זו היא שנת תוכנית: 2027 היא מ-1 ביוני 2027 עד 31 במאי 2028, וכל שנת תוכנית מאוחרת יותר מתחילה ב-1 ביוני.",
     "Year": "שנה",
     "Risk GWP": "פרמיית סיכון ברוטו",
     "Result (USD, planning FX)": "תוצאה (דולר, שער תכנון)",
@@ -878,7 +880,7 @@ def presentation_of(
     adjusted = dict((scenario or {}).get("adjusted") or {})
     return {
         "deck": DECK_ID,
-        "part": speak("Swiss Re Israel · 8 December 2026"),
+        "part": speak("Swiss Re Israel · 16 December 2026"),
         "lang": language,
         "page_path": page_path_for_lang(language),
         "meeting": meeting_facts(language),
@@ -944,12 +946,12 @@ def _render_markdown(plan: Mapping[str, Any], scenes: Optional[Sequence[Mapping[
     page = page_path_for_lang(language)
 
     out: List[str] = []
-    out.append("# " + _T("PHINS × Swiss Re Israel — Meeting Deck and Film Script (8 December 2026)"))
+    out.append("# " + _T("PHINS × Swiss Re Israel — Meeting Deck and Film Script (16 December 2026)"))
     out.append("")
     out.append(
         "> **" + _T("Internal · Confidential.") + "** " + _T(
             "The presentation for the meeting with {counterpart}, {role}, on {date}: the Israel pilot from "
-            "1 January 2027 and the five-year plan to 2031, read from the reinsurer's seat. Every figure is a "
+            "1 June 2027 and the five-year plan to 2031, read from the reinsurer's seat. Every figure is a "
             "default of plan identity `{plan_version}` ({canonical}; content hash `{hash}…`) and regenerates from "
             "the same model as the unified business plan. Nothing is bound by this deck; no limit, ticket or price "
             "is set. The plan is not written by this meeting."
@@ -969,7 +971,7 @@ def _render_markdown(plan: Mapping[str, Any], scenes: Optional[Sequence[Mapping[
             [_T("PHINS"), meeting["phins_side"]],
             [_T("Subject"), meeting["subject"]],
             [_T("Format"), _T("{n} slides · one 15-second scene per paragraph · short film plays the filmed scenes in order").format(n=len(slide_specs(language)))],
-            [_T("Pack"), _T("`{page}` (presentation + script sheet) · pitch dashboard — Swiss Re Israel 8.12 section · Group CEO assessment (7 Nov) · unified business plan Appendix B").format(page=page)],
+            [_T("Pack"), _T("`{page}` (presentation + script sheet) · pitch dashboard — Swiss Re Israel 16.12 section · Group CEO assessment (7 Nov) · unified business plan Appendix B").format(page=page)],
             [_T("Status"), meeting["status"]],
         ],
     ))
@@ -1001,6 +1003,8 @@ def _render_markdown(plan: Mapping[str, Any], scenes: Optional[Sequence[Mapping[
          _T("Technical result"), _T("Result (USD, planning FX)")],
         rows,
     ))
+    out.append("")
+    out.append(_T("A year in this table is a plan year: 2027 is 1 June 2027 to 31 May 2028, and each later plan year starts on 1 June."))
     out.append("")
     out.append("## " + _T("Quota-share options for the pilot — scenarios of the same model"))
     out.append("")

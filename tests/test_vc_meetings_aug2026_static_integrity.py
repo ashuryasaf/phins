@@ -138,7 +138,7 @@ def test_diary_seeds_aug_vc_meetings():
     assert "fintl-vc-meeting-6aug-brief.pdf" in pd
     assert "grove-vc-meeting-19aug-brief.pdf" in pd
     # v11 is the live diary key (Oct–Dec 2026 meetings). v10 rows carry forward; v9 and v8 remain fallback reads.
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v11"' in pd
+    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in pd
     assert "phins.il.meeting.diary.v8" in pd
 
 
