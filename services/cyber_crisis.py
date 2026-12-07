@@ -129,6 +129,44 @@ def fingerprint_records(named: Mapping[str, Any]) -> Dict[str, Any]:
     return report
 
 
+def operation_findings(operations: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Notes for the cyber desk's operations strip.
+
+    A ledger file that is not on a volume still has a database copy in
+    normal production, so that case adds no score. A missing copy does.
+    A failed video job is reported and does not move the crisis score:
+    autopilot must not recommend Drop all because a film failed.
+    """
+    findings = []
+    points = 0
+    ops = operations if isinstance(operations, Mapping) else {}
+    persistence = ops.get("persistence") if isinstance(ops.get("persistence"), Mapping) else {}
+    if persistence:
+        on_volume = persistence.get("file_on_volume") is True
+        copy_state = str(persistence.get("database_copy") or "")
+        if not on_volume and copy_state == "ok":
+            findings.append(
+                "Ledger file is not on a mounted volume. The database copy is intact, "
+                "so a redeploy can restore it."
+            )
+        elif not on_volume:
+            points += 10
+            findings.append(
+                "Ledger file is not on a mounted volume and the database copy is not ok."
+            )
+    media = ops.get("media") if isinstance(ops.get("media"), Mapping) else {}
+    try:
+        failed = int(media.get("failed_jobs") or 0)
+    except (TypeError, ValueError):
+        failed = 0
+    if failed > 0:
+        note = f"{failed} video generation job(s) failed."
+        if media.get("callback_configured") is False:
+            note += " The media callback URL is not configured, so completion stays on polling."
+        findings.append(note)
+    return {"findings": findings, "points": points}
+
+
 def autopilot_cadence_seconds() -> float:
     raw = (os.environ.get("PHINS_CYBER_AUTOPILOT_CADENCE_SECONDS") or "").strip()
     if not raw:

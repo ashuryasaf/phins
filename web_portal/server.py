@@ -9572,6 +9572,25 @@ def _enforce_durable_ledger_at_serve() -> None:
         raise SystemExit(1)
 
 
+def runtime_service_flags() -> Dict[str, bool]:
+    """Whether each platform service module loaded.
+
+    ``dir()`` with no argument is the local names of the caller. The status
+    route used that, so every flag was reported off while the process was
+    serving a connected database.
+    """
+    names = {
+        'database': 'database_enabled',
+        'portfolio': 'portfolio_enabled',
+        'algo_trading': 'algo_trading_enabled',
+        'unified_balance': 'unified_balance_enabled',
+        'savings_pipeline': 'savings_pipeline_enabled',
+        'marketplace': 'marketplace_enabled',
+    }
+    module_names = globals()
+    return {label: bool(module_names.get(name)) for label, name in names.items()}
+
+
 def persistence_file_on_volume() -> bool:
     """Whether the snapshot file survives a redeploy.
 
@@ -9743,6 +9762,65 @@ def _persistence_health() -> Dict[str, Any]:
         }
     except Exception:
         return {'enabled': PERSISTENCE_ENABLED}
+
+
+def _operations_snapshot() -> Dict[str, Any]:
+    """Read-only operations strip for the cyber desk. Writes nothing."""
+    media: Dict[str, Any] = {}
+    try:
+        raw = media_pipeline_health(include_live_check=False)
+        jobs = raw.get('jobs_by_status') if isinstance(raw.get('jobs_by_status'), dict) else {}
+        failed = jobs.get('failed') or 0
+        try:
+            failed = int(failed)
+        except (TypeError, ValueError):
+            failed = 0
+        media = {
+            'any_connected': bool(raw.get('any_connected')),
+            'providers_enabled': raw.get('providers_enabled') if isinstance(raw.get('providers_enabled'), dict) else {},
+            'failed_jobs': failed,
+            'in_flight': int(raw.get('in_flight') or 0),
+            'callback_configured': bool(raw.get('media_callback_base_url_configured')),
+            'completion_mode': str(raw.get('default_completion_mode') or ''),
+        }
+    except Exception:
+        media = {
+            'any_connected': False,
+            'failed_jobs': 0,
+            'callback_configured': False,
+            'readable': False,
+        }
+    connectors: Dict[str, Any] = {}
+    try:
+        live = get_real_time_status()
+        for group, flags in live.items():
+            if group == 'persistence' or not isinstance(flags, dict):
+                continue
+            connectors[str(group)] = {str(name): bool(value) for name, value in flags.items()}
+    except Exception:
+        connectors = {}
+    document_async = False
+    agent_async = False
+    try:
+        from services.document_processing_service import async_processing_enabled
+        document_async = bool(async_processing_enabled())
+    except Exception:
+        document_async = False
+    try:
+        from services.agent_job_queue import agent_async_enabled
+        agent_async = bool(agent_async_enabled())
+    except Exception:
+        agent_async = False
+    return {
+        'persistence': _persistence_health(),
+        'services': runtime_service_flags(),
+        'connectors': connectors,
+        'media': media,
+        'jobs': {
+            'document_async': document_async,
+            'agent_async': agent_async,
+        },
+    }
 
 
 def _offer_ledger_snapshot_to_db(snapshot, *, periodic: bool, force: bool) -> None:
@@ -21715,6 +21793,7 @@ def _generate_security_ai_report(
     app_stats: dict,
     quarantine_data: list,
     books: dict | None = None,
+    operations: dict | None = None,
 ) -> dict:
     """Generate an AI-style security posture report from current telemetry."""
     findings: list = []
@@ -21836,6 +21915,14 @@ def _generate_security_ai_report(
             money_down = sum(
                 1 for state in (folded.get('stages') or {}).values() if state == 'down'
             )
+
+    try:
+        from services.cyber_crisis import operation_findings
+        ops_notes = operation_findings(operations)
+    except Exception:
+        ops_notes = {'findings': [], 'points': 0}
+    findings.extend(ops_notes.get('findings') or [])
+    risk_score += int(ops_notes.get('points') or 0)
 
     # Determine overall risk level
     if risk_score >= 60:
@@ -22000,8 +22087,15 @@ def _cyber_pipeline_telemetry() -> Dict[str, Any]:
         'billing': _len(BILLING),
     }
     try:
-        from services.cyber_books_posture import collect_books_posture
-        payload['books'] = collect_books_posture(
+        from services.cyber_books_posture import fresh_books_posture
+        from services.cyber_crisis import autopilot_cadence_seconds
+        # Tests always re-read. Production holds a readable posture for one
+        # cadence so a 30s dashboard refresh does not walk the books again.
+        max_age = 0.0
+        if str(os.environ.get('PHINS_TEST_MODE', '')).lower() not in ('1', 'true', 'yes', 'y'):
+            max_age = autopilot_cadence_seconds()
+        payload['books'] = fresh_books_posture(
+            max_age,
             policies=POLICIES,
             ledger=platform_event_ledger,
         )
@@ -28767,10 +28861,21 @@ For claims or questions, please contact:
                         'readable': False,
                     }
                 try:
+                    operations = _operations_snapshot()
+                except Exception:
+                    operations = {
+                        'persistence': {'enabled': PERSISTENCE_ENABLED, 'file_on_volume': False},
+                        'services': {},
+                        'connectors': {},
+                        'media': {'readable': False},
+                        'jobs': {},
+                    }
+                try:
                     ai_report = _generate_security_ai_report(
                         threat_intel, fw_status, ids_summary_data, ids_alerts_data,
                         login_activity, app_stats, quarantine_data,
                         books=books_posture,
+                        operations=operations,
                     )
                 except Exception:
                     ai_report = {
@@ -28810,6 +28915,7 @@ For claims or questions, please contact:
                     'crisis': crisis_status,
                     'autopilot': autopilot_status,
                     'books_posture': books_posture,
+                    'operations': operations,
                     'system': {
                         'firewall_enabled': _firewall_enabled,
                         'file_scanner_enabled': _file_scanner_enabled,
@@ -28832,6 +28938,7 @@ For claims or questions, please contact:
 
         # System status endpoint - shows real-time connection status
         if path == '/api/system/status':
+            persistence = _persistence_health()
             self._set_json_headers()
             self.wfile.write(json.dumps({
                 'status': 'healthy',
@@ -28849,16 +28956,11 @@ For claims or questions, please contact:
                 'persistence': {
                     'enabled': PERSISTENCE_ENABLED,
                     'file_path': LEDGER_PERSISTENCE_FILE,
-                    'file_exists': os.path.exists(LEDGER_PERSISTENCE_FILE) if PERSISTENCE_ENABLED else False
+                    'file_exists': os.path.exists(LEDGER_PERSISTENCE_FILE) if PERSISTENCE_ENABLED else False,
+                    'file_on_volume': bool(persistence.get('file_on_volume')),
+                    'database_copy': persistence.get('database_copy', 'unavailable'),
                 },
-                'services': {
-                    'database': database_enabled if 'database_enabled' in dir() else False,
-                    'portfolio': portfolio_enabled if 'portfolio_enabled' in dir() else False,
-                    'algo_trading': algo_trading_enabled if 'algo_trading_enabled' in dir() else False,
-                    'unified_balance': unified_balance_enabled if 'unified_balance_enabled' in dir() else False,
-                    'savings_pipeline': savings_pipeline_enabled if 'savings_pipeline_enabled' in dir() else False,
-                    'marketplace': marketplace_enabled if 'marketplace_enabled' in dir() else False
-                }
+                'services': runtime_service_flags(),
             }, default=str).encode('utf-8'))
             return
         

@@ -14,6 +14,7 @@ session.
 from __future__ import annotations
 
 import threading
+import time
 from datetime import date
 from typing import Any, Callable, Dict, Mapping, Optional
 
@@ -42,6 +43,7 @@ _IN_FORCE = frozenset({"active", "in_force", "issued", "approved"})
 
 _LOCK = threading.Lock()
 _LAST: Dict[str, Any] = {}
+_READ_MONO = 0.0
 
 _LABELS = {
     "money_gate": "Money Gate (critical books checks)",
@@ -147,9 +149,34 @@ def last_books_posture() -> Dict[str, Any]:
 
 
 def _remember(posture: Mapping[str, Any]) -> None:
+    global _READ_MONO
     with _LOCK:
         _LAST.clear()
         _LAST.update(posture)
+        _READ_MONO = time.monotonic()
+
+
+def fresh_books_posture(max_age_seconds: float, **kwargs: Any) -> Dict[str, Any]:
+    """Reuse a readable posture for ``max_age_seconds``.
+
+    The autopilot cadence already holds an unchanged assessment. Re-walking
+    Money Gate, trust, kernel pins, and the ledger chain on every dashboard
+    refresh does that work twice. An unreadable posture is not reused, so
+    the next pass retries the readers. ``max_age_seconds`` of 0 always reads.
+    """
+    try:
+        age_limit = max(0.0, float(max_age_seconds))
+    except (TypeError, ValueError):
+        age_limit = 0.0
+    now = time.monotonic()
+    with _LOCK:
+        if (
+            age_limit > 0
+            and _LAST.get("readable") is True
+            and (now - _READ_MONO) <= age_limit
+        ):
+            return dict(_LAST)
+    return collect_books_posture(**kwargs)
 
 
 def _money_note(verdict: Mapping[str, Any]) -> Dict[str, str]:

@@ -326,6 +326,7 @@
     }
 
     .protection-active { color: #6fe0b8; }
+    .protection-watch { color: #ffbe76; }
     .protection-inactive { color: #ff9e8a; }
 
     .kpi-grid.dashboard-stats.phins-spectrum-stats {
@@ -850,6 +851,7 @@
       <a href="#ai-report" class="active">AI Report</a>
       <a href="#threats">Threats</a>
       <a href="#logins">Logins</a>
+      <a href="#operations">Operations</a>
       <a href="#autopilot">Autopilot</a>
       <a href="#applications">Applications</a>
       <a href="#suppliers">Suppliers</a>
@@ -907,6 +909,16 @@
     <div class="kpi-card kpi-cyan"><div class="kpi-label">Active Sessions</div><div class="kpi-value" id="kpi-sessions">0</div><div class="kpi-sub">Currently online</div></div>
     <div class="kpi-card kpi-green"><div class="kpi-label">Applications</div><div class="kpi-value" id="kpi-apps">0</div><div class="kpi-sub">Underwriting queue</div></div>
     <div class="kpi-card kpi-blue"><div class="kpi-label">Suppliers</div><div class="kpi-value" id="kpi-suppliers">0</div><div class="kpi-sub">Registered</div></div>
+  </div>
+
+  <div class="panel panel-full" id="operations" style="margin-bottom:24px">
+    <div class="panel-header">
+      <div class="panel-title">Operations</div>
+    </div>
+    <div class="panel-body">
+      <div id="operations-status" class="pipeline-row"></div>
+      <div id="operations-notes"></div>
+    </div>
   </div>
 
   <div class="panel panel-full" id="unauthorized" style="margin-bottom:24px">
@@ -1120,12 +1132,20 @@ function severityClass(severity) {
 
 function chipForStatus(status) {
   if (!status || status === 'None') return '<span class="status-chip chip-info">unknown</span>';
-  const str = String(status);
-  const s = str.toLowerCase();
+  const str = esc(status);
+  const s = safeStr(status).toLowerCase();
   if (['approved', 'active', 'verified'].includes(s)) return `<span class="status-chip chip-active">${str}</span>`;
   if (['blocked', 'rejected', 'denied'].includes(s)) return `<span class="status-chip chip-blocked">${str}</span>`;
   if (['pending', 'under_review', 'review'].includes(s)) return `<span class="status-chip chip-pending">${str}</span>`;
   return `<span class="status-chip chip-info">${str}</span>`;
+}
+
+function protectionTone(label) {
+  const text = safeStr(label);
+  if (/\bINACTIVE\b/.test(text) || /\bOFF\b/.test(text)) return 'down';
+  if (/\bWATCH\b/.test(text)) return 'watch';
+  if (/\bACTIVE\b/.test(text) || /\bREADY\b/.test(text)) return 'up';
+  return 'watch';
 }
 
 async function loadDashboard() {
@@ -1197,7 +1217,7 @@ function renderDashboard(data) {
 
   const findingsEl = document.getElementById('ai-findings');
   findingsEl.innerHTML = (ai.findings || []).map(f =>
-    `<div class="ai-finding">${f}</div>`
+    `<div class="ai-finding">${esc(f)}</div>`
   ).join('');
 
   const recs = ai.recommendations || [];
@@ -1205,7 +1225,7 @@ function renderDashboard(data) {
   if (recs.length) {
     recsEl.style.display = 'block';
     document.getElementById('ai-rec-list').innerHTML = recs.map(r =>
-      `<div class="ai-rec">${r}</div>`
+      `<div class="ai-rec">${esc(r)}</div>`
     ).join('');
   } else {
     recsEl.style.display = 'none';
@@ -1213,8 +1233,9 @@ function renderDashboard(data) {
 
   const protGrid = document.getElementById('protections-grid');
   protGrid.innerHTML = (ai.protections_active || []).map(p => {
-    const active = p.includes('ACTIVE');
-    return `<div class="protection-item ${active ? 'protection-active' : 'protection-inactive'}">${active ? '' : ''} ${p}</div>`;
+    const tone = protectionTone(p);
+    const klass = tone === 'up' ? 'protection-active' : (tone === 'down' ? 'protection-inactive' : 'protection-watch');
+    return `<div class="protection-item ${klass}">${esc(p)}</div>`;
   }).join('');
 
   // KPIs
@@ -1268,9 +1289,64 @@ function renderDashboard(data) {
   document.getElementById('events-count-badge').textContent = events.length;
   renderEvents(events);
   renderUnauthorized(safeObj(data.unauthorized_use));
+  renderOperations(safeObj(data.operations));
 
   document.getElementById('last-updated').textContent =
     `Last updated: ${new Date().toLocaleTimeString('en-GB')} | Next refresh in ${document.getElementById('refresh-interval').value}s`;
+}
+
+function opsChip(name, state) {
+  const kind = ['up', 'watch', 'down'].includes(state) ? state : 'watch';
+  return `<span class="pipeline-chip ${kind}">${esc(name)} ${esc(kind)}</span>`;
+}
+
+function renderOperations(ops) {
+  const el = document.getElementById('operations-status');
+  const notes = document.getElementById('operations-notes');
+  if (!el || !notes) return;
+  const data = safeObj(ops);
+  const chips = [];
+  const persistence = safeObj(data.persistence);
+  const media = safeObj(data.media);
+  if (Object.keys(persistence).length) {
+    const onVolume = persistence.file_on_volume === true;
+    const copy = safeStr(persistence.database_copy);
+    let volumeState = 'up';
+    if (!onVolume && copy !== 'ok') volumeState = 'down';
+    else if (!onVolume) volumeState = 'watch';
+    chips.push(opsChip('ledger volume', volumeState));
+    chips.push(opsChip('database copy', copy === 'ok' ? 'up' : (copy ? 'down' : 'watch')));
+  }
+  Object.entries(safeObj(data.services)).forEach(([name, on]) => {
+    chips.push(opsChip(name.replace(/_/g, ' '), on ? 'up' : 'down'));
+  });
+  Object.entries(safeObj(data.connectors)).forEach(([group, flags]) => {
+    Object.entries(safeObj(flags)).forEach(([name, on]) => {
+      chips.push(opsChip(group + ' ' + name.replace(/_/g, ' '), on ? 'up' : 'watch'));
+    });
+  });
+  if (Object.keys(media).length) {
+    chips.push(opsChip('video providers', media.any_connected ? 'up' : 'down'));
+    const failed = safeNum(media.failed_jobs);
+    chips.push(opsChip(failed ? failed + ' failed video jobs' : 'video jobs', failed ? 'watch' : 'up'));
+    chips.push(opsChip('media callback', media.callback_configured ? 'up' : 'watch'));
+  }
+  const jobs = safeObj(data.jobs);
+  if (Object.keys(jobs).length) {
+    chips.push(opsChip('document async', jobs.document_async ? 'up' : 'watch'));
+    chips.push(opsChip('agent async', jobs.agent_async ? 'up' : 'watch'));
+  }
+  el.innerHTML = chips.join('') || '<span class="pipeline-chip">operations unread</span>';
+  const lines = [];
+  if (persistence.file_on_volume === false && safeStr(persistence.database_copy) === 'ok') {
+    lines.push('The ledger file is not on a mounted volume. The database copy is intact.');
+  } else if (persistence.file_on_volume === false) {
+    lines.push('The ledger file is not on a mounted volume and the database copy is not ok.');
+  }
+  if (safeNum(media.failed_jobs) > 0) {
+    lines.push(safeNum(media.failed_jobs) + ' video generation job(s) failed.');
+  }
+  notes.innerHTML = lines.map(line => `<div class="ai-finding">${esc(line)}</div>`).join('');
 }
 
 function renderUnauthorized(report) {
@@ -1362,13 +1438,14 @@ function renderThreatLog(attempts) {
   el.innerHTML = attempts.slice(-15).reverse().map(a => {
     const item = safeObj(a);
     const details = safeObj(item.details);
+    const where = details.endpoint || details.field;
     return `
     <div class="log-entry log-warning">
       <div class="log-header">
-        <span class="log-type">${safeStr(item.reason) || 'Unknown'}</span>
-        <span class="log-time">${formatTime(item.timestamp)}</span>
+        <span class="log-type">${esc(item.reason) || 'Unknown'}</span>
+        <span class="log-time">${esc(formatTime(item.timestamp))}</span>
       </div>
-      <div class="log-detail">IP: <span class="log-ip">${safeStr(item.ip) || '—'}</span>${details.endpoint || details.field ? ' | ' + safeStr(details.endpoint || details.field) : ''}</div>
+      <div class="log-detail">IP: <span class="log-ip">${esc(item.ip) || '—'}</span>${where ? ' | ' + esc(where) : ''}</div>
     </div>`;
   }).join('');
 }
@@ -1379,20 +1456,23 @@ function renderLoginActivity(login, data) {
 
   const sessions = data.sessions || [];
   sessions.forEach(s => {
+    const row = safeObj(s);
     entries.push({
       type: 'session_active',
-      text: `Active session: <strong>${s.username}</strong> (${s.role})`,
-      time: s.expires,
+      text: `Active session: <strong>${esc(row.username)}</strong> (${esc(row.role)})`,
+      time: row.expires,
       cls: 'log-success'
     });
   });
 
   Object.entries(login.failed_logins || {}).forEach(([ip, info]) => {
+    const row = safeObj(info);
+    const locked = row.locked ? ' <strong style="color:var(--cyber-red)">[LOCKED]</strong>' : '';
     entries.push({
       type: 'failed_login',
-      text: `Failed attempts: <span class="log-ip">${ip}</span> — ${info.count} attempt(s)${info.locked ? ' <strong style="color:var(--cyber-red)">[LOCKED]</strong>' : ''}`,
+      text: `Failed attempts: <span class="log-ip">${esc(ip)}</span> — ${esc(row.count)} attempt(s)${locked}`,
       time: null,
-      cls: info.locked ? 'log-critical' : 'log-warning'
+      cls: row.locked ? 'log-critical' : 'log-warning'
     });
   });
 
@@ -1586,15 +1666,17 @@ function renderApplications(apps) {
   document.getElementById('applications-table').innerHTML = `
     <table class="cyber-table">
       <thead><tr><th>ID</th><th>Customer</th><th>Type</th><th>Status</th><th>Submitted</th></tr></thead>
-      <tbody>${apps.map(a => `
+      <tbody>${apps.map(a => {
+        const row = safeObj(a);
+        return `
         <tr>
-          <td style="font-family:'Space Grotesk';font-size:0.75rem">${a.id}</td>
-          <td>${a.customer_id}</td>
-          <td>${a.type || '—'}</td>
-          <td>${chipForStatus(a.status)}</td>
-          <td style="font-size:0.75rem;color:var(--cyber-muted)">${formatDateTime(a.submitted_at)}</td>
-        </tr>
-      `).join('')}</tbody>
+          <td style="font-family:'Space Grotesk';font-size:0.75rem">${esc(row.id)}</td>
+          <td>${esc(row.customer_id)}</td>
+          <td>${esc(row.type) || '—'}</td>
+          <td>${chipForStatus(row.status)}</td>
+          <td style="font-size:0.75rem;color:var(--cyber-muted)">${esc(formatDateTime(row.submitted_at))}</td>
+        </tr>`;
+      }).join('')}</tbody>
     </table>`;
 }
 
@@ -1606,14 +1688,16 @@ function renderSuppliers(suppliers) {
   document.getElementById('suppliers-table').innerHTML = `
     <table class="cyber-table">
       <thead><tr><th>ID</th><th>Name</th><th>Status</th><th>Registered</th></tr></thead>
-      <tbody>${suppliers.map(s => `
+      <tbody>${suppliers.map(s => {
+        const row = safeObj(s);
+        return `
         <tr>
-          <td style="font-family:'Space Grotesk';font-size:0.75rem">${s.id}</td>
-          <td>${s.name || '—'}</td>
-          <td>${chipForStatus(s.status)}</td>
-          <td style="font-size:0.75rem;color:var(--cyber-muted)">${formatDateTime(s.registered_at)}</td>
-        </tr>
-      `).join('')}</tbody>
+          <td style="font-family:'Space Grotesk';font-size:0.75rem">${esc(row.id)}</td>
+          <td>${esc(row.name) || '—'}</td>
+          <td>${chipForStatus(row.status)}</td>
+          <td style="font-size:0.75rem;color:var(--cyber-muted)">${esc(formatDateTime(row.registered_at))}</td>
+        </tr>`;
+      }).join('')}</tbody>
     </table>`;
 }
 
@@ -1634,10 +1718,10 @@ function renderFirewall(fw, system) {
       <div class="log-entry log-info">
         <div class="log-type">Configuration</div>
         <div class="log-detail">
-          Block threshold: <strong>${config.threshold || '—'}</strong><br>
-          Score decay: <strong>${config.decay_seconds || '—'}s</strong><br>
-          Block duration: <strong>${Math.round((config.block_duration || 0) / 3600)}h</strong><br>
-          Burst max: <strong class="burst-figure">${config.burst_max || '—'} / ${config.burst_window || '—'}s</strong>
+          Block threshold: <strong>${esc(config.threshold) || '—'}</strong><br>
+          Score decay: <strong>${esc(config.decay_seconds) || '—'}s</strong><br>
+          Block duration: <strong>${esc(Math.round((config.block_duration || 0) / 3600))}h</strong><br>
+          Burst max: <strong class="burst-figure">${esc(config.burst_max) || '—'} / ${esc(config.burst_window) || '—'}s</strong>
         </div>
       </div>
       <div class="log-entry ${autoBlocked > 0 ? 'log-warning' : 'log-success'}">
@@ -1651,8 +1735,8 @@ function renderFirewall(fw, system) {
         <thead><tr><th>IP</th><th>Score</th><th>Status</th></tr></thead>
         <tbody>${topScores.map(([ip, score]) => `
           <tr>
-            <td class="log-ip">${ip}</td>
-            <td style="font-family:'Space Grotesk';font-weight:700;color:${score > 50 ? 'var(--cyber-red)' : score > 20 ? 'var(--cyber-orange)' : 'var(--cyber-green)'}">${score}</td>
+            <td class="log-ip">${esc(ip)}</td>
+            <td style="font-family:'Space Grotesk';font-weight:700;color:${score > 50 ? 'var(--cyber-red)' : score > 20 ? 'var(--cyber-orange)' : 'var(--cyber-green)'}">${esc(score)}</td>
             <td>${score >= (config.threshold || 100) ? '<span class="status-chip chip-blocked">BLOCKED</span>' : '<span class="status-chip chip-active">MONITORED</span>'}</td>
           </tr>
         `).join('')}</tbody>
@@ -1675,9 +1759,9 @@ function renderBlockedIPs(blocked) {
         const item = safeObj(info);
         return `
         <tr>
-          <td class="log-ip">${safeStr(ip)}</td>
-          <td style="font-size:0.75rem">${safeStr(item.reason) || '—'}</td>
-          <td style="font-size:0.73rem;color:var(--cyber-muted)">${formatDateTime(item.blocked_at)}</td>
+          <td class="log-ip">${esc(ip)}</td>
+          <td style="font-size:0.75rem">${esc(item.reason) || '—'}</td>
+          <td style="font-size:0.73rem;color:var(--cyber-muted)">${esc(formatDateTime(item.blocked_at))}</td>
           <td>${item.permanent ? '<span class="status-chip chip-blocked">PERMANENT</span>' : '<span class="status-chip chip-warning">TEMPORARY</span>'}</td>
         </tr>`;
       }).join('')}</tbody>
@@ -1697,12 +1781,12 @@ function renderAlerts(alerts) {
     return `
     <div class="alert-card alert-${sev === 'critical' ? 'critical' : 'warning'}">
       <div class="alert-header">
-        <span class="alert-rule">${sev === 'critical' ? '' : ''} ${rule}</span>
-        <span class="alert-time">${formatDateTime(al.created_at)}</span>
+        <span class="alert-rule">${esc(rule)}</span>
+        <span class="alert-time">${esc(formatDateTime(al.created_at))}</span>
       </div>
-      <div class="alert-message">${safeStr(al.message)}</div>
-      <div style="margin-top:4px;font-size:0.73rem;color:var(--cyber-muted)">Source: <span class="log-ip">${safeStr(al.source_ip)}</span> | ID: ${safeStr(al.alert_id)}</div>
-      ${!al.acknowledged ? `<button class="alert-ack-btn" onclick="acknowledgeAlert('${safeStr(al.alert_id)}')">Acknowledge</button>` : '<span style="font-size:0.72rem;color:var(--cyber-green);margin-top:6px;display:inline-block"> Acknowledged</span>'}
+      <div class="alert-message">${esc(al.message)}</div>
+      <div style="margin-top:4px;font-size:0.73rem;color:var(--cyber-muted)">Source: <span class="log-ip">${esc(al.source_ip)}</span> | ID: ${esc(al.alert_id)}</div>
+      ${!al.acknowledged ? `<button type="button" class="alert-ack-btn" data-alert-id="${esc(al.alert_id)}">Acknowledge</button>` : '<span style="font-size:0.72rem;color:var(--cyber-green);margin-top:6px;display:inline-block"> Acknowledged</span>'}
     </div>`;
   }).join('');
 }
@@ -1716,14 +1800,16 @@ function renderSessions(sessions) {
   el.innerHTML = `
     <table class="cyber-table">
       <thead><tr><th>Session</th><th>User</th><th>Role</th><th>Expires</th></tr></thead>
-      <tbody>${sessions.map(s => `
+      <tbody>${sessions.map(s => {
+        const row = safeObj(s);
+        return `
         <tr>
-          <td style="font-family:'Space Grotesk';font-size:0.73rem;color:var(--cyber-muted)">${s.session_id}</td>
-          <td><strong>${s.username}</strong></td>
-          <td>${chipForStatus(s.role)}</td>
-          <td style="font-size:0.73rem;color:var(--cyber-muted)">${formatDateTime(s.expires)}</td>
-        </tr>
-      `).join('')}</tbody>
+          <td style="font-family:'Space Grotesk';font-size:0.73rem;color:var(--cyber-muted)">${esc(row.session_id)}</td>
+          <td><strong>${esc(row.username)}</strong></td>
+          <td>${chipForStatus(row.role)}</td>
+          <td style="font-size:0.73rem;color:var(--cyber-muted)">${esc(formatDateTime(row.expires))}</td>
+        </tr>`;
+      }).join('')}</tbody>
     </table>`;
 }
 
@@ -1738,14 +1824,14 @@ function renderQuarantine(quarantine) {
     return `
     <div class="log-entry log-critical">
       <div class="log-header">
-        <span class="log-type">${safeStr(item.filename) || 'unknown'}</span>
-        <span class="log-time">${formatTime(item.timestamp)}</span>
+        <span class="log-type">${esc(item.filename) || 'unknown'}</span>
+        <span class="log-time">${esc(formatTime(item.timestamp))}</span>
       </div>
       <div class="log-detail">
-        Reason: ${safeStr(item.reason) || '—'}<br>
-        IP: <span class="log-ip">${safeStr(item.client_ip) || '—'}</span> |
-        Size: ${item.size ? Math.round(safeNum(item.size) / 1024) + ' KB' : '—'} |
-        Hash: <span style="font-family:'Space Grotesk'">${safeStr(item.hash) || '—'}</span>
+        Reason: ${esc(item.reason) || '—'}<br>
+        IP: <span class="log-ip">${esc(item.client_ip) || '—'}</span> |
+        Size: ${item.size ? esc(Math.round(safeNum(item.size) / 1024)) + ' KB' : '—'} |
+        Hash: <span style="font-family:'Space Grotesk'">${esc(item.hash) || '—'}</span>
       </div>
     </div>`;
   }).join('');
@@ -1767,13 +1853,13 @@ function renderEvents(events) {
     return `
     <div class="log-entry ${severityClass(ev.severity)}">
       <div class="log-header">
-        <span class="log-type">${safeStr(ev.event_type).replace(/_/g, ' ') || 'event'}</span>
-        <span class="log-time">${formatTime(ev.timestamp)}</span>
+        <span class="log-type">${esc(safeStr(ev.event_type).replace(/_/g, ' ')) || 'event'}</span>
+        <span class="log-time">${esc(formatTime(ev.timestamp))}</span>
       </div>
       <div class="log-detail">
-        IP: <span class="log-ip">${safeStr(ev.client_ip) || '—'}</span>
-        ${ev.session_id ? ' | Session: ' + safeStr(ev.session_id) : ''}
-        ${detailStr ? ' | ' + detailStr : ''}
+        IP: <span class="log-ip">${esc(ev.client_ip) || '—'}</span>
+        ${ev.session_id ? ' | Session: ' + esc(ev.session_id) : ''}
+        ${detailStr ? ' | ' + esc(detailStr) : ''}
       </div>
     </div>`;
   }).join('');
@@ -1822,6 +1908,11 @@ document.getElementById('autopilot-on').addEventListener('click', () => setAutop
 document.getElementById('autopilot-off').addEventListener('click', () => setAutopilotMode('off'));
 document.getElementById('autopilot-reseal').addEventListener('click', () => resealAutopilot('autopilot'));
 document.getElementById('journal-reseal').addEventListener('click', () => resealAutopilot('journal'));
+document.getElementById('alerts-list').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-alert-id]');
+  if (!button) return;
+  acknowledgeAlert(button.getAttribute('data-alert-id'));
+});
 
 // Initial load
 loadDashboard();

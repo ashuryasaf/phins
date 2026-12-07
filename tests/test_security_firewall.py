@@ -770,6 +770,10 @@ class TestCyberSecurityDashboardAPI:
         posture = data["books_posture"]
         assert "stages" in posture
         assert "money_gate" in posture["stages"]
+        assert "operations" in data
+        assert "persistence" in data["operations"]
+        assert "services" in data["operations"]
+        assert "media" in data["operations"]
 
     def test_ai_report_structure(self):
         import urllib.request
@@ -812,6 +816,23 @@ class TestCyberSecurityDashboardAPI:
         assert "file_scanner_enabled" in system
         assert "ids_enabled" in system
         assert "request_sanitizer_enabled" in system
+
+    def test_system_status_reports_loaded_services(self):
+        import json
+        import urllib.request
+
+        import web_portal.server as portal
+
+        with urllib.request.urlopen(f"{self.BASE}/api/system/status") as resp:
+            body = json.loads(resp.read())
+
+        services = body["services"]
+        assert services["database"] is bool(portal.database_enabled)
+        assert services["marketplace"] is bool(portal.marketplace_enabled)
+        assert services["portfolio"] is bool(portal.portfolio_enabled)
+        assert services["unified_balance"] is bool(portal.unified_balance_enabled)
+        assert "file_on_volume" in body["persistence"]
+        assert "database_copy" in body["persistence"]
 
     def test_acknowledge_endpoint(self):
         import urllib.request
