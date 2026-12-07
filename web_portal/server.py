@@ -9782,6 +9782,7 @@ def _operations_snapshot() -> Dict[str, Any]:
             'in_flight': int(raw.get('in_flight') or 0),
             'callback_configured': bool(raw.get('media_callback_base_url_configured')),
             'completion_mode': str(raw.get('default_completion_mode') or ''),
+            'readable': True,
         }
     except Exception:
         media = {

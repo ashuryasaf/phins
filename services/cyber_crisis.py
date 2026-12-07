@@ -129,13 +129,24 @@ def fingerprint_records(named: Mapping[str, Any]) -> Dict[str, Any]:
     return report
 
 
+# Snapshot store states that still mean a durable copy exists. ``pending`` is
+# a newer snapshot waiting on the write throttle; the last written row stays.
+_DATABASE_COPY_INTACT = frozenset({"ok", "pending"})
+
+
+def database_copy_intact(state: Any) -> bool:
+    return str(state or "").strip().lower() in _DATABASE_COPY_INTACT
+
+
 def operation_findings(operations: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     """Notes for the cyber desk's operations strip.
 
     A ledger file that is not on a volume still has a database copy in
     normal production, so that case adds no score. A missing copy does.
-    A failed video job is reported and does not move the crisis score:
-    autopilot must not recommend Drop all because a film failed.
+    ``pending`` means a newer snapshot is waiting on the throttle; the last
+    stored copy is still intact. A failed video job is reported and does
+    not move the crisis score: autopilot must not recommend Drop all
+    because a film failed. An unread media pipeline is reported, not green.
     """
     findings = []
     points = 0
@@ -143,23 +154,28 @@ def operation_findings(operations: Optional[Mapping[str, Any]]) -> Dict[str, Any
     persistence = ops.get("persistence") if isinstance(ops.get("persistence"), Mapping) else {}
     if persistence:
         on_volume = persistence.get("file_on_volume") is True
-        copy_state = str(persistence.get("database_copy") or "")
-        if not on_volume and copy_state == "ok":
-            findings.append(
+        copy_state = str(persistence.get("database_copy") or "").strip().lower()
+        if not on_volume and database_copy_intact(copy_state):
+            note = (
                 "Ledger file is not on a mounted volume. The database copy is intact, "
                 "so a redeploy can restore it."
             )
+            if copy_state == "pending":
+                note += " A newer snapshot is waiting on the normal write throttle."
+            findings.append(note)
         elif not on_volume:
             points += 10
             findings.append(
                 "Ledger file is not on a mounted volume and the database copy is not ok."
             )
     media = ops.get("media") if isinstance(ops.get("media"), Mapping) else {}
+    if media.get("readable") is False:
+        findings.append("The media pipeline could not be read.")
     try:
         failed = int(media.get("failed_jobs") or 0)
     except (TypeError, ValueError):
         failed = 0
-    if failed > 0:
+    if media.get("readable") is not False and failed > 0:
         note = f"{failed} video generation job(s) failed."
         if media.get("callback_configured") is False:
             note += " The media callback URL is not configured, so completion stays on polling."

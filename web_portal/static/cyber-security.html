@@ -1310,12 +1310,16 @@ function renderOperations(ops) {
   const media = safeObj(data.media);
   if (Object.keys(persistence).length) {
     const onVolume = persistence.file_on_volume === true;
-    const copy = safeStr(persistence.database_copy);
+    const copy = safeStr(persistence.database_copy).toLowerCase();
+    const copyIntact = copy === 'ok' || copy === 'pending';
     let volumeState = 'up';
-    if (!onVolume && copy !== 'ok') volumeState = 'down';
+    if (!onVolume && !copyIntact) volumeState = 'down';
     else if (!onVolume) volumeState = 'watch';
     chips.push(opsChip('ledger volume', volumeState));
-    chips.push(opsChip('database copy', copy === 'ok' ? 'up' : (copy ? 'down' : 'watch')));
+    let copyState = 'watch';
+    if (copyIntact) copyState = copy === 'pending' ? 'watch' : 'up';
+    else if (copy) copyState = 'down';
+    chips.push(opsChip('database copy', copyState));
   }
   Object.entries(safeObj(data.services)).forEach(([name, on]) => {
     chips.push(opsChip(name.replace(/_/g, ' '), on ? 'up' : 'down'));
@@ -1326,10 +1330,20 @@ function renderOperations(ops) {
     });
   });
   if (Object.keys(media).length) {
-    chips.push(opsChip('video providers', media.any_connected ? 'up' : 'down'));
+    const mediaReadable = media.readable !== false;
+    chips.push(opsChip('video providers', !mediaReadable ? 'down' : (media.any_connected ? 'up' : 'down')));
     const failed = safeNum(media.failed_jobs);
-    chips.push(opsChip(failed ? failed + ' failed video jobs' : 'video jobs', failed ? 'watch' : 'up'));
-    chips.push(opsChip('media callback', media.callback_configured ? 'up' : 'watch'));
+    let jobsState = 'up';
+    let jobsLabel = 'video jobs';
+    if (!mediaReadable) {
+      jobsState = 'down';
+      jobsLabel = 'video jobs unread';
+    } else if (failed) {
+      jobsState = 'watch';
+      jobsLabel = failed + ' failed video jobs';
+    }
+    chips.push(opsChip(jobsLabel, jobsState));
+    chips.push(opsChip('media callback', !mediaReadable ? 'down' : (media.callback_configured ? 'up' : 'watch')));
   }
   const jobs = safeObj(data.jobs);
   if (Object.keys(jobs).length) {
@@ -1338,12 +1352,18 @@ function renderOperations(ops) {
   }
   el.innerHTML = chips.join('') || '<span class="pipeline-chip">operations unread</span>';
   const lines = [];
-  if (persistence.file_on_volume === false && safeStr(persistence.database_copy) === 'ok') {
-    lines.push('The ledger file is not on a mounted volume. The database copy is intact.');
+  const copy = safeStr(persistence.database_copy).toLowerCase();
+  const copyIntact = copy === 'ok' || copy === 'pending';
+  if (persistence.file_on_volume === false && copyIntact) {
+    let line = 'The ledger file is not on a mounted volume. The database copy is intact.';
+    if (copy === 'pending') line += ' A newer snapshot is waiting on the normal write throttle.';
+    lines.push(line);
   } else if (persistence.file_on_volume === false) {
     lines.push('The ledger file is not on a mounted volume and the database copy is not ok.');
   }
-  if (safeNum(media.failed_jobs) > 0) {
+  if (media.readable === false) {
+    lines.push('The media pipeline could not be read.');
+  } else if (safeNum(media.failed_jobs) > 0) {
     lines.push(safeNum(media.failed_jobs) + ' video generation job(s) failed.');
   }
   notes.innerHTML = lines.map(line => `<div class="ai-finding">${esc(line)}</div>`).join('');
