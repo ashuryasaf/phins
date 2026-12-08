@@ -28,6 +28,12 @@
     failed: ['Could not complete the request. Reload to check the saved drafts.', 'הבקשה לא הושלמה. טענו מחדש לבדיקת הטיוטות השמורות.']
   };
   let he = PhinsViewerLanguage.read('en') === 'he';
+  function applyLanguage() {
+    root.lang = he ? 'he' : 'en';
+    root.dir = he ? 'rtl' : 'ltr';
+    PhinsViewerLanguage.labels(document, root.lang);
+  }
+  applyLanguage();
   let page = 1, total = 0, items = [], draft = null, editable = false, loaded = false;
   let dirty = false, busy = false, message = '', token = '';
   const t = key => copy[key][he ? 1 : 0];
@@ -64,8 +70,6 @@
     dirty = false;
   }
   function render() {
-    root.lang = he ? 'he' : 'en'; root.dir = he ? 'rtl' : 'ltr';
-    PhinsViewerLanguage.labels(document, root.lang);
     root.inert = busy; root.setAttribute('aria-busy', String(busy));
     $('heading').textContent = t('heading'); $('description').textContent = t('intro');
     $('language').textContent = he ? 'English' : 'עברית';
@@ -163,6 +167,7 @@
   $('language').onclick = () => {
     he = !he;
     PhinsViewerLanguage.choose(he ? 'he' : 'en');
+    applyLanguage();
     render(); // Keep the draft and revision, including unsaved edits.
   };
   window.addEventListener('storage', ev => {

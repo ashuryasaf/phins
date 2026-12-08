@@ -384,6 +384,18 @@ def test_storyboard_browser_edits_reorders_and_reopens_a_hebrew_draft(storyboard
         try:
             page = browser.new_page()
             page.add_init_script(f"localStorage.setItem('phins_token', {json.dumps(writer)})")
+            requests = []
+            page.on("request", lambda req: requests.append(req.url))
+            offers_url = url.split("?")[0]
+            page.goto(offers_url + "?lang=he")
+            pw.expect(page.locator('[data-tab="offers"]')).to_have_text("ההצעות שלי")
+            pw.expect(page.locator("#mobile-nav")).to_contain_text("פורטל הספקים")
+            page.evaluate("localStorage.setItem('phins_language','he')")
+            page.goto(offers_url)
+            pw.expect(page.get_by_role("heading", name="שולחן הספק", exact=True)).to_be_visible()
+            page.goto(offers_url + "?lang=en")
+            pw.expect(page.locator('[data-tab="offers"]')).to_have_text("My Offers")
+            assert not any("/api/supplier/storyboards" in url for url in requests)
             page.goto(url)
             editor = page.locator("#supplier-storyboard-editor")
             pw.expect(editor).to_have_attribute("dir", "rtl")
