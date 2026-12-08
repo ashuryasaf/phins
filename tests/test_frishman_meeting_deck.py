@@ -58,6 +58,9 @@ def test_story_names_the_three_conversations_and_binds_none():
     for phrase in ("operational role", "co-founder", "investment", "No commitment", "Nothing is bound"):
         assert phrase in text
     assert "equity" in text
+    hebrew = "\n".join(bullet for slide in presentation_of(plan, lang="he")["slides"] for bullet in slide["bullets"])
+    for banned in ("fictional", "מדומה"):
+        assert banned not in text and banned not in hebrew
 
 
 def test_addressed_link_keeps_only_the_reader_controls():

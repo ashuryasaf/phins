@@ -115,7 +115,7 @@ def deck_slides() -> List[Dict[str, Any]]:
             "Pilot-year risk gross written premium is {il_gwp_0}; the 2031 anchor-book risk gross written premium is {il_gwp_4}. These are plan defaults, not a forecast this meeting adopts.",
          ]},
         {"title": "Three roles, one conversation", "bullets": [
-            "An operational role is a named clinical lead on a fictional pilot: an exclusion review or a functional opinion, with a written deliverable. The pilot measures turnaround and requests for evidence, not the approval rate.",
+            "An operational role is a named clinical lead on a pilot: an exclusion review or a functional opinion, with a written deliverable. The pilot measures turnaround and requests for evidence, not the approval rate.",
             "A business co-founder conversation is separate from that pilot and from any medical licence. An investment conversation is also separate: the plan’s seed is {seed} on {pre} pre-money ({post} post). No commitment, allocation or price is set today.",
          ]},
         {"title": "Underwriting and claims, as the desks already work", "bullets": [
@@ -131,7 +131,7 @@ def deck_slides() -> List[Dict[str, Any]]:
             "The plan reaches {markets_2031} markets by 2031. Israel is the anchor. A clinical partner who proves the pilot can be the person later markets learn from. That is a possibility this deck names, not a role already granted.",
          ]},
         {"title": "The decision to leave with", "bullets": [
-            "Choose one fictional case, one clinical lead on each side and one written deliverable. The next meeting can design the pilot, open the co-founder terms or hold the investment discussion. Each stays on its own page.",
+            "Choose one case, one clinical lead on each side and one written deliverable. The next meeting can design the pilot, open the co-founder terms or hold the investment discussion. Each stays on its own page.",
             "Nothing is bound today. No equity, fee or appointment is created by opening this deck. The figures regenerate from {plan_version}, and the books are not written by this meeting.",
          ]},
     ]
@@ -167,8 +167,8 @@ HE: Dict[str, str] = {
     "Pilot-year risk gross written premium is {il_gwp_0}; the 2031 anchor-book risk gross written premium is {il_gwp_4}. These are plan defaults, not a forecast this meeting adopts.":
         "פרמיית סיכון ברוטו בשנת הפיילוט היא {il_gwp_0}; פרמיית הסיכון הברוטו של ספר העוגן ב־2031 היא {il_gwp_4}. אלה ברירות המחדל של התוכנית, לא תחזית שהפגישה מאמצת.",
     "Three roles, one conversation": "שלושה תפקידים, שיחה אחת",
-    "An operational role is a named clinical lead on a fictional pilot: an exclusion review or a functional opinion, with a written deliverable. The pilot measures turnaround and requests for evidence, not the approval rate.":
-        "תפקיד תפעולי הוא אחריות קלינית נקובה על פיילוט מדומה: בדיקה חוזרת של החרגה או חוות דעת תפקודית, עם תוצר כתוב. הפיילוט מודד זמן למענה ובקשות לראיות, לא את שיעור האישורים.",
+    "An operational role is a named clinical lead on a pilot: an exclusion review or a functional opinion, with a written deliverable. The pilot measures turnaround and requests for evidence, not the approval rate.":
+        "תפקיד תפעולי הוא אחריות קלינית נקובה על פיילוט: בדיקה חוזרת של החרגה או חוות דעת תפקודית, עם תוצר כתוב. הפיילוט מודד זמן למענה ובקשות לראיות, לא את שיעור האישורים.",
     "A business co-founder conversation is separate from that pilot and from any medical licence. An investment conversation is also separate: the plan’s seed is {seed} on {pre} pre-money ({post} post). No commitment, allocation or price is set today.":
         "שיחה על מייסד עסקי שותף נפרדת מן הפיילוט ומכל רישיון רפואי. גם שיחת ההשקעה נפרדת: הסיד של התוכנית הוא {seed} על שווי של {pre} לפני הכסף ({post} אחריו). היום לא נקבעים התחייבות, הקצאה או מחיר.",
     "Underwriting and claims, as the desks already work": "חיתום ותביעות, כפי שהשולחנות כבר עובדים",
@@ -187,8 +187,8 @@ HE: Dict[str, str] = {
     "The plan reaches {markets_2031} markets by 2031. Israel is the anchor. A clinical partner who proves the pilot can be the person later markets learn from. That is a possibility this deck names, not a role already granted.":
         "התוכנית מגיעה ל־{markets_2031} שווקים עד 2031. ישראל היא העוגן. שותף קליני שמוכיח את הפיילוט יכול להיות האדם שממנו שווקים מאוחרים לומדים. זו אפשרות שהמצגת מציינת, לא תפקיד שכבר הוענק.",
     "The decision to leave with": "ההחלטה לצאת איתה",
-    "Choose one fictional case, one clinical lead on each side and one written deliverable. The next meeting can design the pilot, open the co-founder terms or hold the investment discussion. Each stays on its own page.":
-        "בוחרים מקרה מדומה אחד, אחראי קליני אחד מכל צד ותוצר כתוב אחד. הפגישה הבאה יכולה לתכנן את הפיילוט, לפתוח את תנאי המייסד השותף או לקיים את שיחת ההשקעה. כל אחת נשארת בעמוד שלה.",
+    "Choose one case, one clinical lead on each side and one written deliverable. The next meeting can design the pilot, open the co-founder terms or hold the investment discussion. Each stays on its own page.":
+        "בוחרים מקרה אחד, אחראי קליני אחד מכל צד ותוצר כתוב אחד. הפגישה הבאה יכולה לתכנן את הפיילוט, לפתוח את תנאי המייסד השותף או לקיים את שיחת ההשקעה. כל אחת נשארת בעמוד שלה.",
     "Nothing is bound today. No equity, fee or appointment is created by opening this deck. The figures regenerate from {plan_version}, and the books are not written by this meeting.":
         "היום דבר אינו מחייב. פתיחת המצגת אינה יוצרת אקוויטי, שכר טרחה או מינוי. הנתונים מתחדשים מ־{plan_version}, והספרים אינם נכתבים על ידי הפגישה הזו.",
     "Dr. Udi Frishman · 13 December 2026": "ד״ר אודי פרישמן · 13 בדצמבר 2026",
