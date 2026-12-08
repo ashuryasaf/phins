@@ -142,5 +142,19 @@ def test_frishman_deck_page_shows_plan_figures_in_both_languages(monkeypatch, tm
             if artifacts.is_dir():
                 (artifacts / "frishman_deck_en.png").write_bytes(shot.read_bytes())
                 (artifacts / "frishman_deck_he.png").write_bytes((tmp_path / "frishman_deck_he.png").read_bytes())
+            page.goto(base + "/frishman-deck.html?lang=en&edit=1", wait_until="domcontentloaded")
+            href = page.locator("#deck-lang").get_attribute("href")
+            assert href == "/frishman-deck.he.html?edit=1"
+            page.goto(base + "/frishman-deck.html?embed=1", wait_until="networkidle")
+            pw.expect(page.locator("#deck-title")).to_have_text("PHINS × Dr. Udi Frishman")
+            assert page.locator("#deck-lab").inner_html().strip() == ""
+            page.evaluate("() => { const input = document.createElement('input'); input.id = 'caret-probe'; document.body.append(input); }")
+            held = page.locator("#deck-title").inner_text()
+            page.locator("#caret-probe").focus()
+            page.keyboard.press("ArrowRight")
+            assert page.locator("#deck-title").inner_text() == held
+            page.locator("#deck-title").click()
+            page.keyboard.press("ArrowRight")
+            assert page.locator("#deck-title").inner_text() != held
         finally:
             browser.close()
