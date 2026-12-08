@@ -146,7 +146,6 @@ def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monk
             brief = page.frame_locator("#pitch-doc-frame")
             pw.expect(brief.locator("html")).to_have_attribute("dir", "rtl")
             pw.expect(brief.get_by_text("החלטה שנרצה לצאת איתה")).to_be_visible()
-            brief.locator("main").screenshot(path=tmp_path / "hebrew_meeting_brief.png")
             brief.get_by_role("button", name="English").click()
             pw.expect(brief.locator("html")).to_have_attribute("dir", "ltr")
             pw.expect(brief.get_by_text("A decision to leave with")).to_be_visible()
@@ -163,6 +162,7 @@ def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monk
                 pw.expect(page.locator(".desk-outcomes")).to_have_attribute("dir", "rtl")
             pw.expect(page.get_by_role("heading", name="ILS")).to_be_visible()
             pw.expect(page.get_by_role("row", name="ייעוץ 1 1 0 0 0")).to_be_visible()
+            page.set_viewport_size({"width": 1280, "height": 1200})
             page.locator(".desk-outcomes").screenshot(path=tmp_path / "marketplace_outcomes_he.png")
             assert ("GET", "/api/underwriting") not in calls
             assert ("GET", "/api/admin/suppliers/orders") not in calls
@@ -172,6 +172,8 @@ def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monk
             page.get_by_role("button", name="עברית").click()
             pw.expect(page.locator("html")).to_have_attribute("dir", "rtl")
             assert page.locator(".phins-doc").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            page.set_viewport_size({"width": 1280, "height": 1700})
+            page.locator(".phins-doc").screenshot(path=tmp_path / "hebrew_meeting_brief.png")
         finally:
             browser.close()
 
