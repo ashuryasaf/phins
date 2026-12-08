@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>PHINS · פגישה עם ד״ר אודי פרישמן</title>
+  <link rel="icon" href="/phins-logo.svg">
+  <link rel="stylesheet" href="/phins-document.css">
+  <style>
+    html[lang=he] .en, html[lang=en] .he { display:none }
+    .phins-doc { max-width:960px }
+    .phins-doc .hero { padding:clamp(20px,5vw,48px); background:var(--phins-ice) }
+    .phins-doc .hero h1 { font-size:clamp(1.7rem,4vw,2.7rem); max-width:25ch; line-height:1.15 }
+    .hero p { max-width:65ch; margin-block-end:0 }
+    .eyebrow { color:#78591a; font-size:.8rem; font-weight:700; letter-spacing:.04em }
+    .phins-doc-body { padding:clamp(18px,4vw,36px) }
+    .phins-doc-body h2 { font-size:1.3rem }
+    .phins-doc-body section + section { margin-block-start:2rem }
+    .path { padding:0; list-style:none; counter-reset:stage; display:grid; gap:1rem }
+    .path li { counter-increment:stage; position:relative; padding-inline-start:3rem }
+    .path li::before { content:counter(stage,decimal-leading-zero); position:absolute; inset-inline-start:0; color:#856420; font:700 1.15rem/1.5 monospace }
+    .path p { margin:0 }
+    .links { display:flex; flex-wrap:wrap; gap:.6rem 1.1rem; align-items:center }
+    .phins-doc a { color:#154584; text-underline-offset:.2em }
+    .lang { color:white; background:transparent; border:1px solid #e3bf6f; border-radius:20px; padding:7px 16px; font:inherit; cursor:pointer }
+    .phins-doc .note { border-left:0; border-inline-start:4px solid var(--phins-gold) }
+    @media print { .lang { display:none } .path li { break-inside:avoid } }
+    @media(max-width:600px) { .phins-doc { margin:0; border-radius:0 } }
+  </style>
+  <script>
+    function briefLanguage(lang) {
+      document.documentElement.lang = lang;
+      document.documentElement.dir = lang === 'en' ? 'ltr' : 'rtl';
+      document.title = lang === 'en' ? 'PHINS · Meeting with Dr. Udi Frishman' : 'PHINS · פגישה עם ד״ר אודי פרישמן';
+    }
+    briefLanguage(new URLSearchParams(location.search).get('lang') === 'en' ? 'en' : 'he');
+  </script>
+</head>
+<body>
+  <main class="phins-doc">
+    <header class="phins-doc-banner">
+      <div class="phins-doc-brand"><img class="phins-doc-logo" src="/phins-logo.svg" alt="">
+        <div><div class="phins-doc-wordmark">PHINS</div><div class="phins-doc-tagline"><span class="he">פגישת היכרות עסקית</span><span class="en">Partnership discussion</span></div></div>
+      </div>
+      <button class="lang" id="brief-language" type="button"><span class="he" lang="en">English</span><span class="en" lang="he">עברית</span></button>
+    </header>
+    <div class="phins-doc-gold"></div>
+    <div class="he">
+      <header class="hero">
+        <div class="eyebrow"><time datetime="2026-12-13T12:00:00+02:00">יום ראשון, 13 בדצמבר 2026 · 12:00 שעון ישראל</time> · במשרדו של ד״ר פרישמן, רמת גן</div>
+        <h1>היכן חוות דעת רפואית משנה החלטה ביטוחית?</h1>
+        <p>ד״ר אודי פרישמן, נרצה להראות לך כיצד PHINS מחברת בין חיתום, תביעה וקבלת שירות. נתחיל בשאלה מהפרקטיקה שלך: כשסוכן מבקש בדיקה חוזרת של החרגה רפואית, מה צריך להיות בתיק כדי שמומחה יוכל לתת תשובה מנומקת?</p>
+      </header>
+      <div class="phins-doc-body">
+        <section><h2>נקודת המפגש</h2>
+          <p>באתר הקבוצה מתוארים ייעוץ חיתומי לסוכנים, בחינת תביעות שנדחו, הערכות תפקודיות וייעוץ לארגונים בביטוח קבוצתי. בתוכנית הישראלית של PHINS, המוצר הראשון הוא ביטוח חיים עם כיסוי לנכות קשה לפי תפקוד (ADL), באמצעות מבטח מורשה. השאלה לדיון היא היכן להכניס חוות דעת עצמאית לתהליך — ומתי אין בה צורך.</p>
+          <div class="links"><a href="/business-plan.he.html#plan-exec" target="_blank" rel="noopener">התוכנית העסקית: המוצר והשותף המבטח</a><a href="/business-plan.he.html#appendix-f" target="_blank" rel="noopener">המודל הכספי והנחות התכנון</a></div>
+        </section>
+        <section><h2>מסלול הדגמה: מהפניה ועד לתוצאה</h2>
+          <p class="sub">דוגמה להמחשה בלבד. לא מוצגים פרטי מבוטחים, הזמנה שבוצעה או תוצאה כספית בפועל.</p>
+          <ol class="path">
+            <li><h3>חיתום · מה חסר לפני החלטה?</h3><p>נניח שהצהרת הבריאות ומסמך רפואי אינם תואמים. סוכן החיתום של PHINS מסמן את הסתירה; החתם בודק את המקור ומחליט אם לבקש הבהרה. איזה מסמך היית מבקש לפני בחינה מחדש של ההחרגה?</p></li>
+            <li><h3>תביעות · מה מצדיק בדיקה נוספת?</h3><p>בתביעת נכות, נפריד בין תנאי הפוליסה, הערכה תפקודית ומידע חסר. סוכן התביעות מרכז ראיות; חוות דעת חיצונית אינה אישור או דחייה. כיצד מפרידים בין ייעוץ למבוטח לבין ההכרעה של המבטח?</p></li>
+            <li><h3>זירת השירותים · מה נמסר למזמין?</h3><p>נבחן שירות מוצע של חוות דעת שנייה: מגדירים מראש מה כוללת הבדיקה, בוחרים ספק ועוקבים אחר ההזמנה עד למסירת חוות הדעת. הספק יכול להכין הסבר לשירות בלוח התסריט הפרטי שלו. מסירת חוות הדעת אינה מעידה שתביעה אושרה.</p></li>
+            <li><h3>תזרים · מי קיבל מה?</h3><p>נבדיל בין הצעת מחיר, הזמנה שהושלמה ותשלום שסולק. מחיר השירות ללקוח מתחלק בין עמלת הזירה לתמורת הספק. פרמיה ותגמולי תביעה נבדקים בנפרד; אין לספור אותם כהכנסה מהייעוץ.</p></li>
+          </ol>
+        </section>
+        <section class="note"><h2>החלטה שנרצה לצאת איתה</h2>
+          <p>האם להתחיל בניסוי משותף של בדיקה חוזרת להחרגה, או בחוות דעת תפקודית לתביעה? אם יש עניין, נבחר מקרה מדומה, אחראי מקצועי מכל צד ומסמך תוצר. נבדוק זמן למענה, צורך בהשלמת מסמכים והאם נמסרה חוות דעת מנומקת — בלי לתגמל אישור או דחייה.</p>
+          <p>שאלה נפרדת: האם נכון לך לייעץ לפיילוט, לבחון תפקיד של מייסד עסקי שותף, או לקיים שיחת השקעה על בסיס התוכנית? אין הנחה של התחייבות, הקצאת מניות או גישה לתיקי לקוחות.</p>
+        </section>
+      </div>
+    </div>
+    <div class="en">
+      <header class="hero">
+        <div class="eyebrow"><time datetime="2026-12-13T12:00:00+02:00">Sunday, 13 December 2026 · 12:00 Israel time</time> · Dr. Frishman’s office, Ramat Gan</div>
+        <h1>Where can a medical opinion change an insurance decision?</h1>
+        <p>Dr. Frishman, we’d like to show how PHINS connects underwriting, claims and access to services. A question from your practice comes first: when an agent challenges a medical exclusion, what must be in the file for a specialist to give a reasoned answer?</p>
+      </header>
+      <div class="phins-doc-body">
+        <section><h2>Where our work meets</h2>
+          <p>Your group describes underwriting advice to insurance agents, reviews of denied claims, functional assessments and group insurance consulting for employers. The first product in PHINS’s Israel plan is life cover with a severe-disability benefit based on activities of daily living (ADL), on a licensed carrier’s paper. Where would an independent opinion improve that process, and when would it add little?</p>
+          <div class="links"><a href="/business-plan.html#plan-exec" target="_blank" rel="noopener">Unified plan: product and carrier</a><a href="/business-plan.html#appendix-f" target="_blank" rel="noopener">Financial model and planning assumptions</a></div>
+        </section>
+        <section><h2>Walkthrough: from referral to outcome</h2>
+          <p class="sub">Illustrative case only. No policyholder, fulfilled order or actual financial result is shown.</p>
+          <ol class="path">
+            <li><h3>Underwriting · What is missing?</h3><p>Suppose a health declaration conflicts with a medical report. The Underwriting Bot flags the contradiction; the underwriter checks the source and decides whether to seek clarification. What evidence would you request before reconsidering an exclusion?</p></li>
+            <li><h3>Claims · What warrants a second look?</h3><p>Separate the policy definition, functional assessment and gaps in the evidence. The Claims Bot gathers evidence; an external opinion is neither approval nor denial. How would you keep advocacy for a claimant independent of the carrier’s decision?</p></li>
+            <li><h3>Marketplace · What was delivered?</h3><p>Consider a second-opinion service: define the review, select a provider and follow the order through delivery of the written opinion. The supplier can storyboard an explanation in its private workspace. Delivery of an opinion does not mean a claim was accepted.</p></li>
+            <li><h3>Cash flow · Who received what?</h3><p>Distinguish a quote from a completed order and a settled payment. The customer price splits into marketplace commission and supplier proceeds. Premiums and claim payments belong to separate books; neither is consulting revenue.</p></li>
+          </ol>
+        </section>
+        <section class="note"><h2>A decision to leave with</h2>
+          <p>Which pilot would be more useful: a second look at an exclusion, or a functional opinion for a claim? If there is interest, choose a fictional case, a clinical owner on each side and a written deliverable. Evaluate turnaround, requests for missing evidence and delivery of a reasoned opinion, without rewarding approval or denial.</p>
+          <p>Separately, would you prefer to advise the pilot, explore a business co-founder role, or discuss investment against the unified plan? No appointment, equity allocation or access to client files is assumed.</p>
+        </section>
+      </div>
+    </div>
+    <footer class="phins-doc-foot">
+      <strong class="he">מקורות: האתר של ד״ר אודי פרישמן</strong><strong class="en">Sources: Dr. Frishman’s own website</strong>
+      <div class="links">
+        <a href="https://udif.co.il/אודותינו/" target="_blank" rel="noreferrer"><span class="he">אודות הקבוצה</span><span class="en">Group profile</span></a>
+        <a href="https://udif.co.il/היחידה-לסוכני-ביטוח-חדש/" target="_blank" rel="noreferrer"><span class="he">היחידה לסוכני ביטוח</span><span class="en">Services for insurance agents</span></a>
+        <a href="https://udif.co.il/יעוץ-ביטוח-קבוצתי-לעובדים/" target="_blank" rel="noreferrer"><span class="he">ייעוץ בביטוח קבוצתי</span><span class="en">Employee group insurance</span></a>
+      </div>
+    </footer>
+  </main>
+  <script>
+    document.getElementById('brief-language').addEventListener('click', function () {
+      const lang = document.documentElement.lang === 'he' ? 'en' : 'he';
+      const url = new URL(location.href);
+      url.searchParams.set('lang', lang);
+      history.replaceState(null, '', url);
+      briefLanguage(lang);
+    });
+  </script>
+  <script src="/phins-doc-return.js"></script>
+</body>
+</html>

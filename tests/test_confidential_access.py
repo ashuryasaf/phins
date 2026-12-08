@@ -402,6 +402,29 @@ def test_http_confidential_page_allowed_with_token_then_cookie(gate_token):
     assert "PHINS" in allowed.text
 
 
+def test_frishman_meeting_brief_is_bilingual_and_opens_only_its_document(gate_token, share_store):
+    path = "/internal/frishman-meeting.html"
+    url = f"{BASE_URL}{path}"
+    denied = requests.get(url, params={"lang": "en"}, timeout=10)
+    assert denied.status_code == 401
+    assert "Where our work meets" not in denied.text
+
+    share = share_store.create_share(path=path, password="meeting-example", max_uses=1)
+    with requests.Session() as reader:
+        opened = reader.post(f"{BASE_URL}/api/confidential/share-unlock", json={
+            "share_id": share["id"], "password": "meeting-example", "path": path,
+        }, timeout=10)
+        assert opened.status_code == 200
+        for query in ({}, {"lang": "en"}):
+            page = reader.get(url, params=query, timeout=10)
+            assert page.status_code == 200
+            assert 'lang="he" dir="rtl"' in page.text
+            assert "מהפניה ועד לתוצאה" in page.text and "from referral to outcome" in page.text
+        for target in ("/pitch-dashboard.html", "/business-plan.he.html", "/api/business-plan/model"):
+            assert reader.get(f"{BASE_URL}{target}", timeout=10).status_code == 401
+        assert share_store.get_share(share["id"])["remaining_uses"] == 0
+
+
 def test_http_legal_document_denied_without_token(gate_token):
     r = requests.get(f"{BASE_URL}/legal/cap-table.html", timeout=10, allow_redirects=False)
     assert r.status_code == 401

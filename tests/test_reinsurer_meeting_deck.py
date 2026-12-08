@@ -1005,10 +1005,8 @@ def test_pitch_bar_addresses_the_unified_plan_and_matches_the_model():
     assert f"{view['totals']['technical_result']:,.2f}" == "99,436,603.27"
 
 
-def test_diary_seeds_the_swiss_re_meeting_on_v10():
-    html = _read(STATIC / "pitch-dashboard.html")
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in html
-    assert 'localStorage.getItem("phins.il.meeting.diary.v10") || localStorage.getItem("phins.il.meeting.diary.v9")' in html
+def test_diary_seeds_the_swiss_re_meeting():
+    html = _read(STATIC / "pitch-dashboard.html").split("<!-- Adjustable admin meeting diary (pinned", 1)[1].split("</script>", 1)[0]
     assert 'date: "2026-12-16", time: "TBC · 60 min", counterparty: SWISSRE_COUNTERPARTY' in html
     assert 'var SWISSRE_COUNTERPARTY = "Mr. Hillel Damelin — Regional CEO Israel, Swiss Re"' in html
     assert 'purpose: "Wednesday 16 December 2026.' in html

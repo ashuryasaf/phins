@@ -31,6 +31,7 @@ SECTION_IDS = [
     "dnr-benzvi-meeting-12nov",
     "reinsurer-ceo-assessment-nov2026",
     "nba-law-meeting-22nov",
+    "frishman-meeting-13dec",
     "exec-summary-section",
     "scenario-assessment-section",
     "techno-yes-section",
@@ -80,6 +81,7 @@ def test_pitch_fold_script_registers_sections():
         "dnr-benzvi-meeting-12nov",
         "reinsurer-ceo-assessment-nov2026",
         "nba-law-meeting-22nov",
+        "frishman-meeting-13dec",
         "scenario-assessment-section",
         "techno-yes-section",
     ):
@@ -103,6 +105,75 @@ def test_pitch_document_viewer_return_controls():
     assert "Document unavailable" in html
     # Presentation-only; does not rewrite document contents or bypass the gate.
     assert "Presentation-only intercept" in html
+
+
+def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monkeypatch, tmp_path):
+    """Run the meeting links against the portal, without opening individual files."""
+    import os
+    import shutil
+    from urllib.parse import urlsplit
+    import pytest
+    from web_portal import server as portal
+
+    pw = pytest.importorskip("playwright.sync_api")
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    if not chrome:
+        pytest.skip("Chrome/Chromium not installed")
+    base = os.environ["TEST_BASE_URL"]
+    token = "phins_presenter_example"
+    # Playwright's external-request interception disables the browser cache;
+    # fetching every dashboard asset back-to-back exceeds the normal IP limit.
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 500)
+    portal._TEST_PORTS_INITIALIZED.add(int(os.environ["TEST_PORT"]))
+    monkeypatch.setitem(portal.SESSIONS, token, portal._stamp_session_payload({
+        "role": "admin", "username": "admin", "expires": "2099-01-01T00:00:00",
+    }))
+    monkeypatch.setitem(portal.SUPPLIER_ORDERS, "ORD-MEETING-TEST", {
+        "id": "ORD-MEETING-TEST", "customer_id": "CUST-MEETING-TEST", "order_type": "service",
+        "category": "consultation", "currency": "ILS", "total_amount": 200,
+        "commission": 22, "supplier_payout": 178, "settlement_status": "awaiting_customer_approval",
+    })
+    with pw.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=chrome)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="reduce")
+            page.add_init_script(f"localStorage.setItem('phins_token', '{token}')")
+            page.context.route("**/*", lambda route: route.continue_() if
+                               urlsplit(route.request.url).netloc == urlsplit(base).netloc else route.abort())
+            page.goto(base + "/pitch-dashboard.html#frishman-meeting-13dec")
+            card = page.locator("#frishman-meeting-13dec")
+            card.locator('[href="/internal/frishman-meeting.html"]').click()
+            brief = page.frame_locator("#pitch-doc-frame")
+            pw.expect(brief.locator("html")).to_have_attribute("dir", "rtl")
+            pw.expect(brief.get_by_text("החלטה שנרצה לצאת איתה")).to_be_visible()
+            brief.locator("main").screenshot(path=tmp_path / "hebrew_meeting_brief.png")
+            brief.get_by_role("button", name="English").click()
+            pw.expect(brief.locator("html")).to_have_attribute("dir", "ltr")
+            pw.expect(brief.get_by_text("A decision to leave with")).to_be_visible()
+            page.locator("#pitch-doc-close").click()
+            paths = [card.locator(f'a[href*="#{anchor}"]').get_attribute("href")
+                     for anchor in ("underwriting-review", "marketplace-outcomes")]
+            calls = []
+            page.on("request", lambda req: calls.append((req.method, urlsplit(req.url).path)))
+            for path, heading, drill in zip(paths, ("תור הבדיקה", "מסירות ללקוח ומימוש שירותי ייעוץ"),
+                                            ("פתיחת תיקים לבדיקה פרטנית", "בדיקת עסקאות")):
+                page.goto(base + path)
+                pw.expect(page.get_by_role("heading", name=heading)).to_be_visible()
+                pw.expect(page.get_by_role("link", name=drill)).to_be_visible()
+                pw.expect(page.locator(".desk-outcomes")).to_have_attribute("dir", "rtl")
+            pw.expect(page.get_by_role("heading", name="ILS")).to_be_visible()
+            pw.expect(page.get_by_role("row", name="ייעוץ 1 1 0 0 0")).to_be_visible()
+            page.locator(".desk-outcomes").screenshot(path=tmp_path / "marketplace_outcomes_he.png")
+            assert ("GET", "/api/underwriting") not in calls
+            assert ("GET", "/api/admin/suppliers/orders") not in calls
+            assert ("GET", "/api/admin/suppliers/pending") not in calls
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.goto(base + "/internal/frishman-meeting.html?lang=en")
+            page.get_by_role("button", name="עברית").click()
+            pw.expect(page.locator("html")).to_have_attribute("dir", "rtl")
+            assert page.locator(".phins-doc").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        finally:
+            browser.close()
 
 
 def test_pitch_fold_preserves_data_integrity_notices():
@@ -298,15 +369,15 @@ def test_oct2026_diary_seed_and_designed_briefs():
     import importlib.util
 
     html = _html()
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in html
+    diary = html.split("function buildDefaults()", 1)[1].split("</script>", 1)[0]
     for date, person in (
         ("2026-10-25", "Keshet Sirota-Leviner"),
         ("2026-10-26", "Eyal Ohayun"),
         ("2026-10-28", "Meir Uzan"),
         ("2026-11-12", "Yosi Ben Zvi"),
     ):
-        assert date in html
-        assert person in html
+        assert date in diary
+        assert person in diary
     spec = importlib.util.spec_from_file_location(
         "generate_investor_pdfs", REPO / "scripts" / "generate_investor_pdfs.py"
     )

@@ -87,6 +87,7 @@ _KNOWN_TITLES = {
     "/internal/phins-investor-business-plan.html": "PHINS Investor Business Plan",
     "/internal/phins-investment-deck.html": "PHINS Investment Deck",
     "/internal/phins-insurer-mga-business-plan.html": "PHINS Insurer MGA Business Plan",
+    "/internal/frishman-meeting.html": "PHINS Medical Advisory Meeting Brief",
     "/internal/phins-ai-tech-partner-business-plan.html": "PHINS AI Tech Partner Business Plan",
     "/internal/exec-actuary-briefing.html": "PHINS Actuary Briefing",
     "/internal/exec-actuary-briefing.pdf": "PHINS Actuary Briefing",

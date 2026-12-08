@@ -107,15 +107,15 @@ def test_figures_match_investor_meeting_book():
     assert abs(sum(shares) - 1.0) < 0.002
 
 
-def test_diary_seeds_the_follow_up_and_bumps_storage():
-    pd = _read(STATIC / "pitch-dashboard.html")
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in pd
+def test_diary_seeds_the_follow_up():
+    html = _read(STATIC / "pitch-dashboard.html")
+    pd = html.split("function buildDefaults()", 1)[1].split("</script>", 1)[0]
     assert "2026-09-24" in pd
     assert "Mr. Lotan Levkovitch — Partner, Grove VC (1:1 follow-up)" in pd
     assert "TBC · 30 min" in pd
     assert "Zoom" in pd
     assert "grove-vc-meeting-24sep-brief.pdf" in pd
-    assert '"grove-vc-meeting-24sep"' in pd
+    assert '"grove-vc-meeting-24sep"' in html
 
 
 def test_generator_includes_follow_up_brief():

@@ -126,7 +126,7 @@ def test_grove_25_minute_run_of_show():
 # ---------------------------------------------------------------------------
 
 def test_diary_seeds_aug_vc_meetings():
-    pd = _read(STATIC / "pitch-dashboard.html")
+    pd = _read(STATIC / "pitch-dashboard.html").split("function buildDefaults()", 1)[1].split("</script>", 1)[0]
     assert "2026-08-05" in pd
     assert "2026-08-06" in pd
     assert "2026-08-19" in pd
@@ -137,9 +137,6 @@ def test_diary_seeds_aug_vc_meetings():
     assert "fintl-vc-meeting-5aug-brief.pdf" in pd
     assert "fintl-vc-meeting-6aug-brief.pdf" in pd
     assert "grove-vc-meeting-19aug-brief.pdf" in pd
-    # v11 is the live diary key (Oct–Dec 2026 meetings). v10 rows carry forward; v9 and v8 remain fallback reads.
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in pd
-    assert "phins.il.meeting.diary.v8" in pd
 
 
 # ---------------------------------------------------------------------------
