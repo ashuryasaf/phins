@@ -72,12 +72,24 @@
 <script src="/investor-deck-lab.js"></script>
 <script>
 (() => {
-  const he = /frishman-deck\.he\.html$/i.test(location.pathname);
+  // The media lab injects this page with srcdoc, so location is about:srcdoc.
+  // embed=1 and the Hebrew alias live on the frame's data-src.
+  const frameAddress = () => {
+    try {
+      if (window.frameElement) {
+        return window.frameElement.getAttribute('data-src') || window.frameElement.getAttribute('src') || '';
+      }
+    } catch (_) { /* a sandboxed frame cannot read its element */ }
+    return '';
+  };
+  const frameSrc = frameAddress();
+  const insideFrame = !!(frameSrc && (location.protocol === 'about:' || !/frishman-deck/i.test(location.pathname || '')));
+  const he = /frishman-deck\.he\.html$/i.test(location.pathname || '') || /frishman-deck\.he\.html/i.test(frameSrc);
   const lang = he ? 'he' : 'en';
   document.documentElement.lang = lang;
   document.documentElement.dir = he ? 'rtl' : 'ltr';
   const other = he ? '/frishman-deck.html' : '/frishman-deck.he.html';
-  const params = new URLSearchParams(location.search);
+  const params = new URLSearchParams(insideFrame ? ((frameSrc.split('?')[1] || '').split('#')[0]) : location.search);
   params.delete('lang');
   const query = params.toString();
   const keep = (query ? '?' + query : '') + location.hash;
@@ -95,7 +107,7 @@
   } else {
     langLink.href = other + keep;
   }
-  const embedded = params.get('embed') === '1';
+  const embedded = params.get('embed') === '1' || frameSrc.indexOf('embed=1') !== -1;
   if (embedded) document.body.classList.add('is-embed');
   const copy = he
     ? { prev: 'הקודם', next: 'הבא', present: 'הצגה', script: 'תסריט', loading: 'טוען את התוכנית…', unavailable: 'המצגת לא נפתחה.', slide: (n, total) => `שקף ${n} מתוך ${total}` }
