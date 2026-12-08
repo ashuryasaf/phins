@@ -205,7 +205,11 @@ def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monk
             # print actions with a synthetic record, not real customer data.
             page.route("**/api/underwriting", lambda route: route.fulfill(json=[{
                 "id": "UW-PRINT", "customer_name": "A & B", "policy_type": "life_only",
-                "coverage_amount": 150000, "risk_score": "low", "status": "pending"
+                "coverage_amount": 150000, "risk_score": "", "risk_assessment": "low", "status": "pending"
+            }, {
+                "id": "UW-ZERO", "risk_score": 0, "risk_assessment": "high", "status": "pending"
+            }, {
+                "id": "UW-BLANK", "risk_score": "  ", "risk_assessment": None, "status": "pending"
             }]))
             page.goto(base + "/underwriter-dashboard.html?lang=he#review-queue")
             pw.expect(page.locator("#applications-list")).to_contain_text("UW-PRINT")
@@ -222,6 +226,13 @@ def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monk
                     pw.expect(report.locator("html")).to_have_attribute("dir", direction)
                     pw.expect(report.locator(".phins-doc-banner")).to_be_visible()
                     pw.expect(report.get_by_role("cell", name="A & B")).to_be_visible()
+                    pw.expect(report.get_by_role("cell", name="נמוך" if lang == "he" else "low", exact=True)).to_be_visible()
+                    for row_id, value in (("UW-ZERO", "0"), ("UW-BLANK", "לא תועד" if lang == "he" else "Not recorded")):
+                        row = report.get_by_role("row").filter(has=report.get_by_role("cell", name=row_id, exact=True))
+                        pw.expect(row.locator("td").nth(4)).to_have_text(value)
+                    if label == labels[0]:
+                        pw.expect(report.locator(".metric.ok strong")).to_have_text("1")
+                        pw.expect(report.locator(".metric.alert strong")).to_have_text("0")
                     pw.expect(report.locator(".phins-doc-body")).to_contain_text("150,000")
                     assert "Invalid Date" not in report.locator("body").inner_text()
                     report.locator(".phins-doc").screenshot(path=tmp_path / f"{'risk' if label == labels[0] else 'applications'}-{lang}.png")

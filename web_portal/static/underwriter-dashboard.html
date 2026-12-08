@@ -823,10 +823,17 @@
             const date = new Date(app.submitted_date || app.created_date || NaN);
             return Number.isNaN(date.getTime()) ? reportValue(null) : date.toLocaleDateString(reportLocale());
         }
+        function recordedRisk(app) {
+            for (const raw of [app.risk_score, app.risk_assessment]) {
+                const value = typeof raw === 'string' ? raw.trim() : raw;
+                if (value != null && value !== '') return value;
+            }
+            return null;
+        }
         function reportCells(app) {
             return `<td>${escapeHtml(app.id)}</td><td>${escapeHtml(app.customer_name || app.customer_id)}</td>
                 <td>${reportValue(app.policy_type)}</td><td>$${Number(app.coverage_amount || 0).toLocaleString(reportLocale())}</td>
-                <td>${reportValue(app.risk_score ?? app.risk_assessment)}</td>`;
+                <td>${reportValue(recordedRisk(app))}</td>`;
         }
         const reportHeadings = () => `<th>${rpt('ID','מזהה בקשה')}</th><th>${rpt('Customer','לקוח')}</th>
             <th>${rpt('Type','סוג')}</th><th>${rpt('Coverage','כיסוי')}</th><th>${rpt('Risk','סיכון')}</th>`;
@@ -837,7 +844,7 @@
             }
             
             const pending = lastApplicationsData.filter(a => (a.status || '').toLowerCase() === 'pending');
-            const risk = a => String(a.risk_score ?? a.risk_assessment ?? '').toLowerCase();
+            const risk = a => String(recordedRisk(a) ?? '').toLowerCase();
             const lowRisk = pending.filter(a => risk(a) === 'low');
             const mediumRisk = pending.filter(a => risk(a) === 'medium');
             const highRisk = pending.filter(a => risk(a) === 'high');
