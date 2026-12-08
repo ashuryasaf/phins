@@ -72,31 +72,54 @@
 <script src="/investor-deck-lab.js"></script>
 <script>
 (() => {
-  const he = /frishman-deck\.he\.html$/i.test(location.pathname);
+  function frameAddress() {
+    try {
+      if (window.frameElement) {
+        return window.frameElement.getAttribute('data-src') || window.frameElement.getAttribute('src') || '';
+      }
+    } catch (_) { /* a sandboxed frame cannot read its element */ }
+    return '';
+  }
+  // The media lab fetches this page and places the HTML in srcdoc. location
+  // is then about:srcdoc, so it never carries embed=1 or the Hebrew path.
+  // The frame's data-src is the address that was requested.
+  const framed = frameAddress();
+  const insideFrame = !!(framed && (location.protocol === 'about:' || !/frishman-deck/i.test(location.pathname || '')));
+  const params = new URLSearchParams(insideFrame ? ((framed.split('?')[1] || '').split('#')[0]) : location.search);
+  const he = (
+    /frishman-deck\.he\.html$/i.test(location.pathname || '') ||
+    /frishman-deck\.he\.html/i.test(framed)
+  );
   const lang = he ? 'he' : 'en';
   document.documentElement.lang = lang;
   document.documentElement.dir = he ? 'rtl' : 'ltr';
   const other = he ? '/frishman-deck.html' : '/frishman-deck.he.html';
-  const params = new URLSearchParams(location.search);
+  const embedded = params.get('embed') === '1' || framed.indexOf('embed=1') !== -1;
+  if (embedded) document.body.classList.add('is-embed');
   params.delete('lang');
   const query = params.toString();
   const keep = (query ? '?' + query : '') + location.hash;
   const langLink = document.getElementById('deck-lang');
   langLink.textContent = he ? 'English' : 'עברית';
-  const framed = window.parent && window.parent !== window;
-  if (framed) {
+  if (insideFrame || location.protocol === 'about:') {
     langLink.href = '#';
     langLink.addEventListener('click', event => {
       event.preventDefault();
+      // about:srcdoc serializes location.origin as "null". The parent is
+      // same-origin, so the message is addressed to the parent's origin.
+      let origin = '';
+      try { origin = window.parent.location.origin; } catch (_) {}
+      if (!origin || origin === 'null') {
+        try { origin = window.location.origin; } catch (_) { origin = ''; }
+      }
+      if (!origin || origin === 'null') return;
       try {
-        window.parent.postMessage({ type: 'phins-deck-lang', lang: he ? 'en' : 'he' }, window.location.origin);
+        window.parent.postMessage({ type: 'phins-deck-lang', lang: he ? 'en' : 'he' }, origin);
       } catch (_) {}
     });
   } else {
     langLink.href = other + keep;
   }
-  const embedded = params.get('embed') === '1';
-  if (embedded) document.body.classList.add('is-embed');
   const copy = he
     ? { prev: 'הקודם', next: 'הבא', present: 'הצגה', script: 'תסריט', loading: 'טוען את התוכנית…', unavailable: 'המצגת לא נפתחה.', slide: (n, total) => `שקף ${n} מתוך ${total}` }
     : { prev: 'Previous', next: 'Next', present: 'Present', script: 'Script sheet', loading: 'Loading the plan…', unavailable: 'The deck could not be opened.', slide: (n, total) => `Slide ${n} of ${total}` };

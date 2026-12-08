@@ -63,6 +63,17 @@ def test_story_names_the_three_conversations_and_binds_none():
         assert banned not in text and banned not in hebrew
 
 
+def test_srcdoc_frame_reads_embed_and_language_from_the_frame_address():
+    """The media lab injects this HTML with srcdoc, so location is about:srcdoc."""
+    html = PAGE.read_text(encoding="utf-8")
+    assert "frameElement" in html
+    assert "frishman-deck\\.he\\.html" in html
+    assert "location.protocol === 'about:'" in html
+    assert "framed.indexOf('embed=1')" in html
+    assert "phins-deck-lang" in html
+    assert "!embedded" in html
+
+
 def test_addressed_link_keeps_only_the_reader_controls():
     html = PAGE.read_text(encoding="utf-8")
     reading = confidential_access.frishman_deck_share_html("/frishman-deck.html", html)
@@ -159,5 +170,56 @@ def test_frishman_deck_page_shows_plan_figures_in_both_languages(monkeypatch, tm
             page.locator("#deck-title").click()
             page.keyboard.press("ArrowRight")
             assert page.locator("#deck-title").inner_text() != held
+            raw = page.evaluate(
+                """async () => {
+                  const token = localStorage.getItem('phins_token');
+                  const response = await fetch('/frishman-deck.he.html', {
+                    headers: {Authorization: 'Bearer ' + token},
+                    credentials: 'same-origin',
+                    cache: 'no-store'
+                  });
+                  if (!response.ok) throw new Error(String(response.status));
+                  return await response.text();
+                }"""
+            )
+            assert 'id="deck-count"' in raw
+            page.evaluate(
+                """(html) => {
+                  window.__deckLang = [];
+                  window.addEventListener('message', (event) => {
+                    if (event.data && event.data.type === 'phins-deck-lang') window.__deckLang.push(event.data.lang);
+                  });
+                  const frame = document.createElement('iframe');
+                  frame.id = 'srcdoc-probe';
+                  frame.setAttribute('data-src', '/frishman-deck.he.html?embed=1&edit=1');
+                  frame.setAttribute('style', 'width:1100px;height:720px;border:0');
+                  document.body.append(frame);
+                  frame.srcdoc = html;
+                }""",
+                raw,
+            )
+            probe = page.frame_locator("#srcdoc-probe")
+            pw.expect(probe.locator("html")).to_have_attribute("lang", "he")
+            pw.expect(probe.locator("html")).to_have_attribute("dir", "rtl")
+            pw.expect(probe.locator("#deck-title")).to_contain_text("פרישמן")
+            hosted = page.evaluate(
+                """() => {
+                  const doc = document.getElementById('srcdoc-probe').contentDocument;
+                  return {
+                    embed: doc.body.classList.contains('is-embed'),
+                    lab: doc.getElementById('deck-lab').innerHTML.trim(),
+                    href: doc.getElementById('deck-lang').getAttribute('href'),
+                    protocol: doc.defaultView.location.protocol
+                  };
+                }"""
+            )
+            assert hosted["protocol"] == "about:"
+            assert hosted["embed"] is True
+            assert hosted["lab"] == ""
+            assert hosted["href"] == "#"
+            page.evaluate(
+                """() => document.getElementById('srcdoc-probe').contentDocument.getElementById('deck-lang').click()"""
+            )
+            assert page.evaluate("() => window.__deckLang") == ["en"]
         finally:
             browser.close()
