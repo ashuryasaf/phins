@@ -2924,6 +2924,8 @@
               <option value="/investor-deck.he.html">Investor deck — 13 שקפים — עברית (NDA, protected view)</option>
               <option value="/reinsurer-deck.html">Swiss Re Israel meeting deck — 12 slides — English (NDA, reading copy)</option>
               <option value="/reinsurer-deck.he.html">Swiss Re Israel meeting deck — 12 שקפים — עברית (NDA, reading copy)</option>
+              <option value="/frishman-deck.html">Dr. Udi Frishman meeting deck — 13 Dec — English (NDA, reading copy)</option>
+              <option value="/frishman-deck.he.html">Dr. Udi Frishman meeting deck — 13 בדצמבר — עברית (NDA, reading copy)</option>
               <option value="/internal/frishman-presentation.html">Dr. Udi Frishman · Meeting presentation · מצגת הפגישה · 13 Dec · עברית / English</option>
               <option value="/internal/frishman-meeting.html">Dr. Udi Frishman · פגישת היכרות · Hebrew / English brief only</option>
               <option value="/corporate-legal-dashboard.html">Corporate, Legal &amp; Funding Center — for legal advisers (hub + 15 documents, reading copy)</option>
@@ -6364,9 +6366,11 @@
         </label>
         <p><time datetime="2026-12-13T12:00:00+02:00" data-he="יום ראשון, 13 בדצמבר 2026 · 12:00 שעון ישראל">Sunday 13 December 2026 · 12:00 Israel time</time> · <span data-he="משרדו של ד״ר פרישמן, רמת גן">Dr. Frishman’s office, Ramat Gan</span></p>
         <h2 data-he="ד״ר אודי פרישמן · מחיתום רפואי לחוות דעת שנייה">Dr. Udi Frishman · From medical underwriting to a second opinion</h2>
-        <p class="exec-subtitle" data-he="בדיקה חוזרת של החרגה רפואית: היכן יועץ בלתי תלוי יכול לעזור, מי מקבל החלטה וכיצד הספק מקבל תשלום. נתחיל בפיילוט; שותפות עסקית או השקעה הן שאלות נפרדות.">A second look at a medical exclusion: where an independent adviser helps, who decides, and how the supplier gets paid. Discuss a pilot first; investment or a business co-founder role is a separate question.</p>
+        <p class="exec-subtitle" data-he="שלוש שיחות, ואף אחת מהן אינה מחייבת: פיילוט תפעולי על מקרה מדומה, שיחה על מייסד עסקי שותף, ושיחת השקעה נפרדת. כל נתון הוא של התוכנית עצמה.">Three conversations, and none of them is a commitment: an operational pilot on a fictional case, a business co-founder discussion, and a separate investment discussion. Every figure is the plan’s own.</p>
         <div class="exec-dl-row">
-          <a class="exec-dl-btn" href="/internal/frishman-presentation.html" data-language-link data-he="הצגת מצגת הפגישה">Open meeting presentation</a>
+          <a class="exec-dl-btn" href="/frishman-deck.html" data-he-href="/frishman-deck.he.html" data-he="הצגת מצגת התוכנית">Present the plan-filled deck</a>
+          <a class="exec-dl-btn" href="/admin-media.html#frishman-deck" target="_blank" rel="noopener" data-he="צילום התסריט · מעבדת המדיה">Film the script · media lab</a>
+          <a class="exec-dl-btn" href="/internal/frishman-presentation.html" data-language-link data-he="הצגת שאלות הפגישה">Open discussion prompts</a>
           <a id="frishman-share-shortcut" class="exec-dl-btn pitch-nav-link" href="#confidential-share-admin" hidden data-he="הכנת קישור למצגת">Create presentation link</a>
           <a class="exec-dl-btn" href="/internal/frishman-presentation.pdf" data-he-href="/internal/frishman-presentation.he.pdf" download data-he="הורדת המצגת (PDF)">Download slides (PDF)</a>
           <a class="exec-dl-btn" href="/internal/frishman-meeting.html" data-language-link data-he="פתיחת תדריך הפגישה">Open meeting brief</a>
@@ -13694,7 +13698,7 @@
         var docSel = document.getElementById("share-document");
         var docPath = docSel ? docSel.value : "/pitch-dashboard.html";
         var isPlan = docPath.indexOf("/business-plan") === 0;
-        var isDeck = docPath.indexOf("/investor-deck") === 0 || docPath.indexOf("/reinsurer-deck") === 0;
+        var isDeck = docPath.indexOf("/investor-deck") === 0 || docPath.indexOf("/reinsurer-deck") === 0 || docPath.indexOf("/frishman-deck") === 0;
         var isLegalCenter = docPath === "/corporate-legal-dashboard.html";
         var ndaBox = document.getElementById("share-nda");
         var windowHours = parseInt((document.getElementById("share-window") || {}).value || "3", 10) || 3;
@@ -13808,7 +13812,7 @@
         var hint = document.getElementById("share-label-hint");
         if (!docSel || !ndaBox || !modeSel || !winSel) return;
         var isPlan = docSel.value.indexOf("/business-plan") === 0;
-        var isDeck = docSel.value.indexOf("/investor-deck") === 0 || docSel.value.indexOf("/reinsurer-deck") === 0;
+        var isDeck = docSel.value.indexOf("/investor-deck") === 0 || docSel.value.indexOf("/reinsurer-deck") === 0 || docSel.value.indexOf("/frishman-deck") === 0;
         var ndaLocked = isPlan || isDeck;
         var isLegalCenter = docSel.value === "/corporate-legal-dashboard.html";
         if (ndaLocked) { ndaBox.checked = true; ndaBox.disabled = true; } else { ndaBox.disabled = false; }
@@ -14300,7 +14304,7 @@
     picker.onchange = () => { PhinsViewerLanguage.choose(picker.value); render(picker.value); };
     document.getElementById('frishman-share-shortcut').addEventListener('click', () => {
       const doc = document.getElementById('share-document');
-      doc.value = '/internal/frishman-presentation.html';
+      doc.value = picker.value === 'he' ? '/frishman-deck.he.html' : '/frishman-deck.html';
       doc.dispatchEvent(new Event('change'));
     });
     window.addEventListener('storage', e => {

@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>PHINS · Dr. Udi Frishman · 13 December 2026</title>
+<link rel="icon" href="/phins-logo.svg">
+<link rel="stylesheet" href="/phins-document.css">
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; background: #eef2f7; color: #10233f; }
+  .deck-bar, .deck-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 12px 16px; background: #071428; color: #f7e2a0; }
+  .deck-brand { display: flex; gap: 10px; align-items: center; color: inherit; text-decoration: none; }
+  .deck-brand img { width: 36px; height: 36px; }
+  .deck-word { font-family: "Space Grotesk", Inter, sans-serif; font-weight: 700; letter-spacing: .04em; }
+  .deck-tag { font-size: 12px; color: #d7e2f2; }
+  .deck-actions, .deck-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .deck-btn, .deck-select { font: 600 14px/1.2 Inter, sans-serif; color: #10233f; background: #fff; border: 1px solid #c9a04e; border-radius: 8px; padding: 8px 12px; text-decoration: none; cursor: pointer; }
+  .deck-btn.primary { background: linear-gradient(180deg, #f7e2a0, #e3bf6f); border-color: transparent; }
+  .deck-stage { max-width: 1100px; margin: 18px auto; background: #fff; border-radius: 16px; overflow: hidden; box-shadow: 0 12px 32px rgba(7,20,40,.12); }
+  .deck-kicker { margin: 0 0 8px; color: #735317; font-weight: 700; letter-spacing: .04em; }
+  .deck-body { padding: clamp(20px, 4vw, 40px); }
+  .deck-body h1 { font-family: "Space Grotesk", Inter, sans-serif; font-size: clamp(1.8rem, 4vw, 3rem); line-height: 1.15; margin: 0 0 16px; }
+  .deck-body li { font-size: clamp(1.05rem, 2vw, 1.35rem); line-height: 1.5; margin: 0 0 14px; }
+  .deck-chart { direction: ltr; margin-top: 12px; }
+  .deck-chart svg { width: 100%; height: auto; }
+  .deck-film { margin-top: 16px; }
+  .deck-film video { width: min(100%, 640px); border-radius: 12px; background: #071428; }
+  #deck-script, #deck-sheet { max-width: 1100px; margin: 0 auto 24px; }
+  .script-card { background: #fff; border-radius: 12px; padding: 16px 18px; margin-top: 12px; }
+  .script-card p { white-space: pre-wrap; }
+  #deck-status { max-width: 1100px; margin: 12px auto; color: #5c6b82; }
+  :fullscreen .deck-stage { max-width: none; min-height: 100vh; margin: 0; border-radius: 0; }
+  @media print {
+    .deck-bar, .deck-foot, #deck-lab, #deck-status { display: none !important; }
+    .deck-stage { box-shadow: none; break-after: page; }
+  }
+</style>
+</head>
+<body>
+<header class="deck-bar">
+  <a class="deck-brand" data-phins-staff-link href="/pitch-dashboard.html#frishman-meeting-13dec">
+    <img src="/phins-logo.svg" alt="">
+    <div><div class="deck-word">PHINS</div><div class="deck-tag" id="deck-tag">Dr. Udi Frishman · 13 December 2026</div></div>
+  </a>
+  <div class="deck-actions">
+    <a class="deck-btn" id="deck-lang" href="/frishman-deck.he.html">עברית</a>
+    <button type="button" class="deck-btn" id="deck-prev">Previous</button>
+    <button type="button" class="deck-btn" id="deck-next">Next</button>
+    <button type="button" class="deck-btn primary" id="deck-full">Present</button>
+    <span data-phins-staff-only id="deck-sheet"><button type="button" class="deck-btn" id="deck-sheet-toggle">Script sheet</button></span>
+  </div>
+</header>
+<p id="deck-status" role="status">Loading the plan…</p>
+<article class="deck-stage" id="deck-stage" hidden>
+  <header class="phins-doc-banner">
+    <div class="phins-doc-brand"><img class="phins-doc-logo" src="/phins-logo.svg" alt=""><div><div class="phins-doc-wordmark">PHINS</div><div class="phins-doc-tagline" id="deck-edition"></div></div></div>
+  </header>
+  <div class="phins-doc-gold"></div>
+  <div class="deck-body">
+    <p class="deck-kicker" id="deck-kicker"></p>
+    <h1 id="deck-title"></h1>
+    <ol id="deck-bullets"></ol>
+    <div class="deck-chart" id="deck-chart"></div>
+    <div class="deck-film" id="deck-film"></div>
+  </div>
+</article>
+<section data-phins-staff-only id="deck-script" hidden></section>
+<section data-phins-staff-only id="deck-lab"></section>
+<footer class="deck-foot"><span id="deck-count"></span></footer>
+<script src="/investor-deck-lab.js"></script>
+<script>
+(() => {
+  const he = /frishman-deck\.he\.html$/i.test(location.pathname);
+  const lang = he ? 'he' : 'en';
+  document.documentElement.lang = lang;
+  document.documentElement.dir = he ? 'rtl' : 'ltr';
+  const other = he ? '/frishman-deck.html' : '/frishman-deck.he.html';
+  const keep = location.search.replace(/([?&])lang=[^&]*/g, '').replace(/^\?&/, '?').replace(/[?&]$/, '');
+  document.getElementById('deck-lang').href = other + keep;
+  document.getElementById('deck-lang').textContent = he ? 'English' : 'עברית';
+  const copy = he
+    ? { prev: 'הקודם', next: 'הבא', present: 'הצגה', script: 'תסריט', loading: 'טוען את התוכנית…', unavailable: 'המצגת לא נפתחה.', slide: (n, total) => `שקף ${n} מתוך ${total}` }
+    : { prev: 'Previous', next: 'Next', present: 'Present', script: 'Script sheet', loading: 'Loading the plan…', unavailable: 'The deck could not be opened.', slide: (n, total) => `Slide ${n} of ${total}` };
+  document.getElementById('deck-prev').textContent = copy.prev;
+  document.getElementById('deck-next').textContent = copy.next;
+  document.getElementById('deck-full').textContent = copy.present;
+  const sheetToggle = document.getElementById('deck-sheet-toggle');
+  if (sheetToggle) sheetToggle.textContent = copy.script;
+  const status = document.getElementById('deck-status');
+  status.textContent = copy.loading;
+  let index = 0;
+  let slides = [];
+  const text = (id, value) => { const node = document.getElementById(id); if (node) node.textContent = value || ''; };
+  function render() {
+    const slide = slides[index];
+    if (!slide) return;
+    document.getElementById('deck-stage').hidden = false;
+    text('deck-kicker', slide.kicker);
+    text('deck-title', slide.title);
+    const list = document.getElementById('deck-bullets');
+    list.replaceChildren();
+    (slide.bullets || []).forEach(line => { const item = document.createElement('li'); item.textContent = line; list.append(item); });
+    const chart = document.getElementById('deck-chart');
+    chart.replaceChildren();
+    if (slide.chart_svg) { const holder = document.createElement('div'); holder.innerHTML = slide.chart_svg; chart.append(holder); }
+    const film = document.getElementById('deck-film');
+    film.replaceChildren();
+    (slide.filmed || []).forEach(clip => {
+      if (!clip.playback_url) return;
+      const video = document.createElement('video');
+      video.controls = true; video.playsInline = true; video.preload = 'metadata'; video.src = clip.playback_url;
+      film.append(video);
+    });
+    text('deck-count', copy.slide(index + 1, slides.length));
+    document.getElementById('deck-prev').disabled = index === 0;
+    document.getElementById('deck-next').disabled = index === slides.length - 1;
+    const script = document.getElementById('deck-script');
+    if (script && !script.hidden) {
+      script.replaceChildren();
+      (slide.script || []).forEach(row => {
+        const card = document.createElement('article');
+        card.className = 'script-card';
+        const heading = document.createElement('h2');
+        heading.textContent = row.scene_key || '';
+        const spoken = document.createElement('p');
+        spoken.textContent = row.spoken || row.on_slide || '';
+        card.append(heading, spoken);
+        script.append(card);
+      });
+    }
+  }
+  function move(delta) { index = Math.max(0, Math.min(slides.length - 1, index + delta)); render(); }
+  document.getElementById('deck-prev').onclick = () => move(-1);
+  document.getElementById('deck-next').onclick = () => move(1);
+  document.getElementById('deck-full').onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
+  if (sheetToggle) sheetToggle.onclick = () => {
+    const script = document.getElementById('deck-script');
+    if (!script) return;
+    script.hidden = !script.hidden;
+    render();
+  };
+  document.addEventListener('keydown', event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      move((event.key === 'ArrowRight') === !he ? 1 : -1);
+    }
+  });
+  const headers = {};
+  try { const token = localStorage.getItem('phins_token'); if (token) headers.Authorization = 'Bearer ' + token; } catch (_) {}
+  fetch('/api/admin/media/frishman-deck/presentation?lang=' + lang, { headers, credentials: 'same-origin', cache: 'no-store' })
+    .then(response => response.json().then(data => ({ ok: response.ok, data })))
+    .then(result => {
+      if (!result.ok || !result.data || !Array.isArray(result.data.slides)) throw new Error((result.data && result.data.error) || copy.unavailable);
+      slides = result.data.slides;
+      text('deck-tag', result.data.part || '');
+      text('deck-edition', result.data.part || '');
+      document.title = 'PHINS · ' + (result.data.part || document.title);
+      status.textContent = '';
+      render();
+      const lab = document.getElementById('deck-lab');
+      if (lab && result.data.can_assign && window.InvestorDeckLab) {
+        InvestorDeckLab.mount(lab, { mode: 'edit', deck: 'frishman', lang });
+      }
+    })
+    .catch(error => { status.textContent = error.message || copy.unavailable; });
+})();
+</script>
+<script src="/phins-brand-mark.js"></script>
+</body>
+</html>

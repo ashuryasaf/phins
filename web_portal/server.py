@@ -6674,8 +6674,11 @@ def _investor_deck_store(lang: str = 'en') -> Dict[str, Any]:
 
 
 def _deck_store_name_for_key(scene_key: str) -> str:
-    """Scene stores by key prefix: ``re-`` reinsurer deck, ``he-`` Hebrew, else English."""
+    """Scene stores by key prefix: ``uf-`` Frishman, ``re-`` reinsurer, ``he-`` Hebrew, else English."""
     key = str(scene_key or '')
+    if key.startswith('uf-'):
+        from services.frishman_meeting_deck import store_name_for_key
+        return store_name_for_key(key)
     if key.startswith('re-'):
         # ``re-he-`` keys go to the reinsurer deck's own Hebrew store.
         from services.reinsurer_meeting_deck import store_name_for_key
@@ -6983,8 +6986,11 @@ def _deck_referenced_media_ids(scope: str = 'staff') -> set:
         return _investor_deck_media_ids()
     if scope == 'reinsurer':
         return _reinsurer_deck_media_ids()
+    if scope == 'frishman':
+        return _deck_scene_media_ids('frishman_deck_scenes', 'frishman_deck_scenes_he')
     if scope == 'staff':
-        return _investor_deck_media_ids() | _reinsurer_deck_media_ids()
+        return _investor_deck_media_ids() | _reinsurer_deck_media_ids() | _deck_scene_media_ids(
+            'frishman_deck_scenes', 'frishman_deck_scenes_he')
     return set()
 
 
@@ -7336,6 +7342,97 @@ def reinsurer_deck_presentation_view(
     body['photo_url'] = ''
     # The script sheet films through the same 15-second engines as the lab.
     # A reader who cannot assign gets an empty list, so the sheet stays a script.
+    body['engines'] = _deck_scene_engines() if can_assign else []
+    return body
+
+
+def frishman_deck_lab_view(lang: str = 'en') -> Dict[str, Any]:
+    """The Frishman meeting deck for the media lab. The baseline plan only."""
+    from services.investor_deck_video import stream_of
+    from services.frishman_meeting_deck import (
+        charts as frishman_charts,
+        meeting_facts,
+        normalize_lang,
+        page_path_for_lang,
+    )
+
+    language = normalize_lang(lang)
+    plan, meta = _investor_deck_plan()
+    scenes = _frishman_deck_scenes(plan, language)
+    stream = stream_of(scenes)
+    return {
+        'success': True,
+        'deck': 'frishman',
+        'meeting': meeting_facts(language),
+        'duration_seconds': 15,
+        'plan': meta,
+        'slide_count': len({scene['slide_no'] for scene in scenes}),
+        'scene_count': len(scenes),
+        'stream_count': len(stream),
+        'scenes': scenes,
+        'stream': stream,
+        'charts': frishman_charts(plan, language),
+        'engines': _deck_scene_engines(),
+        'photo_url': '',
+        'lang': language,
+        'page_path': page_path_for_lang(language),
+    }
+
+
+def _frishman_deck_scenes(plan: Dict[str, Any], lang: str = 'en') -> List[Dict[str, Any]]:
+    from services.investor_deck_video import scene_view
+    from services.frishman_meeting_deck import catalog as frishman_catalog, store_name_for_lang
+
+    raw = DESIGN_SETTINGS.get(store_name_for_lang(lang))
+    store = raw if isinstance(raw, dict) else {}
+    scenes = []
+    for spec in frishman_catalog(lang):
+        stored = store.get(spec['scene_key'])
+        record = stored if isinstance(stored, dict) else None
+        asset_id = str((record or {}).get('last_asset_id') or '')
+        asset = MEDIA_ASSETS.get(asset_id) if asset_id else None
+        brief = None
+        if isinstance(asset, dict):
+            brief = {
+                'type': str(asset.get('type') or ''),
+                'checksum': str(asset.get('checksum') or ''),
+                'playback_url': media_asset_url(asset) if str(asset.get('checksum') or '') else '',
+            }
+        reference_id = str((record or {}).get('reference_image_asset_id') or '')
+        scenes.append(scene_view(
+            spec,
+            record,
+            plan,
+            brief,
+            reference_url=_investor_deck_reference_url(reference_id),
+        ))
+    return scenes
+
+
+def frishman_deck_presentation_view(
+    *,
+    can_assign: bool,
+    plan_pair: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None,
+    lang: str = 'en',
+) -> Dict[str, Any]:
+    """The Frishman deck as slides. A share freezes the plan; nothing is written."""
+    from services.frishman_meeting_deck import (
+        charts as frishman_charts,
+        normalize_lang,
+        presentation_of as frishman_presentation,
+    )
+
+    language = normalize_lang(lang)
+    plan, meta = _investor_deck_plan() if plan_pair is None else plan_pair
+    if not meta.get('integrity_all_hold'):
+        raise ValueError('Plan identities do not hold. Nothing was shown.')
+    scenes = _frishman_deck_scenes(plan, language)
+    body = frishman_presentation(plan, scenes, chart_svgs=frishman_charts(plan, language), lang=language)
+    body['success'] = True
+    body['plan'] = meta
+    body['can_assign'] = bool(can_assign)
+    body['charts'] = frishman_charts(plan, language)
+    body['photo_url'] = ''
     body['engines'] = _deck_scene_engines() if can_assign else []
     return body
 
@@ -7848,7 +7945,10 @@ def seal_for_send_investor_deck(
 
 
 def _investor_deck_scene_from_lab(scene_key: str) -> Dict[str, Any]:
-    if str(scene_key).startswith('re-'):
+    if str(scene_key).startswith('uf-'):
+        from services.frishman_meeting_deck import lang_of_scene_key as _uf_lang
+        view = frishman_deck_lab_view(_uf_lang(scene_key))
+    elif str(scene_key).startswith('re-'):
         from services.reinsurer_meeting_deck import lang_of_scene_key as _re_lang
         view = reinsurer_deck_lab_view(_re_lang(scene_key))
     else:
@@ -24500,6 +24600,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         for scope, root in (
             ('investor', confidential_access.INVESTOR_DECK_SCOPE_ROOT),
             ('reinsurer', confidential_access.REINSURER_DECK_SCOPE_ROOT),
+            ('frishman', confidential_access.FRISHMAN_DECK_SCOPE_ROOT),
         ):
             try:
                 claims = confidential_access.verify_share_cookie(cookie, root)
@@ -24768,6 +24869,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         if not (
             confidential_access.is_investor_deck_page(url_path)
             or confidential_access.is_reinsurer_deck_page(url_path)
+            or confidential_access.is_frishman_deck_page(url_path)
         ):
             return html
         decision = getattr(self, '_confidential_decision', None)
@@ -25703,6 +25805,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                         confidential_access.is_business_plan_path(share_path)
                         or confidential_access.is_investor_deck_page(share_path)
                         or confidential_access.is_reinsurer_deck_page(share_path)
+                        or confidential_access.is_frishman_deck_page(share_path)
                     ):
                         nda_required = True
                         composition = self._business_plan_link_composition(body_data)
@@ -27923,6 +28026,64 @@ For claims or questions, please contact:
                 except Exception as exc:
                     self._set_json_headers(503)
                     self.wfile.write(json.dumps({'error': f'The reinsurer deck could not be prepared: {exc}'}).encode('utf-8'))
+                    return
+            self._set_json_headers(200)
+            self.wfile.write(json.dumps(payload, default=str).encode('utf-8'))
+            return
+
+        if path == '/api/admin/media/frishman-deck':
+            if not require_role(session, ['admin', 'media']):
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': 'Admin or Media access required'}).encode('utf-8'))
+                return
+            try:
+                payload = frishman_deck_lab_view(_deck_query_lang(qs))
+            except Exception as exc:
+                self._set_json_headers(503)
+                self.wfile.write(json.dumps({'error': f'The Frishman deck could not be prepared: {exc}'}).encode('utf-8'))
+                return
+            self._set_json_headers(200)
+            self.wfile.write(json.dumps(payload, default=str).encode('utf-8'))
+            return
+
+        if path == '/api/admin/media/frishman-deck/presentation':
+            decision = getattr(self, '_confidential_decision', None)
+            share_viewer = bool(decision and getattr(decision, 'is_share_viewer', False))
+            deck_lang = _deck_query_lang(qs)
+            if share_viewer:
+                try:
+                    composition = self._share_composition()
+                    if (
+                        not isinstance(composition, dict)
+                        or composition.get('legacy')
+                        or not isinstance(composition.get('saved_factors'), dict)
+                    ):
+                        raise LookupError('share composition unavailable')
+                    plan_pair = _investor_deck_plan_from_share(composition['saved_factors'])
+                    payload = frishman_deck_presentation_view(
+                        can_assign=False,
+                        plan_pair=plan_pair,
+                        lang=deck_lang,
+                    )
+                except Exception as exc:
+                    print(f'⚠️  [FRISHMAN DECK] share presentation unavailable: {exc}')
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps({'error': 'This link could not be prepared.'}).encode('utf-8'))
+                    return
+            else:
+                if not require_role(session, _INVESTOR_DECK_READ_ROLES):
+                    self._set_json_headers(403)
+                    self.wfile.write(json.dumps({'error': 'Staff access required'}).encode('utf-8'))
+                    return
+                try:
+                    payload = frishman_deck_presentation_view(
+                        can_assign=require_role(session, ['admin', 'media']),
+                        lang=deck_lang,
+                    )
+                except Exception as exc:
+                    status = 409 if 'identities do not hold' in str(exc) else 503
+                    self._set_json_headers(status)
+                    self.wfile.write(json.dumps({'error': str(exc)}).encode('utf-8'))
                     return
             self._set_json_headers(200)
             self.wfile.write(json.dumps(payload, default=str).encode('utf-8'))
@@ -44185,6 +44346,9 @@ For claims or questions, please contact:
             elif path == '/reinsurer-deck.he.html':
                 rel = 'reinsurer-deck.html'
                 static_url = '/reinsurer-deck.html'
+            elif path == '/frishman-deck.he.html':
+                rel = 'frishman-deck.html'
+                static_url = '/frishman-deck.html'
             file_path = os.path.join(ROOT, rel)
             allowed_root = ROOT
         
@@ -46901,6 +47065,7 @@ For claims or questions, please contact:
         if path in {
             '/api/admin/media/investor-deck', '/api/admin/media/investor-deck/send',
             '/api/admin/media/reinsurer-deck', '/api/admin/media/reinsurer-deck/send',
+            '/api/admin/media/frishman-deck', '/api/admin/media/frishman-deck/send',
         }:
             auth_header = self.headers.get('Authorization', '')
             token = auth_header.replace('Bearer ', '') if auth_header.startswith('Bearer ') else None
@@ -46932,6 +47097,8 @@ For claims or questions, please contact:
                     status_code, payload = 200, {
                         'success': True,
                         'message': (
+                            'Frishman deck scene saved. The plan was not changed.'
+                            if scene_key.startswith('uf-') else
                             'Reinsurer deck scene saved. The plan was not changed.'
                             if scene_key.startswith('re-')
                             else 'Investor deck scene saved. The plan was not changed.'

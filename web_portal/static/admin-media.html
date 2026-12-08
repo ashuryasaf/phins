@@ -1797,6 +1797,7 @@ Notes:
                     <button type="button" class="btn btn-secondary" id="investor-deck-lang-en" onclick="setInvestorDeckLanguage('en')">English</button>
                     <button type="button" class="btn btn-secondary" id="investor-deck-lang-he" onclick="setInvestorDeckLanguage('he')">עברית</button>
                     <button type="button" class="btn btn-secondary" id="investor-deck-reinsurer" onclick="setInvestorDeckChoice('reinsurer')">Swiss Re Israel · 16.12</button>
+                    <button type="button" class="btn btn-secondary" id="investor-deck-frishman" onclick="setInvestorDeckChoice('frishman')">Dr. Frishman · 13.12</button>
                     <a class="btn btn-secondary" id="investor-deck-present" href="/investor-deck.html?edit=1" target="_blank" rel="noopener">Present the deck</a>
                 </div>
             </div>
@@ -2602,9 +2603,11 @@ Notes:
         }
 
         function setInvestorDeckChoice(choice) {
-            investorDeckChoice = choice === 'reinsurer' ? 'reinsurer' : 'investor';
+            investorDeckChoice = choice === 'reinsurer' || choice === 'frishman' ? choice : 'investor';
             var page = investorDeckChoice === 'reinsurer'
                 ? (investorDeckLang === 'he' ? '/reinsurer-deck.he.html' : '/reinsurer-deck.html')
+                : investorDeckChoice === 'frishman'
+                    ? (investorDeckLang === 'he' ? '/frishman-deck.he.html' : '/frishman-deck.html')
                 : (investorDeckLang === 'he' ? '/investor-deck.he.html' : '/investor-deck.html');
             var frame = document.getElementById('investor-deck-frame');
             if (frame) {
@@ -2617,6 +2620,8 @@ Notes:
             if (title) {
                 title.textContent = investorDeckChoice === 'reinsurer'
                     ? 'Swiss Re Israel · 16 December 2026 · 12-slide meeting deck'
+                    : investorDeckChoice === 'frishman'
+                        ? 'Dr. Udi Frishman · 13 December 2026 · meeting deck and film script'
                     : 'Chapter 2 · 13-slide deck';
             }
             var reinsurerButton = document.getElementById('investor-deck-reinsurer');
@@ -2624,6 +2629,12 @@ Notes:
                 reinsurerButton.textContent = investorDeckChoice === 'reinsurer' ? 'Back to Part II' : 'Swiss Re Israel · 16.12';
                 reinsurerButton.setAttribute('onclick', investorDeckChoice === 'reinsurer'
                     ? "setInvestorDeckChoice('investor')" : "setInvestorDeckChoice('reinsurer')");
+            }
+            var frishmanButton = document.getElementById('investor-deck-frishman');
+            if (frishmanButton) {
+                frishmanButton.textContent = investorDeckChoice === 'frishman' ? 'Back to Part II' : 'Dr. Frishman · 13.12';
+                frishmanButton.setAttribute('onclick', investorDeckChoice === 'frishman'
+                    ? "setInvestorDeckChoice('investor')" : "setInvestorDeckChoice('frishman')");
             }
             mountInvestorDeckLab();
         }
@@ -2774,10 +2785,15 @@ Notes:
             if ((raw === 'reinsurer-deck' || raw === 'swiss-re') && investorDeckChoice !== 'reinsurer') {
                 setInvestorDeckChoice('reinsurer');
             }
+            if ((raw === 'frishman-deck' || raw === 'frishman') && investorDeckChoice !== 'frishman') {
+                setInvestorDeckChoice('frishman');
+            }
             const candidate = raw === 'deck' ? 'investor-deck'
                             : raw === 'investor' ? 'investor-deck'
                             : raw === 'reinsurer-deck' ? 'investor-deck'
                             : raw === 'swiss-re' ? 'investor-deck'
+                            : raw === 'frishman-deck' ? 'investor-deck'
+                            : raw === 'frishman' ? 'investor-deck'
                             : raw === 'growth' ? 'growth-agent'
                             : raw === 'join' ? 'customer-relations'
                             : raw === 'customer' ? 'customer-relations'

@@ -147,7 +147,7 @@ def scene_storage_key(slide_no: int, paragraph_no: int, lang: str = "en") -> str
 def lang_of_scene_key(key: str) -> str:
     """``he`` for Hebrew keys of either deck (``he-sNNpNN``, ``re-he-sNNpNN``)."""
     text = str(key or "").strip()
-    if text.startswith("he-") or text.startswith("re-he-"):
+    if text.startswith("he-") or text.startswith("re-he-") or text.startswith("uf-he-"):
         return "he"
     return "en"
 
@@ -228,6 +228,12 @@ def catalog(lang: str = "en") -> List[Dict[str, Any]]:
 
 def spec_for(key: str) -> Optional[Dict[str, Any]]:
     wanted = str(key or "").strip()
+    if wanted.startswith("uf-"):
+        # The Frishman meeting deck shares this scene machinery under its
+        # own key prefix; its catalog lives in services.frishman_meeting_deck.
+        from services.frishman_meeting_deck import spec_for as frishman_spec_for
+
+        return frishman_spec_for(wanted)
     if wanted.startswith("re-"):
         # The reinsurer meeting deck shares this scene machinery under its
         # own key prefix; its catalog lives in services.reinsurer_meeting_deck.
