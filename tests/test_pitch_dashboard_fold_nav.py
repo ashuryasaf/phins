@@ -108,7 +108,7 @@ def test_pitch_document_viewer_return_controls():
 
 
 def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monkeypatch, tmp_path):
-    """Run the meeting links against the portal, without opening individual files."""
+    """Prove audience-safe summaries, then test the separate staff print actions."""
     import os
     import shutil
     from urllib.parse import urlsplit
@@ -142,7 +142,20 @@ def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monk
                                urlsplit(route.request.url).netloc == urlsplit(base).netloc else route.abort())
             page.goto(base + "/pitch-dashboard.html#frishman-meeting-13dec")
             card = page.locator("#frishman-meeting-13dec")
-            card.locator('[href="/internal/frishman-meeting.html"]').click()
+            picker = card.get_by_role("combobox")
+            for lang, direction, pdf_suffix in (("en", "ltr", ""), ("he", "rtl", ".he")):
+                picker.select_option(lang)
+                pw.expect(card).to_have_attribute("dir", direction)
+                assert page.evaluate("localStorage.getItem('phins_language')") == lang
+                card.locator(".phins-meeting-banner").screenshot(path=tmp_path / f"meeting_picker_{lang}.png")
+                assert card.locator('a[href*="storyboards"]').get_attribute("href") == f"/supplier-portal.html?tab=storyboards&lang={lang}"
+                for prefix in ("/internal/frishman-meeting", "/internal/frishman-presentation",
+                               "/investor-docs/phins-unified-business-plan"):
+                    href = f"{prefix}{pdf_suffix}.pdf"
+                    with page.expect_download() as downloaded:
+                        card.locator(f'a[download][href="{href}"]').click()
+                    assert downloaded.value.path().read_bytes() == (REPO / "web_portal/static" / href[1:]).read_bytes()
+            card.locator('[href="/internal/frishman-meeting.html?lang=he"]').click()
             brief = page.frame_locator("#pitch-doc-frame")
             pw.expect(brief.locator("html")).to_have_attribute("dir", "rtl")
             pw.expect(brief.get_by_text("החלטה שנרצה לצאת איתה")).to_be_visible()
@@ -150,6 +163,15 @@ def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monk
             pw.expect(brief.locator("html")).to_have_attribute("dir", "ltr")
             pw.expect(brief.get_by_text("A decision to leave with")).to_be_visible()
             page.locator("#pitch-doc-close").click()
+            pw.expect(picker).to_have_value("en")
+            page.reload()
+            pw.expect(picker).to_have_value("en")
+            pw.expect(card.get_by_role("heading", name="Presenter’s route")).to_be_visible()
+            card.get_by_role("link", name="Meeting diary").click()
+            assert page.locator('#pitch-top a[href="#il-meeting-diary"]').evaluate("el => el.classList.contains('is-active')")
+            assert not page.locator('#pitch-top a[href="#investor-meeting-section"]').evaluate("el => el.classList.contains('is-active')")
+            page.locator('#pitch-top a[href="#frishman-meeting-13dec"]').click()
+            picker.select_option("he")
             paths = [card.locator(f'a[href*="#{anchor}"]').get_attribute("href")
                      for anchor in ("underwriting-review", "marketplace-outcomes")]
             calls = []
@@ -164,9 +186,46 @@ def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monk
             pw.expect(page.get_by_role("row", name="ייעוץ 1 1 0 0 0")).to_be_visible()
             page.set_viewport_size({"width": 1280, "height": 1200})
             page.locator(".desk-outcomes").screenshot(path=tmp_path / "marketplace_outcomes_he.png")
+            for label, direction, expected in (("הורדת דוח (HTML)", "rtl", "מחיר ללקוח"),
+                                               ("Download report (HTML)", "ltr", "Customer price")):
+                with page.expect_download() as downloaded:
+                    page.get_by_role("button", name=label).click()
+                report = downloaded.value.path().read_text()
+                assert f'dir="{direction}"' in report and expected in report and "178.00" in report
+                assert '<article class="phins-doc">' in report and 'class="phins-doc-gold"' in report
+                assert 'class="phins-doc-logo"><svg' in report or '<svg' in report.split('class="phins-doc-logo">')[1]
+                assert 'CUST-MEETING-TEST' not in report
+                if direction == "rtl":
+                    page.locator('.desk-controls').get_by_role("link", name="English").click()
+                    pw.expect(page.locator(".desk-outcomes")).to_have_attribute("dir", "ltr")
             assert ("GET", "/api/underwriting") not in calls
             assert ("GET", "/api/admin/suppliers/orders") not in calls
             assert ("GET", "/api/admin/suppliers/pending") not in calls
+            # Only the individual-file view reads the case book. Exercise both
+            # print actions with a synthetic record, not real customer data.
+            page.route("**/api/underwriting", lambda route: route.fulfill(json=[{
+                "id": "UW-PRINT", "customer_name": "A & B", "policy_type": "life_only",
+                "coverage_amount": 150000, "risk_score": "low", "status": "pending"
+            }]))
+            page.goto(base + "/underwriter-dashboard.html?lang=he#review-queue")
+            pw.expect(page.locator("#applications-list")).to_contain_text("UW-PRINT")
+            for lang, direction, labels, titles in (
+                ("he", "rtl", ("דוח סיכונים", "ייצוא PDF"), ("דוח הערכת סיכונים", "דוח בקשות חיתום")),
+                ("en", "ltr", ("Report", "Export PDF"), ("Risk Assessment Report", "Underwriting Applications Report")),
+            ):
+                page.locator("#uw-report-language").select_option(lang)
+                for label, title in zip(labels, titles):
+                    with page.expect_popup() as opened:
+                        page.get_by_role("button", name=label, exact=True).click()
+                    report = opened.value
+                    pw.expect(report).to_have_title(title)
+                    pw.expect(report.locator("html")).to_have_attribute("dir", direction)
+                    pw.expect(report.locator(".phins-doc-banner")).to_be_visible()
+                    pw.expect(report.get_by_role("cell", name="A & B")).to_be_visible()
+                    pw.expect(report.locator(".phins-doc-body")).to_contain_text("150,000")
+                    assert "Invalid Date" not in report.locator("body").inner_text()
+                    report.locator(".phins-doc").screenshot(path=tmp_path / f"{'risk' if label == labels[0] else 'applications'}-{lang}.png")
+                    report.close()
             page.set_viewport_size({"width": 390, "height": 844})
             page.goto(base + "/internal/frishman-meeting.html?lang=en")
             page.get_by_role("button", name="עברית").click()

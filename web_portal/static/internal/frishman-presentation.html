@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>PHINS · Dr. Udi Frishman · Meeting presentation</title>
+  <link rel="icon" href="/phins-logo.svg"><link rel="stylesheet" href="/phins-document.css">
+  <style>
+    .phins-doc { max-width:1100px }
+    :fullscreen .phins-doc { max-width:none; width:100%; min-height:100vh; margin:0; border-radius:0 }
+    .slide { min-height:min(45vh,450px); max-width:80ch; margin:auto; padding:clamp(1.2rem,4vw,3rem) 0 }
+    .slide h1,.slide h2 { font-size:clamp(1.7rem,4.2vw,3.2rem); line-height:1.15; margin:.3em 0 }
+    .slide p { font-size:clamp(1.05rem,2vw,1.4rem); line-height:1.55 }
+    .slide .topic { font:.8rem/1.5 Inter,sans-serif; font-weight:700; color:#735317; letter-spacing:.06em }
+    .slide .question { border-inline-start:4px solid var(--phins-gold); padding-inline-start:1rem; color:var(--phins-navy); font-weight:600 }
+    .controls { display:flex; flex-wrap:wrap; align-items:center; gap:.6rem }
+    .controls output { margin-inline-end:auto }
+    button { font:inherit; cursor:pointer }
+    .controls button,#language { color:var(--phins-navy); background:white; border:1px solid var(--phins-line); padding:.5em 1em; border-radius:6px }
+    button:disabled { opacity:.45;cursor:default }
+    @media print {
+      @page { size:A4 landscape; margin:12mm }
+      .controls,#language { display:none }
+      .phins-doc .phins-doc-banner { position:fixed; inset:0 0 auto; border-bottom:4px solid var(--phins-gold); print-color-adjust:exact; -webkit-print-color-adjust:exact }
+      .phins-doc .phins-doc-body { padding:0 }
+      .slide,.slide[hidden] { display:block !important; padding:32mm 4mm 0; min-height:0; max-width:100%; break-after:page }
+      .slide:last-child { break-after:auto }
+      .slide h1,.slide h2 { font-size:26pt }
+      .slide p { font-size:15pt }
+    }
+    @media(max-width:600px) { .phins-doc { margin:0; border-radius:0 } }
+  </style>
+  <script src="/viewer-language.js"></script>
+</head>
+<body>
+  <nav class="phins-doc-return" aria-label="ניווט / Navigation">
+    <span class="phins-doc-return-note" data-he="מצגת PHINS">PHINS presentation</span>
+    <span class="phins-doc-return-actions"><button type="button" class="phins-doc-back" data-he="חזרה">Go back</button>
+      <button type="button" class="phins-doc-close" data-he="סגירה">Close</button></span>
+  </nav>
+  <main class="phins-doc">
+    <header class="phins-doc-banner">
+      <div class="phins-doc-brand"><img class="phins-doc-logo" src="/phins-logo.svg" alt="">
+        <div><div class="phins-doc-wordmark">PHINS</div><div class="phins-doc-tagline" data-he="פגישת היכרות עם ד״ר אודי פרישמן">Meeting with Dr. Udi Frishman</div></div>
+      </div>
+      <button id="language" type="button" lang="he">עברית</button>
+    </header>
+    <div class="phins-doc-gold"></div>
+    <div class="phins-doc-body">
+      <section class="slide">
+        <p class="topic" data-he="יום ראשון, 13 בדצמבר 2026 · 12:00 שעון ישראל · רמת גן">Sunday, 13 December 2026 · 12:00 Israel time · Ramat Gan</p>
+        <h1 data-he="מתי חוות דעת רפואית משנה החלטה ביטוחית?">When does a medical opinion change an insurance decision?</h1>
+        <p data-he="ד״ר פרישמן, הקבוצה שלך מייעצת לסוכנים על חיתום, בוחנת תביעות שנדחו ומייעצת למעסיקים על ביטוח קבוצתי. נרצה לבחון יחד מה קורה מרגע שסוכן מערער על החרגה ועד שהמבוטח מקבל תשובה מנומקת.">Dr. Frishman, your group advises agents on underwriting, reviews denied claims and advises employers on group insurance. We’d like to trace what happens between an agent challenging an exclusion and a policyholder receiving a reasoned answer.</p>
+        <p class="question" data-he="איזה מידע בדרך כלל חסר לך בתחילת בדיקה כזאת?">What information is usually missing when that review reaches you?</p>
+      </section>
+      <section class="slide" hidden>
+        <p class="topic" data-he="התוכנית העסקית בישראל">The Israel business plan</p>
+        <h2 data-he="המבטח נושא בסיכון; PHINS מחברת את שלבי הטיפול">The carrier takes the risk. PHINS connects the work.</h2>
+        <p data-he="המוצר הראשון בתוכנית משלב ביטוח חיים וכיסוי לנכות קשה לפי יכולת לבצע פעולות יום־יום (ADL), באמצעות מבטח מורשה. PHINS מחברת בין קליטה, חיתום, טיפול בתביעות והזמנת שירותים.">The first planned product combines life cover with a severe-disability benefit based on activities of daily living (ADL), through a licensed carrier. PHINS connects intake, underwriting, claims and service orders.</p>
+        <p class="question" data-he="היכן כדאי להפנות תיק למומחה חיצוני, ובאילו מקרים החתם יכול להכריע לבדו?">Which files warrant an independent specialist, and which should the underwriter resolve directly?</p>
+      </section>
+      <section class="slide" hidden>
+        <p class="topic" data-he="חיתום · מקרה להמחשה">Underwriting · Illustrative case</p>
+        <h2 data-he="שני מסמכים, שתי תשובות שונות">Two documents give different answers</h2>
+        <p data-he="הצהרת הבריאות סותרת מסמך רפואי. בוט החיתום מסמן את הסתירה ומפנה למקור. החתם בודק את הראיות ומחליט אם לבקש הבהרה או חוות דעת נוספת; הבוט אינו מכריע.">A health declaration conflicts with a medical report. The Underwriting Bot flags the contradiction and points to its source. The underwriter reviews the evidence and decides whether to seek clarification or a second opinion.</p>
+        <p class="question" data-he="לפני בחינה מחדש של ההחרגה, איזה מסמך היית מבקש ומדוע?">Before reconsidering the exclusion, which document would you request, and why?</p>
+      </section>
+      <section class="slide" hidden>
+        <p class="topic" data-he="תביעות · חוות דעת עצמאית">Claims · Independent review</p>
+        <h2 data-he="חוות דעת תפקודית אינה החלטת תביעה">A functional opinion is not a claims decision</h2>
+        <p data-he="בתביעת נכות, בוט התביעות מרכז ראיות. הבודק מפריד בין הגדרת הפוליסה, התפקוד שתועד והמידע החסר. חוות הדעת מסבירה את הממצאים; ההחלטה נשארת בידי המבטח.">For a disability claim, the Claims Bot gathers evidence. The reviewer distinguishes the policy definition, the documented functional limitations and the evidence still needed. The specialist explains the findings; the carrier decides the claim.</p>
+        <p class="question" data-he="כיצד מפרידים בין ייצוג המבוטח, הערכה רפואית והכרעת המבטח?">How should advocacy for the insured, the medical assessment and the carrier’s decision stay independent?</p>
+      </section>
+      <section class="slide" hidden>
+        <p class="topic" data-he="זירת השירותים · מסירה ותשלום">Marketplace · Delivery and payment</p>
+        <h2 data-he="מסירת חוות דעת ותשלום לספק הם שני אירועים שונים">Delivering an opinion and paying the supplier are different events</h2>
+        <p data-he="מגדירים מראש שהלקוח יקבל חוות דעת מנומקת בכתב. הספק יכול להכין הסבר לשירות בלוח התסריט הפרטי שלו. עוקבים בנפרד אחרי המסירה, אישור הלקוח ומצב התשלום לספק.">Define the deliverable up front: a reasoned written opinion. The supplier can explain the service in its private storyboard. Track delivery, customer confirmation and settlement separately.</p>
+        <p class="question" data-he="מחיר ללקוח = עמלת הזירה + התמורה לספק. פרמיות ותגמולי תביעות נרשמים בנפרד ואינם הכנסה מייעוץ.">Customer price = marketplace commission + supplier proceeds. Premiums and claim payments stay on separate books; neither is consulting revenue.</p>
+      </section>
+      <section class="slide" hidden>
+        <p class="topic" data-he="החלטה לפגישה">Decision for this meeting</p>
+        <h2 data-he="איזה מקרה נבדוק יחד ראשון?">Which case should we review together first?</h2>
+        <p data-he="אפשר לבחור בבדיקה חוזרת של החרגה רפואית או בחוות דעת תפקודית לתביעה. נבחר מקרה מדומה, אחראי מקצועי מכל צד ותוצר כתוב. נמדוד זמן למענה, בקשות להשלמת מסמכים ומסירת חוות הדעת — לא את שיעור האישורים.">Choose an exclusion review or a functional opinion for a claim. Use a fictional case, name a clinical lead on each side and agree on a written deliverable. Measure turnaround, requests for evidence and delivery of the opinion—not the approval rate.</p>
+        <p class="question" data-he="האם מתאים לך לייעץ לפיילוט, לבחון תפקיד של מייסד עסקי שותף, או לקיים שיחת השקעה נפרדת? אין הנחה של התחייבות או הקצאת מניות.">Would you prefer to advise the pilot, explore a business co-founder role or have a separate investment conversation? No commitment or equity allocation is assumed.</p>
+      </section>
+    </div>
+    <footer class="phins-doc-foot controls">
+      <output id="position" aria-live="polite"></output>
+      <button id="prev" type="button" data-he="הקודם">Previous</button>
+      <button id="next" type="button" data-he="הבא">Next</button>
+      <button id="present" type="button" data-he="מסך מלא">Full screen</button>
+    </footer>
+  </main>
+  <script>
+    (() => {
+      const $ = id => document.getElementById(id);
+      const slides = [...document.querySelectorAll('.slide')];
+      let index = 0, lang = PhinsViewerLanguage.read('he');
+      function render() {
+        const he = lang === 'he';
+        document.documentElement.lang = lang;
+        document.documentElement.dir = he ? 'rtl' : 'ltr';
+        document.title = he ? 'PHINS · מצגת פגישה עם ד״ר אודי פרישמן' : 'PHINS · Dr. Udi Frishman · Meeting presentation';
+        PhinsViewerLanguage.labels(document, lang);
+        $('language').textContent = he ? 'English' : 'עברית';
+        $('language').lang = he ? 'en' : 'he';
+        slides.forEach((slide, i) => { slide.hidden = i !== index; });
+        $('position').textContent = he ? `שקף ${index + 1} מתוך ${slides.length}` : `Slide ${index + 1} of ${slides.length}`;
+        $('prev').disabled = index === 0;
+        $('next').disabled = index === slides.length - 1;
+      }
+      function move(delta) { index = Math.max(0, Math.min(slides.length - 1, index + delta)); render(); }
+      $('prev').onclick = () => move(-1);
+      $('next').onclick = () => move(1);
+      $('language').onclick = () => { lang = lang === 'he' ? 'en' : 'he'; PhinsViewerLanguage.choose(lang); render(); };
+      $('present').hidden = !document.fullscreenEnabled;
+      // Include the addressed-link watermark in full-screen mode.
+      $('present').onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
+      document.addEventListener('keydown', e => {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault(); move((e.key === 'ArrowRight') === (lang === 'en') ? 1 : -1);
+        }
+      });
+      render();
+    })();
+  </script>
+  <script src="/phins-doc-return.js"></script><script src="/phins-brand-mark.js"></script>
+</body>
+</html>

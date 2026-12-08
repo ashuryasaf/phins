@@ -25,19 +25,45 @@
     .phins-doc a { color:#154584; text-underline-offset:.2em }
     .lang { color:white; background:transparent; border:1px solid #e3bf6f; border-radius:20px; padding:7px 16px; font:inherit; cursor:pointer }
     .phins-doc .note { border-left:0; border-inline-start:4px solid var(--phins-gold) }
-    @media print { .lang { display:none } .path li { break-inside:avoid } }
+    @media print {
+      @page { size:A4; margin:10mm }
+      * { print-color-adjust:exact; -webkit-print-color-adjust:exact }
+      .lang { display:none } .path li, .note { break-inside:avoid }
+      .phins-doc { overflow:visible }
+      .phins-doc { font-size:10pt; line-height:1.28 }
+      .phins-doc .hero,.phins-doc .phins-doc-body,.phins-doc .phins-doc-foot { padding:8pt 12pt }
+      .phins-doc .hero h1 { font-size:19pt; max-width:none }
+      .phins-doc .hero p { max-width:none }
+      .phins-doc .phins-doc-banner { padding:6pt 12pt }
+      .phins-doc .phins-doc-body h2 { font-size:13pt }
+      .phins-doc .path li { padding-inline-start:24pt }
+      .phins-doc .path { gap:3pt; margin-block:3pt }
+      .phins-doc .phins-doc-body section + section { margin-block-start:5pt }
+      .phins-doc .note { padding:7pt; margin-block-end:0 }
+      .phins-doc .phins-doc-foot { padding:5pt 12pt; break-inside:avoid }
+      .phins-doc h2,.phins-doc h3,.phins-doc p { margin-block:3pt }
+      .phins-doc .sub,.phins-doc .phins-doc-foot { font-size:9pt }
+    }
     @media(max-width:600px) { .phins-doc { margin:0; border-radius:0 } }
   </style>
+  <script src="/viewer-language.js"></script>
   <script>
     function briefLanguage(lang) {
       document.documentElement.lang = lang;
       document.documentElement.dir = lang === 'en' ? 'ltr' : 'rtl';
       document.title = lang === 'en' ? 'PHINS · Meeting with Dr. Udi Frishman' : 'PHINS · פגישה עם ד״ר אודי פרישמן';
     }
-    briefLanguage(new URLSearchParams(location.search).get('lang') === 'en' ? 'en' : 'he');
+    briefLanguage(PhinsViewerLanguage.read('he'));
   </script>
 </head>
 <body>
+  <nav class="phins-doc-return" aria-label="ניווט במסמך / Document navigation">
+    <span class="phins-doc-return-note"><span class="he">מסמך PHINS</span><span class="en">PHINS document</span></span>
+    <span class="phins-doc-return-actions">
+      <button class="phins-doc-back" type="button"><span class="he">חזרה</span><span class="en">Go back</span></button>
+      <button class="phins-doc-close" type="button"><span class="he">סגירה</span><span class="en">Close</span></button>
+    </span>
+  </nav>
   <main class="phins-doc">
     <header class="phins-doc-banner">
       <div class="phins-doc-brand"><img class="phins-doc-logo" src="/phins-logo.svg" alt="">
@@ -110,12 +136,11 @@
   <script>
     document.getElementById('brief-language').addEventListener('click', function () {
       const lang = document.documentElement.lang === 'he' ? 'en' : 'he';
-      const url = new URL(location.href);
-      url.searchParams.set('lang', lang);
-      history.replaceState(null, '', url);
+      PhinsViewerLanguage.choose(lang);
       briefLanguage(lang);
     });
   </script>
   <script src="/phins-doc-return.js"></script>
+  <script src="/phins-brand-mark.js"></script>
 </body>
 </html>

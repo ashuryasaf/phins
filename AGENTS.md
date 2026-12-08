@@ -1052,6 +1052,12 @@ Environment variables commonly used:
  is staff-only (anonymous 401). Share viewers of a confidential
  page other than the business plan (which already has its own protected
  view) and the signed-copy HTML get `phins-capture-guard.js`.
+- **Frishman meeting:** On the pitch dashboard, **Staff · Share links** lists
+ the six-slide `/internal/frishman-presentation.html` separately from
+ `/internal/frishman-meeting.html` (the written brief). Each opens only its
+ own HTML. Readers switch English/Hebrew on the same link. Staff PDFs for
+ both documents and languages are rebuilt with
+ `python3 scripts/build_frishman_meeting_pdfs.py` (Playwright + Chromium).
 - **Link previews:** `GET /link-preview/<file>.png` (and
   `GET /link-preview.png?path=`) is a public 1200×630 card (navy/gold
   gradient, shield logo, document name) from `services/link_preview.py`.

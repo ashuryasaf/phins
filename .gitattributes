@@ -1,0 +1,2 @@
+# A Chromium PDF can start with more than 8 KiB of plain-text metadata.
+web_portal/static/internal/frishman-*.pdf binary

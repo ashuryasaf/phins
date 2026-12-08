@@ -41,6 +41,42 @@ def _read(p: Path) -> str:
     return p.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("suffix,heading", [("", "Where our work meets"), (".he", "פרישמן")])
+def test_meeting_pdf_is_a_complete_single_language_letterhead(suffix, heading):
+    from pypdf import PdfReader
+
+    reader = PdfReader(INTERNAL / f"frishman-meeting{suffix}.pdf")
+    assert len(reader.pages) == 1
+    page = reader.pages[0]
+    assert float(page.mediabox.width) == pytest.approx(595, abs=1)
+    assert float(page.mediabox.height) == pytest.approx(842, abs=1)
+    text = page.extract_text()
+    assert heading in text and "ALL RIGHTS RESERVED" in text and "PHINS" in text
+    assert "12:00" in text and "2026" in text
+    assert ("A decision to leave with" in text) == (suffix == "")
+    assert ("החלטה" in text) == (suffix == ".he")
+    links = {a.get_object()["/A"]["/URI"] for a in page["/Annots"]}
+    assert len([uri for uri in links if uri.startswith("https://udif.co.il/")]) == 3
+    assert f"https://www.phins.ai/business-plan{suffix}.html#plan-exec" in links
+    assert f"https://www.phins.ai/business-plan{suffix}.html#appendix-f" in links
+
+
+@pytest.mark.parametrize("suffix", ["", ".he"])
+def test_presentation_pdf_has_one_branded_landscape_page_per_slide(suffix):
+    from pypdf import PdfReader
+
+    pages = PdfReader(INTERNAL / f"frishman-presentation{suffix}.pdf").pages
+    assert len(pages) == 6
+    for page in pages:
+        assert float(page.mediabox.width) == pytest.approx(842, abs=1)
+        assert float(page.mediabox.height) == pytest.approx(595, abs=1)
+        text = page.extract_text()
+        assert "ALL RIGHTS RESERVED" in text
+        assert ("פרישמן" in text) == bool(suffix)
+        assert ("Meeting with Dr. Udi Frishman" in text) == (not suffix)
+    assert ("No commitment" if not suffix else "מניות") in pages[-1].extract_text()
+
+
 # ---------------------------------------------------------------------------
 # Shared jsPDF brand helper
 # ---------------------------------------------------------------------------

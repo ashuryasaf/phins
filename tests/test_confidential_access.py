@@ -420,9 +420,74 @@ def test_frishman_meeting_brief_is_bilingual_and_opens_only_its_document(gate_to
             assert page.status_code == 200
             assert 'lang="he" dir="rtl"' in page.text
             assert "מהפניה ועד לתוצאה" in page.text and "from referral to outcome" in page.text
-        for target in ("/pitch-dashboard.html", "/business-plan.he.html", "/api/business-plan/model"):
+        for target in ("/pitch-dashboard.html", "/business-plan.he.html", "/api/business-plan/model",
+                       "/internal/frishman-presentation.html", "/internal/frishman-meeting.pdf",
+                       "/internal/frishman-meeting.he.pdf"):
             assert reader.get(f"{BASE_URL}{target}", timeout=10).status_code == 401
         assert share_store.get_share(share["id"])["remaining_uses"] == 0
+
+
+def test_staff_share_picker_opens_only_the_frishman_presentation(gate_token, share_store, monkeypatch, tmp_path):
+    import json
+    import shutil
+    from urllib.parse import urlsplit
+    from web_portal import server as portal
+
+    pw = pytest.importorskip("playwright.sync_api")
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    if not chrome:
+        pytest.skip("Chrome/Chromium not installed")
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 500)
+    path = "/internal/frishman-presentation.html"
+    with pw.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=chrome)
+        try:
+            staff, guest = browser.new_context(), browser.new_context()
+            for context in (staff, guest):
+                context.route("**/*", lambda route: route.continue_() if
+                              urlsplit(route.request.url).netloc == urlsplit(BASE_URL).netloc else route.abort())
+            auth = staff.request.post(BASE_URL + "/api/confidential/admin-unlock", data={
+                "username": "admin", "password": "admin123", "next": "/pitch-dashboard.html"
+            })
+            assert auth.status == 200
+            staff.add_init_script(f"localStorage.setItem('phins_auth_token', {json.dumps(auth.json()['token'])})")
+            page = staff.new_page()
+            page.goto(BASE_URL + "/pitch-dashboard.html#confidential-share-admin")
+            select = page.locator("#share-document")
+            pw.expect(select.locator(f'option[value="{path}"]')).to_have_text(
+                "Dr. Udi Frishman · Meeting presentation · מצגת הפגישה · 13 Dec · עברית / English")
+            select.select_option(path)
+            page.locator("#share-password").fill("meeting-demo-only")
+            page.locator("#share-label").fill("Meeting reader")
+            with page.expect_response(lambda r: r.request.method == 'POST' and r.url.endswith('/api/confidential/shares')) as result:
+                page.locator("#confidential-share-form button[type=submit]").click()
+            assert result.value.status == 201
+            share = result.value.json()["share"]
+            link = page.locator("#confidential-share-result a").first
+            pw.expect(link).to_have_attribute("href", BASE_URL + share["share_url_path"])
+            child = guest.new_page()
+            child.goto(link.get_attribute("href"))
+            form = child.locator("#share-unlock-form")
+            form.locator('input[type=password]').fill("meeting-demo-only")
+            form.locator('[type=submit]').click()
+            pw.expect(child.locator("#position")).to_have_text("שקף 1 מתוך 6")
+            child.locator("#next").click()
+            child.locator("#language").click()
+            pw.expect(child.locator("html")).to_have_attribute("dir", "ltr")
+            pw.expect(child.locator("#position")).to_have_text("Slide 2 of 6")
+            pw.expect(child.get_by_role("heading", name="The carrier takes the risk. PHINS connects the work.")).to_be_visible()
+            child.keyboard.press("ArrowRight")
+            child.locator("#language").click()
+            pw.expect(child.locator("#position")).to_have_text("שקף 3 מתוך 6")
+            pw.expect(child.locator("#phins-capture-watermark")).to_be_attached()
+            child.locator(".phins-doc").screenshot(path=tmp_path / "shared-presentation-he.png")
+            assert share_store.get_share(share["id"])["remaining_uses"] == 0
+            for closed in ["/pitch-dashboard.html", "/internal/frishman-meeting.html",
+                           "/business-plan.html", "/api/admin/cashflow/marketplace-outcomes",
+                           "/internal/frishman-presentation.pdf", "/internal/frishman-presentation.he.pdf"]:
+                assert guest.request.get(BASE_URL + closed).status in (401, 403), closed
+        finally:
+            browser.close()
 
 
 def test_http_legal_document_denied_without_token(gate_token):
