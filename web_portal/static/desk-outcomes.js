@@ -1,19 +1,16 @@
 // Aggregate-only views inside the staff desks. Read no individual cases or orders here.
 window.PhinsDeskOutcomes = (() => {
   'use strict';
-  const requested = new URLSearchParams(location.search).get('lang');
-  let saved;
-  try { saved = localStorage.getItem('phins_language'); } catch (_) {}
-  const he = (['en', 'he'].includes(requested) ? requested : saved) === 'he';
+  let he = PhinsViewerLanguage.read('en') === 'he';
   const text = (en, hebrew) => he ? hebrew : en;
-  const locale = he ? 'he-IL' : 'en-US';
+  const locale = () => he ? 'he-IL' : 'en-US';
   const endpoints = {
     marketplace: '/api/admin/cashflow/marketplace-outcomes',
     underwriting: '/api/assessment-center/underwriting-review'
   };
   const titles = {
-    marketplace: text('Order outcomes & cash flow', 'תוצאות הזמנות ותזרים כספים'),
-    underwriting: text('Underwriting review & agent evidence', 'בקרת חיתום ותיעוד עבודת הסוכנים')
+    get marketplace() { return text('Order outcomes & cash flow', 'תוצאות הזמנות ותזרים כספים'); },
+    get underwriting() { return text('Underwriting review & agent evidence', 'בקרת חיתום ותיעוד עבודת הסוכנים'); }
   };
   function node(tag, value) {
     const el = document.createElement(tag);
@@ -25,12 +22,14 @@ window.PhinsDeskOutcomes = (() => {
   }
   function count(n) {
     if (!Number.isSafeInteger(n) || n < 0) throw Error();
-    return n.toLocaleString(locale);
+    return n.toLocaleString(locale());
   }
   function metrics(section, items) {
-    const dl = node('dl');
+    const dl = node('dl'); dl.className = 'metric-grid';
     for (const [label, value] of items) {
-      const cell = node('div'); cell.append(node('dt', label), node('dd', value)); dl.append(cell);
+      const cell = node('div'), term = node('dt'), amount = node('dd');
+      cell.className = 'metric'; term.append(node('span', label)); amount.append(node('strong', value));
+      cell.append(term, amount); dl.append(cell);
     }
     section.append(dl);
   }
@@ -49,7 +48,7 @@ window.PhinsDeskOutcomes = (() => {
           'הסכומים אינם מוצגים: יש לבדוק את המטבע ואת חלוקת המחיר בלשונית העסקאות.'));
         continue;
       }
-      const fmt = new Intl.NumberFormat(locale, { style: 'currency', currency: line.currency });
+      const fmt = new Intl.NumberFormat(locale(), { style: 'currency', currency: line.currency });
       const money = n => { if (!Number.isFinite(n)) throw Error(); return fmt.format(n); };
       metrics(body, [
         [text('Customer price', 'מחיר ללקוח'), money(line.customer_price)],
@@ -102,6 +101,8 @@ window.PhinsDeskOutcomes = (() => {
   async function show(kind, token) {
     const root = document.querySelector(`[data-desk-outcome="${kind}"]`);
     if (!root || !endpoints[kind]) return;
+    he = PhinsViewerLanguage.read('en') === 'he';
+    labels();
     root.lang = he ? 'he' : 'en'; root.dir = he ? 'rtl' : 'ltr';
     const controls = node('div'); controls.className = 'desk-controls';
     const reload = node('button', text('Refresh summary', 'רענון הסיכום')); reload.type = 'button';
@@ -109,9 +110,21 @@ window.PhinsDeskOutcomes = (() => {
     const languageUrl = new URL(location.href);
     languageUrl.searchParams.set('lang', he ? 'en' : 'he');
     languageUrl.hash = kind === 'marketplace' ? 'marketplace-outcomes' : 'underwriting-review';
-    controls.append(reload, link(he ? 'English' : 'עברית', languageUrl));
+    const language = link(he ? 'English' : 'עברית', languageUrl);
+    language.onclick = e => {
+      if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        PhinsViewerLanguage.choose(he ? 'en' : 'he');
+        location.reload();
+      }
+    };
+    controls.append(reload, language);
     const status = node('p', text('Reading the book…', 'נתוני הספר נטענים…')); status.setAttribute('role', 'status');
-    root.replaceChildren(node('h2', titles[kind]), controls, status);
+    const banner = node('header'), shield = node('img');
+    banner.className = 'phins-meeting-banner';
+    shield.src = '/phins-logo.svg'; shield.alt = 'PHINS'; shield.width = shield.height = 40;
+    banner.append(shield, node('h2', titles[kind]));
+    root.replaceChildren(banner, controls, status);
     try {
       if (!token) throw Error();
       const response = await fetch(endpoints[kind], {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store'});
@@ -121,6 +134,21 @@ window.PhinsDeskOutcomes = (() => {
       // Older responses cannot replace a newer read or restore its action links.
       if (!root.contains(status)) return;
       status.replaceWith(body);
+      const report = node('button', text('Download report (HTML)', 'הורדת דוח (HTML)'));
+      report.type = 'button';
+      report.onclick = async () => {
+        report.disabled = true;
+        try {
+          // Serialize only the rendered aggregate, never the surrounding staff desk.
+          const html = await PhinsDocument.render({lang: root.lang, title: titles[kind],
+            eyebrow: titles[kind], body: body.outerHTML,
+            footer: text('Source: recorded PHINS workflow', 'מקור: נתוני התהליך המתועדים ב־PHINS')});
+          PhinsDocument.save(`PHINS-${kind}-${root.lang}.html`, html);
+        } catch (_) {
+          warning(controls, text('Report unavailable. Try again.', 'הדוח אינו זמין. נסו שוב.'));
+        } finally { report.disabled = false; }
+      };
+      controls.append(report);
       if (kind === 'marketplace') controls.append(link(text('Review settlements', 'בדיקת תשלומים לספקים'), '#tab-settlements'),
         link(text('Inspect transactions', 'בדיקת עסקאות'), '#tab-transactions'));
       else controls.append(link(text('Open individual review files', 'פתיחת תיקים לבדיקה פרטנית'), '#review-queue'));
@@ -129,6 +157,12 @@ window.PhinsDeskOutcomes = (() => {
     }
   }
   function labels() {
+    he = PhinsViewerLanguage.read('en') === 'he';
+    if (document.querySelector('[data-desk-outcome]')) {
+      document.documentElement.lang = he ? 'he' : 'en';
+      document.documentElement.dir = he ? 'rtl' : 'ltr';
+      PhinsViewerLanguage.labels(document, he ? 'he' : 'en');
+    }
     document.querySelectorAll('[data-desk-link]').forEach(el => {
       if (titles[el.dataset.deskLink]) {
         el.textContent = titles[el.dataset.deskLink];
@@ -137,5 +171,5 @@ window.PhinsDeskOutcomes = (() => {
     });
   }
   document.addEventListener('DOMContentLoaded', labels);
-  return {show};
+  return {show, labels};
 })();

@@ -465,19 +465,21 @@
     }
   </style>
   <link rel="stylesheet" href="/phins-theme.css">
+  <link rel="stylesheet" href="/phins-surface.css">
+  <link rel="stylesheet" href="/desk-outcomes.css">
 </head>
-<body>
+<body class="phins-unified">
   <header class="phins-header">
     <div class="phins-header-inner">
       <a href="/supplier-portal.html" class="phins-logo">
         <div class="phins-logo-icon"><img src="/phins-logo.svg" alt="PHINS emblem"></div>
         <span class="phins-logo-text">PHINS</span>
       </a>
-      <button class="mobile-menu-btn" type="button" onclick="toggleMobileMenu()">Menu</button>
+      <button class="mobile-menu-btn" type="button" onclick="toggleMobileMenu()" data-he="תפריט">Menu</button>
       <nav class="phins-nav" id="mobile-nav">
-        <a href="/supplier-portal.html">Portal</a>
+        <a href="/supplier-portal.html" data-he="פורטל הספקים">Portal</a>
         <span class="muted-text" id="whoami">Loading session...</span>
-        <a href="#" onclick="logout(); return false;" class="btn-logout">Logout</a>
+        <a href="#" onclick="logout(); return false;" class="btn-logout" data-he="יציאה">Logout</a>
       </nav>
     </div>
   </header>
@@ -532,7 +534,7 @@
     </section>
 
     <section id="desk-section" data-section="supplier-desk">
-    <h2 style="margin:0 0 12px">Supplier desk</h2>
+    <h2 style="margin:0 0 12px" data-he="שולחן הספק">Supplier desk</h2>
     <p class="muted-text" id="desk-billing" style="margin:0 0 12px">Products, services, delivery, approval, billing, balance, and invoices from the supplier books.</p>
     <div class="dashboard-grid" id="desk-summary">
       <div class="stat-card">
@@ -584,16 +586,17 @@
 
     <!-- Tabs -->
     <div class="tabs">
-      <div class="tab active" data-tab="offers">My Offers</div>
-      <div class="tab" data-tab="orders">Orders</div>
-      <div class="tab" data-tab="settlements">Settlements</div>
-      <div class="tab" data-tab="profile">Profile</div>
-      <button class="tab" type="button" data-tab="storyboards">Storyboards · לוחות סיפור</button>
+      <div class="tab active" data-tab="offers" data-he="ההצעות שלי">My Offers</div>
+      <div class="tab" data-tab="orders" data-he="הזמנות">Orders</div>
+      <div class="tab" data-tab="settlements" data-he="תשלומים">Settlements</div>
+      <div class="tab" data-tab="profile" data-he="פרופיל">Profile</div>
+      <button class="tab" type="button" data-tab="storyboards" data-he="לוחות סיפור">Storyboards</button>
     </div>
 
     <div class="tab-content" id="tab-storyboards" data-no-i18n>
       <section class="card" id="supplier-storyboard-editor" aria-labelledby="sb-heading">
-        <div class="sb-tools">
+        <div class="sb-tools phins-meeting-banner">
+          <img src="/phins-logo.svg" alt="PHINS" width="40" height="40">
           <h3 id="sb-heading">Private storyboards</h3>
           <button type="button" class="btn btn-outline" id="sb-language">עברית</button>
         </div>
@@ -2119,6 +2122,7 @@
       if (e.target.classList.contains('modal')) closeOfferModal();
     });
   </script>
+  <script src="/viewer-language.js"></script>
   <script src="/supplier-storyboards.js"></script>
   <script src="/ui-clarity.js"></script>
 </body>

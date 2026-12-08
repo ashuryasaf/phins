@@ -369,13 +369,14 @@ def test_storyboard_database_refusal_never_falls_back_to_memory(storyboard_desk,
     assert call(writer)[0]["items"] == []
 
 
-def test_storyboard_browser_edits_reorders_and_reopens_a_hebrew_draft(storyboard_desk):
+def test_storyboard_browser_edits_reorders_and_reopens_a_hebrew_draft(storyboard_desk, monkeypatch):
     """Optional real-browser integration check; API tests do not depend on Chrome."""
     pw = pytest.importorskip("playwright.sync_api")
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     if not chrome:
         pytest.skip("Chrome/Chromium not installed")
     _, _, token, call = storyboard_desk
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 500)  # Multiple full navigations in one test.
     writer = token("supplier")
     url = os.environ["TEST_BASE_URL"] + "/supplier-portal.html?tab=storyboards&lang=he"
     with pw.sync_playwright() as runtime:
@@ -388,6 +389,10 @@ def test_storyboard_browser_edits_reorders_and_reopens_a_hebrew_draft(storyboard
             pw.expect(editor).to_have_attribute("dir", "rtl")
             editor.get_by_label("שם לוח הסיפור").fill("סרטון שירות")
             editor.get_by_label("מה רואים בסצנה").fill("פתיחה")
+            editor.get_by_role("button", name="English").click()
+            pw.expect(editor.get_by_label("What the viewer sees")).to_have_value("פתיחה")
+            assert call(writer)[0]["items"] == []
+            editor.get_by_role("button", name="עברית").click()
             editor.get_by_role("button", name="הוספת סצנה").click()
             editor.get_by_label("מה רואים בסצנה").nth(1).fill("סיום")
             editor.get_by_role("button", name="הקדמה").nth(1).click()
@@ -400,6 +405,9 @@ def test_storyboard_browser_edits_reorders_and_reopens_a_hebrew_draft(storyboard
             pw.expect(editor).to_have_attribute("dir", "ltr")
             pw.expect(editor.get_by_label("Storyboard title")).to_have_value("סרטון שירות")
             pw.expect(editor.get_by_label("What the viewer sees").first).to_have_value("סיום")
+            page.goto(url.replace("&lang=he", ""))
+            pw.expect(editor).to_have_attribute("dir", "ltr")
+            pw.expect(editor.get_by_label("Storyboard title")).to_have_value("סרטון שירות")
             assert call(writer, {"id": board["id"], "revision": 1}, "/delete")[1] == 200
         finally:
             browser.close()

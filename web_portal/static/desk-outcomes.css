@@ -23,3 +23,22 @@
 .desk-outcomes .desk-warning { color: #793b07; border-inline-start: 3px solid #c38437; padding-inline-start: .7rem; }
 body:has(#tab-outcomes.active) :is(.dashboard-grid,#whoami),
 body.uw-summary-only .uw-workflow, body.uw-summary-only #assessment-modal { display: none; }
+/* The storyboard tab is a workspace, not a financial report. Other tabs keep
+   the full supplier overview and use the same underlying records. */
+body:has(#tab-storyboards.active) :is(#sales-section,.portal-header,#desk-billing,#desk-writes,#desk-section > .dashboard-grid) { display:none }
+.phins-meeting-banner {
+  color:#fff; background:linear-gradient(135deg,#060d1f 0%,#0e2f63 46%,#123f82 100%);
+  border-block-end:4px solid #c9a04e; border-radius:10px 10px 0 0;
+  padding:1rem 1.25rem; font-family:"Space Grotesk",Inter,sans-serif;
+}
+.desk-outcomes .phins-meeting-banner, #supplier-storyboard-editor .phins-meeting-banner {
+  display:flex; flex-wrap:wrap; align-items:center; gap:1rem; margin-block-end:1rem;
+}
+.phins-meeting-banner :is(h2,h3), .desk-outcomes .phins-meeting-banner h2,
+#supplier-storyboard-editor .phins-meeting-banner h3 { color:white; margin:0 }
+#supplier-storyboard-editor .phins-meeting-banner button { background:white;color:#0e2f63 }
+#frishman-meeting-13dec .exec-summary-banner { background:linear-gradient(135deg,#060d1f 0%,#0e2f63 46%,#123f82 100%) }
+#frishman-meeting-13dec .exec-summary-banner img { vertical-align:middle; margin-inline-end:.8rem }
+#frishman-meeting-13dec select { font:inherit; width:auto; padding:.35rem .65rem; border-radius:.4rem }
+#frishman-share-shortcut[hidden] { display:none }
+#frishman-meeting-13dec[dir=rtl] .pitch-fold-toggle { right:auto; left:22px }
