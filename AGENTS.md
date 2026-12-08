@@ -1053,10 +1053,15 @@ Environment variables commonly used:
  page other than the business plan (which already has its own protected
  view) and the signed-copy HTML get `phins-capture-guard.js`.
 - **Frishman meeting:** On the pitch dashboard, **Staff · Share links** lists
- the six-slide `/internal/frishman-presentation.html` separately from
+ the plan-filled `/frishman-deck.html` and `/frishman-deck.he.html` (NDA,
+ reading copy; figures from `compute_plan`, nothing written), the six-slide
+ `/internal/frishman-presentation.html` discussion prompts, and
  `/internal/frishman-meeting.html` (the written brief). Each opens only its
- own HTML. Readers switch English/Hebrew on the same link. Staff PDFs for
- both documents and languages are rebuilt with
+ own HTML. The media lab films the deck at `/admin-media.html#frishman-deck`:
+ scene keys `uf-sNNpNN` / `uf-he-sNNpNN`, stores `frishman_deck_scenes` and
+ `frishman_deck_scenes_he`, one 15-second spoken paragraph, seals separate
+ from the investor and Swiss Re decks. Staff PDFs for the brief and the
+ discussion prompts are rebuilt with
  `python3 scripts/build_frishman_meeting_pdfs.py` (Playwright + Chromium).
 - **Link previews:** `GET /link-preview/<file>.png` (and
   `GET /link-preview.png?path=`) is a public 1200×630 card (navy/gold

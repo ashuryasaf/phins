@@ -394,11 +394,15 @@
     // The reinsurer meeting deck (Swiss Re Israel, 16 December 2026) runs on
     // the same scene machinery under its own routes and page.
     function deckOf(root) {
-        return root && root.dataset && root.dataset.idlDeck === 'reinsurer' ? 'reinsurer' : 'investor';
+        var deck = root && root.dataset && root.dataset.idlDeck;
+        return deck === 'reinsurer' || deck === 'frishman' ? deck : 'investor';
     }
 
     function apiBase(root) {
-        return deckOf(root) === 'reinsurer' ? '/api/admin/media/reinsurer-deck' : '/api/admin/media/investor-deck';
+        var deck = deckOf(root);
+        if (deck === 'reinsurer') return '/api/admin/media/reinsurer-deck';
+        if (deck === 'frishman') return '/api/admin/media/frishman-deck';
+        return '/api/admin/media/investor-deck';
     }
 
     async function refresh(root, mode, images, state) {
@@ -459,19 +463,26 @@
         }
         var mode = options && options.mode === 'edit' ? 'edit' : 'watch';
         var images = options && options.images;
-        var deck = options && options.deck === 'reinsurer' ? 'reinsurer' : 'investor';
+        var requested = options && options.deck;
+        var deck = requested === 'reinsurer' || requested === 'frishman' ? requested : 'investor';
         var lang = options && options.lang === 'he' ? 'he' : 'en';
         target.dataset.idlLang = lang;
         target.dataset.idlDeck = deck;
         var state = { clips: [], cursor: 0, data: null, root: target, blocked: false };
         var presentPage = deck === 'reinsurer'
             ? (lang === 'he' ? '/reinsurer-deck.he.html' : '/reinsurer-deck.html')
+            : deck === 'frishman'
+                ? (lang === 'he' ? '/frishman-deck.he.html' : '/frishman-deck.html')
             : (lang === 'he' ? '/investor-deck.he.html' : '/investor-deck.html');
         var presentPath = presentPage + (mode === 'edit' ? '?edit=1' : '');
         var note = deck === 'reinsurer'
             ? (lang === 'he'
                 ? 'Swiss Re ישראל · 16 בדצמבר 2026. סצנה של 15 שניות לכל פסקה של מצגת הפגישה. השורה המדוברת היא הפסקה כפי שהתוכנית ממלאת אותה, כולל הנתונים. דבר אינו נוסף סביבה. חותם עברי לעולם אינו מחליף חותם אנגלי.'
                 : 'Swiss Re Israel · 16 December 2026. One 15-second scene per paragraph of the meeting deck. The film plays the scenes that exist, in order, and skips the rest. Charts are the plan’s own, shown beside the clip. The spoken line is the paragraph as the plan fills it, including its figures.')
+            : deck === 'frishman'
+                ? (lang === 'he'
+                    ? 'ד״ר אודי פרישמן · 13 בדצמבר 2026. סצנה של 15 שניות לכל פסקה. השורה המדוברת היא הפסקה כפי שהתוכנית ממלאת אותה, כולל הנתונים. דבר אינו נוסף סביבה, והתוכנית אינה נכתבת.'
+                    : 'Dr. Udi Frishman · 13 December 2026. One 15-second scene per paragraph. The spoken line is the paragraph as the plan fills it, including its figures. Nothing is added around it, and the plan is not written.')
             : lang === 'he'
                 ? 'חלק ב׳, סצנה של 15 שניות לכל פסקה. השורה המדוברת היא הפסקה העברית של המצגת, כולל הנתונים. דבר אינו נוסף סביבה.'
                 : 'Part II, one 15-second scene per paragraph. The film plays the scenes that exist, in order, and skips the rest. Charts and the founder portrait are the plan’s own, shown beside the clip. The spoken line is the paragraph as the plan fills it, including its figures.';
@@ -480,8 +491,11 @@
             '<button type="button" class="idl-btn secondary" data-idl-lang="he">עברית</button>';
         var presentLabel = deck === 'reinsurer'
             ? (lang === 'he' ? 'הצגת מצגת Swiss Re' : 'Present the Swiss Re deck')
+            : deck === 'frishman'
+                ? (lang === 'he' ? 'הצגת מצגת פרישמן' : 'Present the Frishman deck')
             : 'Present the 13 slides';
-        var labLink = deck === 'reinsurer' ? '/admin-media.html#reinsurer-deck' : '/admin-media.html#investor-deck';
+        var labLink = deck === 'reinsurer' ? '/admin-media.html#reinsurer-deck'
+            : deck === 'frishman' ? '/admin-media.html#frishman-deck' : '/admin-media.html#investor-deck';
         target.innerHTML = '<div class="idl' + (lang === 'he' ? ' is-he' : '') + '">' +
             '<div class="idl-stage">' +
             '<p class="idl-note">' + note + '</p>' +

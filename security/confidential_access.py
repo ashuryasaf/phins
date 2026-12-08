@@ -171,6 +171,26 @@ REINSURER_DECK_STAFF_BLOCKS = (
     "deck-mode", "deck-sheet-toggle", "deck-factors", "deck-script", "deck-sheet", "deck-lab",
 )
 
+# The Dr. Udi Frishman meeting deck (13 December 2026) in both languages.
+# A share of either page also authorises the other language and the
+# read-only presentation API. The media lab and the script sheet stay
+# outside a reader's copy.
+FRISHMAN_DECK_SCOPE_ROOT = "/frishman-deck.html"
+FRISHMAN_DECK_SCOPE_PATHS = (
+    "/frishman-deck.html",
+    "/frishman-deck.he.html",
+    "/api/admin/media/frishman-deck/presentation",
+)
+FRISHMAN_DECK_PAGES = (
+    "/frishman-deck.html",
+    "/frishman-deck.he.html",
+)
+FRISHMAN_DECK_SHARE_VIEW = "frishman-deck"
+FRISHMAN_DECK_READER_CONTROLS = INVESTOR_DECK_READER_CONTROLS
+FRISHMAN_DECK_STAFF_BLOCKS = (
+    "deck-sheet-toggle", "deck-script", "deck-sheet", "deck-lab",
+)
+
 # Request for legal services sent to NBA Law, English and Hebrew. Staff read
 # it with a session; an HTML edition can be opened on a share link, the PDF
 # and Markdown stay staff-only.
@@ -224,7 +244,7 @@ DEFAULT_CONFIDENTIAL_FILES = (
     "/business-plan.html",
     "/business-plan.he.html",
     LEGAL_CENTER_PATH,
-) + BUSINESS_PLAN_DOWNLOADS + CUSTOMER_COVER_SCOPE_PATHS + INVESTOR_DECK_PAGES + REINSURER_DECK_PAGES + NBA_LEGAL_SERVICES_REQUEST_FILES
+) + BUSINESS_PLAN_DOWNLOADS + CUSTOMER_COVER_SCOPE_PATHS + INVESTOR_DECK_PAGES + REINSURER_DECK_PAGES + FRISHMAN_DECK_PAGES + NBA_LEGAL_SERVICES_REQUEST_FILES
 
 # API endpoints that expose anchored signatures + signed content snapshots,
 # plus the business-plan APIs (the model is the document).
@@ -239,6 +259,7 @@ DEFAULT_CONFIDENTIAL_API_PATHS = (
     "/api/admin/media/investor-deck/presentation",
     "/api/investor-deck/founder-portrait",
     "/api/admin/media/reinsurer-deck/presentation",
+    "/api/admin/media/frishman-deck/presentation",
 )
 
 _TRUTHY = ("1", "true", "yes", "y", "on")
@@ -404,6 +425,8 @@ def share_scope_root(path: str) -> str:
         return INVESTOR_DECK_SCOPE_ROOT
     if normalized in REINSURER_DECK_SCOPE_PATHS:
         return REINSURER_DECK_SCOPE_ROOT
+    if normalized in FRISHMAN_DECK_SCOPE_PATHS:
+        return FRISHMAN_DECK_SCOPE_ROOT
     return normalized
 
 
@@ -666,6 +689,8 @@ def deck_share_html(path: str, html: str) -> str:
         return investor_deck_share_html(path, html)
     if is_reinsurer_deck_page(path):
         return reinsurer_deck_share_html(path, html)
+    if is_frishman_deck_page(path):
+        return frishman_deck_share_html(path, html)
     return html
 
 
@@ -686,14 +711,33 @@ def is_reinsurer_deck_page(path: str) -> bool:
     return normalized in REINSURER_DECK_PAGES
 
 
-def is_investor_deck_scope_path(path: str) -> bool:
-    """True for the investor-deck scope and the reinsurer meeting-deck scope.
+def frishman_deck_share_html(path: str, html: str) -> str:
+    """The Frishman meeting deck as the reader of an addressed link receives it."""
+    if not is_frishman_deck_page(path):
+        return html
+    return _deck_reading_copy(
+        path,
+        html,
+        view=FRISHMAN_DECK_SHARE_VIEW,
+        controls=FRISHMAN_DECK_READER_CONTROLS,
+        staff_blocks=FRISHMAN_DECK_STAFF_BLOCKS,
+    )
 
-    Both are read by the media role, which runs the deck labs without being
-    staff for the rest of the confidential library.
+
+def is_frishman_deck_page(path: str) -> bool:
+    """True for the Dr. Udi Frishman meeting-deck presentation page."""
+    normalized = normalize_request_path(path).rstrip("/")
+    return normalized in FRISHMAN_DECK_PAGES
+
+
+def is_investor_deck_scope_path(path: str) -> bool:
+    """True for the investor, reinsurer and Frishman meeting-deck scopes.
+
+    The media role reads these decks without becoming staff for the rest of
+    the confidential library.
     """
     normalized = normalize_request_path(path).rstrip("/")
-    return normalized in INVESTOR_DECK_SCOPE_PATHS or normalized in REINSURER_DECK_SCOPE_PATHS
+    return normalized in INVESTOR_DECK_SCOPE_PATHS or normalized in REINSURER_DECK_SCOPE_PATHS or normalized in FRISHMAN_DECK_SCOPE_PATHS
 
 
 def signing_secret(environ: Optional[Mapping[str, str]] = None) -> str:
