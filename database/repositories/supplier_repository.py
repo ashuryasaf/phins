@@ -12,12 +12,14 @@ Provides data-access methods for supplier-related tables:
 
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+import hashlib
 import json
 import logging
 
 from .base import BaseRepository
 from database.models import (
+    AgentArtifact,
     Supplier,
     SupplierInvitationCode,
     SupplierOffer,
@@ -58,6 +60,69 @@ class SupplierRepository(BaseRepository):
         except SQLAlchemyError as e:
             logger.error(f"Error loading suppliers: {e}")
         return result
+
+    def storyboard_desk_open(self, supplier_id):
+        # A peer may have closed a supplier since the local desk was loaded.
+        # Older registrations can exist only on the ordinary supplier desk;
+        # the caller has already checked that desk's active owner in all modes.
+        status = self.session.query(Supplier.status, Supplier.portal_active).filter_by(id=supplier_id).one_or_none()
+        return status is None or (status.status == "approved" and status.portal_active is True)
+
+    def _storyboards(self, supplier_id):
+        # Private drafts reuse the JSON artifact table, never an offer, a
+        # verification document, or a field exposed by the supplier directory.
+        return self.session.query(AgentArtifact).filter_by(
+            agent_id="supplier_portal", kind="storyboard", subject_type="supplier",
+            subject_id=supplier_id,
+        )
+
+    @staticmethod
+    def _read_storyboard(row):
+        if hashlib.sha256(row.payload_json.encode("utf-8")).hexdigest() != row.checksum:
+            raise ValueError("Invalid stored storyboard")
+        board = json.loads(row.payload_json)
+        if board["supplier_id"] != row.subject_id or board["id"] != row.id:
+            raise ValueError("Invalid stored storyboard owner")
+        return board
+
+    def storyboard_page(self, supplier_id, page, size):
+        rows = self._storyboards(supplier_id)
+        boards = rows.order_by(AgentArtifact.updated_date.desc(), AgentArtifact.id).offset(
+            (page - 1) * size
+        ).limit(size)
+        return [self._read_storyboard(row) for row in boards], rows.count()
+
+    def write_storyboard(self, supplier_id, board_id, revision, board):
+        """Create, edit or remove a private draft. Caller controls the transaction."""
+        from .agent_artifact_repository import canonical_payload
+
+        if board is not None:
+            text, digest = canonical_payload(board)
+        if revision is None:
+            try:
+                with self.session.begin_nested():
+                    self.session.add(AgentArtifact(
+                        id=board_id, subject_id=supplier_id, subject_type="supplier",
+                        agent_id="supplier_portal", kind="storyboard", payload_json=text, checksum=digest,
+                    ))
+                    self.session.flush()
+            except IntegrityError:
+                if self._storyboards(supplier_id).filter_by(id=board_id).count():
+                    return 409
+                raise
+            return 201
+        query = self._storyboards(supplier_id).filter_by(id=board_id)
+        row = query.one_or_none()
+        if row is None:
+            return 404
+        if self._read_storyboard(row)["revision"] != revision:
+            return 409
+        query = query.filter_by(checksum=row.checksum)
+        if board is None:
+            changed = query.delete(synchronize_session=False)
+        else:
+            changed = query.update({"payload_json": text, "checksum": digest}, synchronize_session=False)
+        return 200 if changed == 1 else 409
 
 
 class SupplierInvitationRepository(BaseRepository):

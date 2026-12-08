@@ -32124,6 +32124,10 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
             return
         
+        if path == '/api/supplier/storyboards':
+            from web_portal.api_supplier_storyboards import serve
+            return serve(self, session, supplier_service, USE_DATABASE, qs, 'list')
+
         # One read of affiliation-to-sales and the supplier desk.
         # Opening this does not refresh, reverse, promote, or persist a book.
         if path == '/api/supplier/desk':
@@ -44468,6 +44472,11 @@ For claims or questions, please contact:
             _session_from_authorization(self), 'POST', path
         ):
             return
+
+        if path in ('/api/supplier/storyboards', '/api/supplier/storyboards/delete'):
+            from web_portal.api_supplier_storyboards import serve
+            return serve(self, _session_from_authorization(self), supplier_service, USE_DATABASE,
+                         qs_post, 'delete' if path.endswith('/delete') else 'save')
 
         # Confidential unlock + share-link APIs (admin password / share password).
         if path.startswith('/api/confidential/'):

@@ -99,6 +99,13 @@
     .tab-content.active {
       display: block;
     }
+    .tabs { flex-wrap: wrap; }
+    button.tab { background: transparent; border: 0; border-bottom: 2px solid transparent; font: inherit; }
+    #tab-storyboards .sb-tools { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-block: .8rem; }
+    #tab-storyboards label { display: grid; gap: .25rem; margin-block: .6rem; }
+    #tab-storyboards :is(textarea,input,select) { max-width: 100%; padding: .5rem; font: inherit; }
+    #tab-storyboards textarea { resize: vertical; }
+    #tab-storyboards fieldset { min-width: 0; margin-block: .8rem; border: 1px solid var(--sp-line); }
     .offer-grid {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
@@ -581,6 +588,20 @@
       <div class="tab" data-tab="orders">Orders</div>
       <div class="tab" data-tab="settlements">Settlements</div>
       <div class="tab" data-tab="profile">Profile</div>
+      <button class="tab" type="button" data-tab="storyboards">Storyboards · לוחות סיפור</button>
+    </div>
+
+    <div class="tab-content" id="tab-storyboards" data-no-i18n>
+      <section class="card" id="supplier-storyboard-editor" aria-labelledby="sb-heading">
+        <div class="sb-tools">
+          <h3 id="sb-heading">Private storyboards</h3>
+          <button type="button" class="btn btn-outline" id="sb-language">עברית</button>
+        </div>
+        <p id="sb-description"></p>
+        <div id="sb-library" class="sb-tools"></div>
+        <div id="sb-draft"></div>
+        <p id="sb-status" role="status" aria-live="polite"></p>
+      </section>
     </div>
 
     <!-- Tab: Offers -->
@@ -1114,7 +1135,7 @@
 
     function selectSupplierPortalTab(tabId) {
       const normalized = String(tabId || '').trim().toLowerCase();
-      const allowedTabs = new Set(['offers', 'orders', 'settlements', 'profile']);
+      const allowedTabs = new Set(['offers', 'orders', 'settlements', 'profile', 'storyboards']);
       const targetTab = allowedTabs.has(normalized) ? normalized : 'offers';
       const targetButton = document.querySelector(`.tab[data-tab="${targetTab}"]`);
       const targetPanel = document.getElementById('tab-' + targetTab);
@@ -1123,6 +1144,7 @@
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
       targetButton.classList.add('active');
       targetPanel.classList.add('active');
+      if (targetTab === 'storyboards') window.SupplierStoryboards.open();
     }
 
     function getSupplierPortalRequestedTab() {
@@ -2097,6 +2119,7 @@
       if (e.target.classList.contains('modal')) closeOfferModal();
     });
   </script>
+  <script src="/supplier-storyboards.js"></script>
   <script src="/ui-clarity.js"></script>
 </body>
 </html>
