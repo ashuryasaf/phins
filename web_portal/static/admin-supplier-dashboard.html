@@ -44,6 +44,7 @@
     }
     .tabs {
       display: flex;
+      flex-wrap: wrap;
       gap: 4px;
       border-bottom: 2px solid var(--border);
       margin-bottom: 24px;
@@ -510,6 +511,8 @@
   </style>
   <link rel="stylesheet" href="/phins-theme.css">
   <link rel="stylesheet" href="/phins-surface.css">
+  <link rel="stylesheet" href="/desk-outcomes.css">
+  <script src="/desk-outcomes.js"></script>
 </head>
 <body class="phins-unified">
   <header class="phins-header">
@@ -567,6 +570,7 @@
 
     <!-- Tabs -->
     <div class="tabs">
+      <a class="tab" data-tab="outcomes" data-desk-link="marketplace" href="#marketplace-outcomes">Order outcomes &amp; cash flow</a>
       <div class="tab active" data-tab="pending">
         Pending Applications
         <span class="badge-count" id="pending-count">0</span>
@@ -587,6 +591,9 @@
     </div>
 
     <!-- Tab: Pending Applications -->
+    <div class="tab-content" id="tab-outcomes">
+      <section id="marketplace-outcomes" class="desk-outcomes" data-desk-outcome="marketplace" data-no-i18n></section>
+    </div>
     <div class="tab-content active" id="tab-pending">
       <div class="card">
         <div class="filter-row">
@@ -1108,16 +1115,40 @@
       }
     }
 
-    // Tab Management
-    document.querySelectorAll('.tab').forEach(tab => {
-      tab.addEventListener('click', () => {
-        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-        tab.classList.add('active');
-        document.getElementById('tab-' + tab.dataset.tab).classList.add('active');
-        if (tab.dataset.tab === 'pipeline') loadPipeline();
+    // A summary deep link reads only the aggregate. Drill-downs use the
+    // existing staff tabs and their own authorized loaders.
+    let deskSession, sessionChecked = false, regularDeskStarted = false;
+    function selectSupplierTab() {
+      const desired = location.hash === '#marketplace-outcomes' ? 'outcomes' : location.hash.replace(/^#tab-/, '');
+      const tabs = Array.from(document.querySelectorAll('.tab[data-tab]'));
+      const active = tabs.find(t => t.dataset.tab === desired) || tabs.find(t => t.dataset.tab === 'pending');
+      tabs.forEach(t => t.classList.toggle('active', t === active));
+      document.querySelectorAll('.tab-content').forEach(c => c.classList.toggle('active', c.id === 'tab-' + active.dataset.tab));
+      if (!sessionChecked) return;
+      if (active.dataset.tab === 'outcomes') {
+        PhinsDeskOutcomes.show('marketplace', deskSession && getToken());
+        return;
+      }
+      if (!deskSession) return;
+      if (!regularDeskStarted) {
+        regularDeskStarted = true;
+        loadDashboardStats();
+        refreshInvitations();
+        refreshSettlements();
+        if (['invitations', 'settlements'].includes(active.dataset.tab)) return;
+      }
+      const loaders = {pending: refreshPending, active: refreshActive, invitations: refreshInvitations,
+        settlements: refreshSettlements, 'fee-schedule': loadFeeSchedule, transactions: refreshTransactions,
+        analytics: loadAnalytics, pipeline: loadPipeline};
+      loaders[active.dataset.tab]();
+    }
+    document.querySelectorAll('.tab[data-tab]').forEach(t => {
+      t.addEventListener('click', () => {
+        location.hash = t.dataset.tab === 'outcomes' ? 'marketplace-outcomes' : 'tab-' + t.dataset.tab;
       });
     });
+    window.addEventListener('hashchange', selectSupplierTab);
+    selectSupplierTab();
 
     // Data Loading Functions
     async function loadDashboardStats() {
@@ -2103,18 +2134,9 @@
     }
 
     document.addEventListener('DOMContentLoaded', async () => {
-      const session = await loadSession();
-      if (session) {
-        await Promise.all([
-          loadDashboardStats(),
-          refreshPending(),
-          refreshActive(),
-          loadAnalytics(),
-          refreshInvitations(),
-          loadFeeSchedule(),
-          refreshSettlements()
-        ]);
-      }
+      deskSession = await loadSession();
+      sessionChecked = true;
+      selectSupplierTab();
     });
 
     // Close modal on escape key

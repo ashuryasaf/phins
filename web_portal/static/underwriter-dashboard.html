@@ -263,6 +263,8 @@
     </style>
   <link rel="stylesheet" href="/phins-theme.css">
   <link rel="stylesheet" href="/phins-surface.css">
+  <link rel="stylesheet" href="/desk-outcomes.css">
+  <script src="/desk-outcomes.js"></script>
 </head>
 <body class="phins-unified">
     <header class="phins-header">
@@ -294,28 +296,30 @@
             <h1>Underwriter Dashboard</h1>
             <p>Review and assess insurance applications</p>
         </div>
+        <p class="uw-workflow"><a href="#underwriting-review" data-desk-link="underwriting">Underwriting review &amp; agent evidence</a></p>
+        <section id="underwriting-review" class="desk-outcomes" data-desk-outcome="underwriting" data-no-i18n hidden></section>
         
-        <div class="stats-grid dashboard-stats phins-spectrum-stats">
+        <div class="stats-grid dashboard-stats phins-spectrum-stats uw-workflow">
             <div class="stat-card stat-box">
-                <div class="stat-value" id="pending-count">0</div>
+                <div class="stat-value" id="pending-count">—</div>
                 <div class="stat-label">Pending Applications</div>
             </div>
             <div class="stat-card stat-box">
-                <div class="stat-value" id="approved-today">0</div>
+                <div class="stat-value" id="approved-today">—</div>
                 <div class="stat-label">Approved Today</div>
             </div>
             <div class="stat-card stat-box">
-                <div class="stat-value" id="high-risk-count">0</div>
+                <div class="stat-value" id="high-risk-count">—</div>
                 <div class="stat-label">High Risk Applications</div>
             </div>
             <div class="stat-card stat-box">
-                <div class="stat-value" id="total-coverage">$0</div>
+                <div class="stat-value" id="total-coverage">—</div>
                 <div class="stat-label">Total Coverage Pending</div>
             </div>
         </div>
         
         <!-- Compact Quick Actions -->
-        <div style="background: linear-gradient(135deg, #e3f2fd 0%, #bbdefb 100%); padding: 12px; border-radius: 10px; margin-bottom: 12px; border: 1px solid rgba(21, 101, 192, 0.15);">
+        <div class="uw-workflow" style="background: linear-gradient(135deg, #e3f2fd 0%, #bbdefb 100%); padding: 12px; border-radius: 10px; margin-bottom: 12px; border: 1px solid rgba(21, 101, 192, 0.15);">
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
                 <span style="font-size: 0.85rem; font-weight: 600; color: #1565c0;">Quick Actions</span>
                 <span id="pipeline-status" style="font-size: 0.75rem; color: #666;"></span>
@@ -330,9 +334,9 @@
             </div>
         </div>
         
-        <div class="section">
+        <div class="section uw-workflow" id="review-queue">
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 15px;">
-                <h2 style="margin: 0;">Pending Applications</h2>
+                <h2 style="margin: 0;">Open review files</h2>
                 <div style="display: flex; gap: 8px;">
                     <button class="btn" style="background: #6b7280; color: white; padding: 8px 16px;" onclick="exportApplications('csv')" title="Export as CSV">Export CSV</button>
                     <button class="btn" style="background: #6b7280; color: white; padding: 8px 16px;" onclick="exportApplications('pdf')" title="Export as PDF">Export PDF</button>
@@ -411,7 +415,10 @@
                 warning: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>'
             };
             
-            toast.innerHTML = `${icons[type] || icons.info}<span>${message}</span>`;
+            toast.innerHTML = icons[type] || icons.info;
+            const label = document.createElement('span');
+            label.textContent = message;
+            toast.append(label);
             container.appendChild(toast);
             setTimeout(() => {
                 toast.style.animation = 'slideIn 0.3s reverse forwards';
@@ -431,10 +438,20 @@
             window.location.href = `/risk-assessment-viewer.html?id=${encodeURIComponent(appId)}`;
         }
         
+        let queueRead = 0;
+        const summaryOnly = () => location.hash === '#underwriting-review';
         async function loadApplications() {
+            if (summaryOnly() || !token) return;
+            const read = ++queueRead;
             try {
+                // The detailed legacy list is for the same two desk roles as the overview.
+                const session = await fetch('/api/session/validate', {
+                    headers: { 'Authorization': `Bearer ${token}` }, cache: 'no-store'
+                });
+                if (!session.ok || !['admin', 'underwriter'].includes((await session.json()).role)) throw Error('Desk access required');
+                if (read !== queueRead || summaryOnly()) return;
                 const response = await fetch('/api/underwriting', {
-                    headers: { 'Authorization': `Bearer ${token}` }
+                    headers: { 'Authorization': `Bearer ${token}` }, cache: 'no-store'
                 });
                 
                 if (!response.ok) {
@@ -447,10 +464,16 @@
                 
                 const data = await response.json();
                 // API returns array directly, not {applications: [...]}
-                const applications = Array.isArray(data) ? data : (data.applications || []);
+                const applications = Array.isArray(data) ? data : data.applications;
+                if (read !== queueRead || summaryOnly()) return;
+                if (!Array.isArray(applications)) throw Error('Application book unavailable');
+                lastApplicationsData = applications;
                 displayApplications(applications);
                 updateStats(applications);
             } catch (error) {
+                if (read !== queueRead || summaryOnly()) return;
+                lastApplicationsData = [];
+                ['pending-count','approved-today','high-risk-count','total-coverage'].forEach(id => document.getElementById(id).textContent = '—');
                 console.error('Error loading applications:', error);
                 document.getElementById('applications-list').innerHTML = 
                     '<p>Error loading applications. Please refresh the page.</p>';
@@ -460,19 +483,20 @@
         function displayApplications(applications) {
             const container = document.getElementById('applications-list');
             // Case-insensitive status check
-            const pending = applications.filter(a => (a.status || '').toLowerCase() === 'pending');
+            const pending = applications.filter(a => ['pending', 'referred', 'under_review', 'pending_manual_review'].includes(String(a.status || '').trim().toLowerCase()));
             
             if (pending.length === 0) {
-                container.innerHTML = '<p style="text-align: center; color: #666; padding: 40px;"> No pending applications at this time. All applications have been processed.</p>';
+                container.innerHTML = '<p style="text-align: center; color: #666; padding: 40px;">No open review files.</p>';
                 return;
             }
             
             container.innerHTML = pending.map(app => {
-                const riskScore = (app.risk_score || app.risk_assessment || 'medium').toLowerCase();
+                const rawRisk = app.risk_score || app.risk_assessment;
+                const riskScore = typeof rawRisk === 'string' && ['low', 'medium', 'high', 'very_high'].includes(rawRisk.toLowerCase()) ? rawRisk.toLowerCase() : 'unrecorded';
                 const riskClass = riskScore === 'low' ? 'risk-low' : (riskScore === 'high' || riskScore === 'very_high' ? 'risk-high' : 'risk-medium');
                 const policyType = (app.policy_type || 'standard').charAt(0).toUpperCase() + (app.policy_type || 'standard').slice(1);
                 const isChatReferral = (app.source || '') === 'chat_adl_referral';
-                const referralBanner = (isChatReferral || app.recommendation_type === 'refer_senior_uw')
+                const referralBanner = (isChatReferral || app.recommendation_type === 'refer_senior_uw' || ['referred', 'pending_manual_review'].includes(String(app.status).toLowerCase()))
                     ? `<div style="margin: 10px 0 0; padding: 10px 12px; background: #fff3cd; border: 1px solid #ffc107; border-radius: 8px; color: #856404; font-size: 0.9rem;">
                             <strong>Senior review required</strong>
                             ${app.referral_reason ? ` — ${escapeHtml(String(app.referral_reason))}` : ''}
@@ -485,7 +509,7 @@
                 <div class="application-item" style="border-left: 4px solid ${riskScore === 'low' ? '#28a745' : (riskScore === 'high' || riskScore === 'very_high' ? '#dc3545' : '#ffc107')};">
                     <div class="app-header">
                         <div>
-                            <strong style="font-size: 1.1rem;"> ${app.id}</strong>
+                            <strong style="font-size: 1.1rem;"> ${escapeHtml(app.id)}</strong>
                             <div style="margin-top: 4px;">
                                 <span style="color: #333; font-weight: 600;"> ${escapeHtml(app.customer_name || app.customer_id || 'Unknown Customer')}</span>
                                 ${app.customer_email ? `<span style="color: #666; margin-left: 10px;">️ <a href="mailto:${escapeHtml(app.customer_email)}">${escapeHtml(app.customer_email)}</a></span>` : ''}
@@ -501,7 +525,7 @@
                     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 15px 0; padding: 12px; background: #f8f9fa; border-radius: 8px;">
                         <div>
                             <span style="color: #666; font-size: 0.85rem;">Policy Type</span><br>
-                            <strong style="color: #333;">️ PHINS ${policyType}</strong>
+                            <strong style="color: #333;">️ PHINS ${escapeHtml(policyType)}</strong>
                         </div>
                         <div>
                             <span style="color: #666; font-size: 0.85rem;">Coverage Amount</span><br>
@@ -513,7 +537,7 @@
                         </div>
                         <div>
                             <span style="color: #666; font-size: 0.85rem;">Policy Status</span><br>
-                            <strong style="color: #6c757d;">${(app.policy_status || (app.policy_id ? 'pending' : 'not created')).replace('_', ' ')}</strong>
+                            <strong style="color: #6c757d;">${escapeHtml(String(app.policy_status || (app.policy_id ? 'pending' : 'not created')).replace('_', ' '))}</strong>
                         </div>
                         ${app.adl_level != null && app.adl_level_source !== 'unspecified_baseline' ? `<div>
                             <span style="color: #666; font-size: 0.85rem;">PHINS internal underwriting score</span><br>
@@ -523,30 +547,30 @@
                     </div>
                     
                     <div style="display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.9rem; color: #555; margin-bottom: 12px;">
-                        ${app.age ? `<span>Age: ${app.age}</span>` : ''}
+                        ${app.age ? `<span>Age: ${escapeHtml(app.age)}</span>` : ''}
                         <span>Submitted: ${new Date(app.submitted_date || app.created_date).toLocaleDateString()}</span>
                         ${app.medical_exam_required ? '<span style="color: #dc3545;">️ Medical Exam Required</span>' : '<span style="color: #28a745;">No Medical Exam</span>'}
                     </div>
                     
-                    <div class="action-group" style="margin-top: 15px; display: flex; flex-wrap: wrap; gap: 10px;">
-                        <button class="btn btn-approve" onclick="openAssessment('${app.id}', 'approve')">
+                    <div class="action-group" data-app-id="${escapeHtml(app.id)}" style="margin-top: 15px; display: flex; flex-wrap: wrap; gap: 10px;">
+                        <button class="btn btn-approve" onclick="openAssessment(this.parentElement.dataset.appId, 'approve')">
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
                             Approve
                         </button>
-                        <button class="btn btn-reject" onclick="openAssessment('${app.id}', 'reject')">
+                        <button class="btn btn-reject" onclick="openAssessment(this.parentElement.dataset.appId, 'reject')">
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                             Reject
                         </button>
-                        <button class="btn btn-refer" onclick="openAssessment('${app.id}', 'refer')">
+                        <button class="btn btn-refer" onclick="openAssessment(this.parentElement.dataset.appId, 'refer')">
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"></path><polyline points="16 6 12 2 8 6"></polyline><line x1="12" y1="2" x2="12" y2="15"></line></svg>
                             Refer
                         </button>
-                        <button class="btn btn-view" onclick="viewApplicationDetails('${app.id}')">
+                        <button class="btn btn-view" onclick="viewApplicationDetails(this.parentElement.dataset.appId)">
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                             Details
                         </button>
                         ${app.chat_application_id ? `<a class="btn btn-info" href="/chat-process-review.html?id=${encodeURIComponent(app.chat_application_id)}">Chat process</a>` : ''}
-                        <button class="btn btn-info" onclick="viewRiskReport('${app.id}')">
+                        <button class="btn btn-info" onclick="viewRiskReport(this.parentElement.dataset.appId)">
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
                             Risk Report
                         </button>
@@ -571,7 +595,7 @@
                 (a.status || '').toLowerCase() === 'approved' && 
                 new Date(a.updated_date).toDateString() === new Date().toDateString()
             );
-            const highRisk = pending.filter(a => (a.risk_score || a.risk_assessment || '').toLowerCase() === 'high');
+            const highRisk = pending.filter(a => ['high', 'very_high'].includes(String(a.risk_score || a.risk_assessment || '').toLowerCase()));
             
             // Calculate total coverage pending
             const totalCoverage = pending.reduce((sum, a) => sum + (Number(a.coverage_amount) || 0), 0);
@@ -589,7 +613,7 @@
             
             // Load app details
             document.getElementById('app-details').innerHTML = `
-                <p><strong>Assessing Application:</strong> #${appId}</p>
+                <p><strong>Assessing Application:</strong> #${escapeHtml(appId)}</p>
             `;
         }
         
@@ -602,6 +626,10 @@
             if (!currentAppId) return;
             
             const decision = document.getElementById('decision').value;
+            if (!['approve', 'approve_conditional', 'reject', 'refer'].includes(decision)) {
+                showToast('Select a decision before submitting.', 'warning');
+                return;
+            }
             const adjustment = document.getElementById('premium-adjustment').value;
             const notes = document.getElementById('notes').value;
             
@@ -899,36 +927,21 @@
             }
         }
         
-        // Override loadApplications to store data
-        const originalLoadApplications = loadApplications;
-        loadApplications = async function() {
-            try {
-                const response = await fetch('/api/underwriting', {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
-                
-                if (!response.ok) {
-                    if (response.status === 401) {
-                        window.location.href = '/login.html';
-                        return;
-                    }
-                    throw new Error('Failed to load applications');
-                }
-                
-                const data = await response.json();
-                const applications = Array.isArray(data) ? data : (data.applications || []);
-                lastApplicationsData = applications; // Store for export
-                displayApplications(applications);
-                updateStats(applications);
-            } catch (error) {
-                console.error('Error loading applications:', error);
-                document.getElementById('applications-list').innerHTML = 
-                    '<p>Error loading applications. Please refresh the page.</p>';
-            }
-        };
-        
-        // Load applications on page load
-        loadApplications();
+        function selectReviewView() {
+            const overview = summaryOnly();
+            document.body.classList.toggle('uw-summary-only', overview);
+            document.getElementById('underwriting-review').hidden = !overview;
+            if (overview) {
+                ++queueRead;
+                closeModal();
+                document.getElementById('app-details').replaceChildren();
+                document.getElementById('applications-list').replaceChildren();
+                lastApplicationsData = [];
+                PhinsDeskOutcomes.show('underwriting', token);
+            } else loadApplications();
+        }
+        window.addEventListener('hashchange', selectReviewView);
+        selectReviewView();
         
         // Refresh every 30 seconds
         setInterval(loadApplications, 30000);

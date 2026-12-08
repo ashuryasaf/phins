@@ -883,6 +883,7 @@
   </script>
   <link rel="stylesheet" href="/phins-theme.css">
   <script src="/agent-jobs.js"></script>
+  <script src="/desk-outcomes.js"></script>
 </head>
 <body>
   <header class="phins-header">
@@ -1839,6 +1840,7 @@
           <a href="/underwriter-dashboard.html" class="btn btn-small" style="background: linear-gradient(135deg, #0d47a1 0%, #1976d2 100%); color: white; text-decoration: none;">
             Full Underwriter Dashboard
           </a>
+          <a class="btn btn-small" href="/underwriter-dashboard.html#underwriting-review" data-desk-link="underwriting">Underwriting review &amp; agent evidence</a>
           <a href="/unified-workbench.html" class="btn btn-small" style="background: linear-gradient(135deg, #0d47a1 0%, #1976d2 100%); color: white; text-decoration: none;">
             Assessments Workbench
           </a>
@@ -2091,24 +2093,24 @@
     <section id="marketplace" class="section-content" data-collapsible="true" data-collapsed="true" data-tone="light" style="background: linear-gradient(135deg, #f5f9ff 0%, #e3f2fd 100%); border-radius: 16px; padding: 28px; border: 1px solid rgba(21, 101, 192, 0.12);">
       <div class="section-header">
         <h2>Marketplace Division — Services & Products</h2>
-        <span class="badge badge-success" id="marketplace-status">NFT-Verified</span>
+        <a class="btn btn-small" href="/admin-supplier-dashboard.html#marketplace-outcomes" data-desk-link="marketplace">Order outcomes &amp; cash flow</a>
       </div>
       
       <div class="dashboard-stats phins-spectrum-stats" style="margin-bottom: 24px;">
         <div class="stat-box">
-          <div class="stat-value" id="mp-total-volume">$0</div>
+          <div class="stat-value" id="mp-total-volume">—</div>
           <div class="stat-label">Total Volume</div>
         </div>
         <div class="stat-box">
-          <div class="stat-value" id="mp-insurance-covered">$0</div>
+          <div class="stat-value" id="mp-insurance-covered">—</div>
           <div class="stat-label">Insurance Covered</div>
         </div>
         <div class="stat-box">
-          <div class="stat-value" id="mp-pending">0</div>
+          <div class="stat-value" id="mp-pending">—</div>
           <div class="stat-label">Open Orders</div>
         </div>
         <div class="stat-box">
-          <div class="stat-value" id="mp-nfts">0</div>
+          <div class="stat-value" id="mp-nfts">—</div>
           <div class="stat-label">NFT Tokens Issued</div>
         </div>
       </div>
@@ -2160,23 +2162,6 @@
           <div id="top-products"><div class="muted-text">Loading live marketplace categories...</div></div>
         </div>
         
-        <div class="card" style="background: white;">
-          <h3>NFT Integrity Status</h3>
-          <div id="nft-status">
-            <div style="display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eee;">
-              <span>Tokens Verified</span>
-              <span style="color: #28a745; font-weight: bold;">100%</span>
-            </div>
-            <div style="display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eee;">
-              <span>Chain Integrity</span>
-              <span style="color: #28a745; font-weight: bold;"> Valid</span>
-            </div>
-            <div style="display: flex; justify-content: space-between; padding: 8px 0;">
-              <span>Last Audit</span>
-              <span style="font-weight: bold;">Just now</span>
-            </div>
-          </div>
-        </div>
       </div>
 
       <div class="card" style="background: white; margin-top: 24px;">

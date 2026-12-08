@@ -46,6 +46,30 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def underwriting_review_summary(applications, *, exclude_customer):
+    """Count recorded workflow states and agent handoffs, without running a scorer."""
+    queue = dict(open=0, senior=0, no_policy=0, medical_exam=0)
+    evidence = dict(chat=0, risk_snapshot=0, bot_report=0, divergence=0)
+    for app in applications:
+        if exclude_customer(str(app.get("customer_id") or "")):
+            continue
+        state = str(app.get("status") or "").strip().lower()
+        if state in {"pending", "referred", "under_review", "pending_manual_review"}:
+            queue["open"] += 1
+            queue["senior"] += (state in {"referred", "pending_manual_review"}
+                                or app.get("source") == "chat_adl_referral"
+                                or app.get("recommendation_type") == "refer_senior_uw")
+            queue["no_policy"] += not app.get("policy_id")
+            queue["medical_exam"] += app.get("medical_exam_required") is True
+        evidence["chat"] += bool(app.get("chat_application_id"))
+        evidence["bot_report"] += bool(app.get("bot_report_id"))
+        snapshot = app.get("risk_assessment_snapshot")
+        if isinstance(snapshot, dict) and snapshot.get("record_id"):
+            evidence["risk_snapshot"] += 1
+            evidence["divergence"] += snapshot.get("decision_aligned") is False
+    return {"queue": queue, "evidence": evidence}
+
+
 def _norm(value: Any) -> str:
     if value is None:
         return ""
