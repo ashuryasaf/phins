@@ -989,6 +989,19 @@ def _personal_mislaka_post(session: Dict[str, Any], body: Dict[str, Any]) -> Opt
 
 def dispatch_get(path: str, session: Dict[str, Any], query_params: Dict[str, Any],
                  client_ip: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+    if path == "/api/assessment-center/underwriting-review":
+        if not session:
+            return 401, {"error": "Authentication required"}
+        if str(session.get("role") or "").lower() not in {"admin", "underwriter"}:
+            return 403, {"error": "Underwriting desk access required"}
+        from services.underwriting_integrity_service import underwriting_review_summary
+        import web_portal.server as portal
+        try:
+            return 200, underwriting_review_summary(list(portal.UNDERWRITING_APPLICATIONS.values()),
+                                                    exclude_customer=portal.is_suspended_account)
+        except Exception:
+            return 503, {"error": "Underwriting application book unavailable"}
+
     if path == "/api/assessment-center/health":
         # Public, lightweight liveness probe that confirms the service can
         # construct its singleton without touching disk-heavy code paths.

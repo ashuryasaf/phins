@@ -239,6 +239,72 @@ def _claims_section(
     }
 
 
+def _outside_customer_book(customer_id, exclude_customer):
+    return (not customer_id or customer_id in _PLATFORM_IDS or customer_id in _SPECIMEN_IDS
+            or bool(exclude_customer and exclude_customer(customer_id)))
+
+
+def marketplace_outcomes(orders, offers, *, exclude_customer=None):
+    """Aggregate the statement's order book without normalizing live orders or exposing proof."""
+    groups = {}
+    lanes = {key: dict(orders=0, awaiting=0, confirmed=0, admin_override=0, disputed=0)
+             for key in ("delivery", "consulting", "other_service", "unclassified")}
+    for row in orders:
+        if _outside_customer_book(str(row.get("customer_id") or ""), exclude_customer):
+            continue
+        currency = str(row.get("currency") or "USD").strip().upper()
+        # An arbitrary stored text field must not surface in a numeric-only response.
+        if not (len(currency) == 3 and currency.isascii() and currency.isalpha()):
+            currency = "unknown"
+        groups.setdefault(currency, []).append(row)
+        if _status(row) in _ORDER_VOID:
+            continue
+        kind = _status(row, "order_type") or _status(row, "item_type")
+        category = _status(row, "category") or _status(offers.get(row.get("offer_id")) or {}, "category")
+        if kind == "product" or _status(row, "fulfillment_kind") == "delivery":
+            lane = "delivery"
+        elif category in {"consultation", "consulting", "consult", "telehealth", "gp"}:
+            lane = "consulting"
+        elif kind == "service" or _status(row, "fulfillment_kind") == "service":
+            lane = "other_service"
+        else:
+            lane = "unclassified"
+        counts = lanes[lane]
+        counts["orders"] += 1
+        phase = _status(row, "settlement_status")
+        counts["awaiting"] += phase == "awaiting_customer_approval"
+        counts["disputed"] += phase in {"settlement_dispute", "settlement_rejected"}
+        approval = row.get("customer_approval")
+        if isinstance(approval, Mapping) and approval.get("approved") is True:
+            # Dispute resolution can write this field on behalf of an admin;
+            # that is a different outcome from a customer's confirmation.
+            counts["admin_override" if approval.get("approval_target") == "admin_override"
+                   else "confirmed"] += 1
+
+    cash = []
+    for currency, rows in sorted(groups.items()):
+        # Missing splits must not appear as zero-dollar commission or a clean tie.
+        gaps = 0
+        for row in rows:
+            if _status(row) in _ORDER_VOID:
+                continue
+            fields = ((row.get("total_amount") if row.get("total_amount") is not None else row.get("base_amount")),
+                      (row.get("commission") if row.get("commission") is not None else row.get("platform_fee")),
+                      row.get("supplier_payout"))
+            try:
+                complete = all(Decimal(str(value)).is_finite() for value in fields)
+            except ArithmeticError:
+                complete = False
+            gaps += not complete
+        line = {"currency": currency, "incomplete": gaps}
+        if not gaps and currency != "unknown":
+            book = _marketplace_section(rows)
+            line.update({k: book[k] for k in ("customer_price", "commission", "supplier_payout", "orders_not_tying_count")})
+            line.update({k: book["suppliers"][k] for k in ("settled", "pending", "disputed")})
+        cash.append(line)
+    return {"cash": cash, "lanes": lanes}
+
+
 def _marketplace_section(
     orders: Sequence[Mapping[str, Any]],
     suppliers: Optional[Mapping[str, Any]] = None,
@@ -576,12 +642,8 @@ def unified_cashflow_report(
     """
 
     def _excluded(customer_id: str) -> bool:
-        if not customer_id or customer_id in _PLATFORM_IDS or customer_id in _SPECIMEN_IDS:
-            return True
-        if exclude_customer is None:
-            return False
         try:
-            return bool(exclude_customer(customer_id))
+            return _outside_customer_book(customer_id, exclude_customer)
         except Exception:
             return False
 

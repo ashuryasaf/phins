@@ -185,40 +185,36 @@ def test_designed_html_is_a_fresh_render_of_the_markdown(tmp_path):
     assert out.read_text(encoding="utf-8") == (DOCS / f"{STEM}.html").read_text(encoding="utf-8")
 
 
-def test_diary_row_on_v12():
+def test_diary_row_on_the_dashboard():
     html = _html()
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in html
-    assert 'var PREVIOUS_STORAGE_ID = "phins.il.meeting.diary.v11"' in html
-    assert 'var OLDER_STORAGE_ID = "phins.il.meeting.diary.v10"' in html
     assert f'var NBA_22NOV_COUNTERPARTY = "{COUNTERPARTY}"' in html
     assert 'date: "2026-11-22", time: "12:00–13:00 · 60 min", counterparty: NBA_22NOV_COUNTERPARTY' in html
-    assert ('localStorage.getItem("phins.il.meeting.diary.v12") || localStorage.getItem("phins.il.meeting.diary.v11")'
-            ' || localStorage.getItem("phins.il.meeting.diary.v10")') in html
 
 
 def _run_diary_load(saved: dict) -> list:
-    """Run the diary's own buildDefaults / carryForward / reschedule / load against a fake localStorage."""
+    """Run the live diary row export with browser storage and no table mounted."""
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
     html = _html()
-    start = html.index('var STORAGE_ID = "phins.il.meeting.diary.v12"')
-    end = html.index("function save(rows)", start)
+    diary = html.split("<!-- Adjustable admin meeting diary (pinned", 1)[1]
+    script_body = diary.split("<script>", 1)[1].split("</script>", 1)[0]
     script = (
         "var store = " + json.dumps(saved) + ";\n"
         "var localStorage = { getItem: function (k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; } };\n"
-        "var document = { getElementById: function () { return null; } };\n"
-        + html[start:end]
-        + "\nprocess.stdout.write(JSON.stringify(load()));\n"
+        "var window = {}; var document = { getElementById: function () { return null; } };\n"
+        + script_body
+        + "\nprocess.stdout.write(JSON.stringify(window.phinsDiaryRows()));\n"
     )
     out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
     return json.loads(out.stdout)
 
 
 SWISS_RE = "Mr. Hillel Damelin — Regional CEO Israel, Swiss Re"
+FRISHMAN = "Dr. Udi Frishman"
 
 
-def test_saved_v10_rows_carry_forward_with_only_the_new_row():
+def test_saved_v10_rows_carry_forward_with_only_the_new_rows():
     edited = [
         {"date": "2026-11-12", "time": "10:00", "counterparty": "Mr. Yosi Ben Zvi — CEO, D.N.R. Insurance Agency",
          "location": "Edited", "purpose": "Edited by the user", "status": "Held"},
@@ -226,10 +222,11 @@ def test_saved_v10_rows_carry_forward_with_only_the_new_row():
          "location": "TBC", "purpose": "kept", "status": "Scheduled"},
     ]
     rows = _run_diary_load({"phins.il.meeting.diary.v10": json.dumps(edited)})
-    assert len(rows) == 3
+    assert len(rows) == 4
     assert rows[0] == edited[0]
     # The Swiss Re row keeps everything the browser saved except the meeting date.
-    assert rows[2] == dict(edited[1], date="2026-12-16")
+    assert rows[3] == dict(edited[1], date="2026-12-16")
+    assert rows[2]["counterparty"] == FRISHMAN
     assert rows[1]["date"] == "2026-11-22" and rows[1]["counterparty"] == COUNTERPARTY
     assert rows[1]["time"] == "12:00–13:00 · 60 min" and rows[1]["status"] == "Scheduled"
 
@@ -241,10 +238,10 @@ def test_saved_v10_rows_carry_forward_with_only_the_new_row():
         "phins.il.meeting.diary.v12": json.dumps(v12),
         "phins.il.meeting.diary.v11": json.dumps(edited),
         "phins.il.meeting.diary.v10": json.dumps(edited),
-    }) == v12
+    }) == [*v12, rows[2]]
 
 
-def test_saved_v11_rows_move_only_the_swiss_re_meeting_date():
+def test_saved_v11_rows_move_the_swiss_re_date_and_insert_frishman():
     saved = [
         {"date": "2026-11-22", "time": "12:00", "counterparty": COUNTERPARTY, "location": "Tel Aviv",
          "purpose": "My notes, including the Swiss Re papers before 8 December. 8 December is also a birthday.",
@@ -257,14 +254,15 @@ def test_saved_v11_rows_move_only_the_swiss_re_meeting_date():
          "purpose": "A different meeting on 8 December", "status": "Scheduled"},
     ]
     rows = _run_diary_load({"phins.il.meeting.diary.v11": json.dumps(saved)})
-    assert len(rows) == 3
+    assert len(rows) == 4
     assert rows[0] == dict(saved[0], purpose=(
         "My notes, including the Swiss Re papers before 16 December. 8 December is also a birthday."))
-    assert rows[1] == dict(saved[1], date="2026-12-16", purpose=(
+    assert rows[1]["counterparty"] == FRISHMAN
+    assert rows[2] == dict(saved[1], date="2026-12-16", purpose=(
         "Wednesday 16 December 2026. My own note. Pack: Swiss Re Israel 16.12 section + "
         "/investor-docs/swiss-re-israel-meeting-16dec2026-deck.pdf (+ .he.pdf)."))
     # Another meeting on the old date is not this meeting and stays where it is.
-    assert rows[2] == saved[2]
+    assert rows[3] == saved[2]
     # The saved v11 rows are read, not written: the same input gives the same rows again.
     assert _run_diary_load({"phins.il.meeting.diary.v11": json.dumps(saved)}) == rows
 
@@ -273,6 +271,90 @@ def test_fresh_browser_gets_the_full_seed():
     rows = _run_diary_load({})
     dates = [r["date"] for r in rows]
     assert dates.count("2026-11-22") == 1
-    assert dates.index("2026-11-12") < dates.index("2026-11-22") < dates.index("2026-12-16")
+    assert dates.count("2026-12-13") == 1
+    assert dates.index("2026-11-12") < dates.index("2026-11-22") < dates.index("2026-12-13") < dates.index("2026-12-16")
+    frishman = rows[dates.index("2026-12-13")]
+    assert frishman["time"] == "12:00 Israel time" and frishman["status"] == "Scheduled"
+    assert frishman["counterparty"] == FRISHMAN and frishman["location"] == "Dr. Frishman’s office, Ramat Gan"
+    for text in ("Sunday 13 December", "advisory pilot", "possible business co-founder", "possible investment",
+                 "#frishman-meeting-13dec", "/internal/frishman-meeting.html (Hebrew)",
+                 "/internal/frishman-meeting.html?lang=en"):
+        assert text in frishman["purpose"]
     nba_25 = next(r for r in rows if r["date"] == "2026-10-25")
     assert nba_25["status"] == "Held"
+
+
+@pytest.mark.parametrize("version", [6, 7, 8, 9, 12])
+def test_legacy_export_adds_only_frishman_and_preserves_a_manual_entry(version):
+    key = f"phins.il.meeting.diary.v{version}"
+    before = {"date": "2026-11-20", "purpose": "User notes", "legacy_field": "keep me"}
+    after = {"date": "2026-12-16", "counterparty": "My edited row"}
+    rows = _run_diary_load({key: json.dumps([before, after])})
+    assert [r["date"] for r in rows] == ["2026-11-20", "2026-12-13", "2026-12-16"]
+    assert rows[0] == before and rows[-1] == after and rows[1]["counterparty"] == FRISHMAN
+    manual = dict(rows[1], counterparty="Udi Frishman", time="09:30", purpose="My private agenda")
+    assert _run_diary_load({key: json.dumps([after, manual, before])}) == [after, manual, before]
+    hebrew = dict(manual, counterparty="ד״ר אודי פרישמן")
+    assert _run_diary_load({key: json.dumps([before, hebrew])}) == [before, hebrew]
+
+
+@pytest.mark.parametrize("current", [[], [{"date": "2026-12-14", "time": "14:00", "counterparty": "New name"}]])
+def test_newest_diary_keeps_edits_or_deletion_without_replaying_old_seeds(current):
+    assert _run_diary_load({
+        "phins.il.meeting.diary.v13": json.dumps(current),
+        "phins.il.meeting.diary.v12": json.dumps([{"counterparty": FRISHMAN}]),
+    }) == current
+
+
+def test_diary_editor_picker_and_export_follow_edits_and_deletion(tmp_path):
+    """Exercise the actual dashboard markup and handlers, isolated from other panels."""
+    chrome = shutil.which("google-chrome-stable") or shutil.which("chromium") or shutil.which("google-chrome")
+    if not chrome:
+        pytest.skip("Chrome/Chromium is not installed")
+    html = _html()
+    panel = html.split("<!-- Adjustable admin meeting diary -->", 1)[1].split('<div class="exec-integrity-note">', 1)[0]
+    scripts = html.split("<!-- Adjustable admin meeting diary (pinned", 1)[1]
+    scripts = scripts[scripts.index("<script>"):scripts.index("<!-- Co-partner meetings")]
+    run = """
+      const byId = id => document.getElementById(id);
+      const picker = byId("note-diary-select");
+      const index = phinsDiaryRows().findIndex(r => r.counterparty === "Dr. Udi Frishman");
+      const row = byId("diary-tbody").rows[index];
+      const cell = row.querySelector('[data-col="counterparty"]');
+      cell.focus();
+      cell.textContent = "Edited name";
+      cell.blur();
+      picker.value = String(index);
+      picker.dispatchEvent(new Event("change"));
+      const exported = phinsDiaryRows();
+      const result = {
+        exportedName: exported[index].counterparty, selectedName: byId("note-counterparty").value,
+        selectedDate: byId("note-date").value, persisted: JSON.parse(localStorage.getItem("phins.il.meeting.diary.v13"))
+      };
+      row.querySelector("button").click();
+      result.afterDelete = phinsDiaryRows();
+      result.remainingOptions = Array.from(picker.options, o => o.textContent);
+      result.savedAfterDelete = JSON.parse(localStorage.getItem("phins.il.meeting.diary.v13"));
+      byId("result").textContent = JSON.stringify(result);
+    """
+    page = tmp_path / "diary.html"
+    page.write_text(
+        '<meta charset="utf-8"><script>'
+        'localStorage.setItem("phins.il.meeting.diary.v12", \'[{"date":"2026-12-01","counterparty":"Mine","extra":"kept"}]\');'
+        'sessionStorage.setItem("phins_token","fixture"); window.fetch = async () => ({ok:true,json:async()=>({items:[]})});'
+        '</script>' + panel + scripts + '<pre id="result"></pre><script>setTimeout(() => {'
+        + run + '}, 0);</script>',
+        encoding="utf-8",
+    )
+    out = subprocess.run(
+        [chrome, "--headless", "--no-sandbox", "--disable-dev-shm-usage", f"--user-data-dir={tmp_path / 'profile'}",
+         "--virtual-time-budget=2000", "--dump-dom", page.as_uri()],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    result = json.loads(out.stdout.split('<pre id="result">', 1)[1].split("</pre>", 1)[0])
+    assert result["exportedName"] == result["selectedName"] == "Edited name"
+    assert result["selectedDate"] == "2026-12-13"
+    assert result["persisted"][1]["counterparty"] == "Edited name"
+    original = {"date": "2026-12-01", "counterparty": "Mine", "extra": "kept"}
+    assert result["savedAfterDelete"] == result["afterDelete"] == [original]
+    assert len(result["remainingOptions"]) == 2 and result["remainingOptions"][1] == "2026-12-01 — Mine"

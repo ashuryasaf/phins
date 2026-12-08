@@ -17,6 +17,7 @@ import json
 import hashlib
 import secrets
 import uuid
+from threading import RLock
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional, Tuple
 import random
@@ -49,6 +50,9 @@ class SupplierManagementService:
         self.offers = offers_store if offers_store is not None else {}
         self.orders = orders_store if orders_store is not None else {}
         self.documents = documents_store if documents_store is not None else {}
+        # Private planning drafts, deliberately absent from public profiles/offers.
+        self._storyboards = {}
+        self._storyboard_lock = RLock()
         
         # Supplier types with their categories
         self.supplier_types = {
@@ -155,6 +159,31 @@ class SupplierManagementService:
         timestamp = datetime.now().strftime('%Y%m')
         random_part = secrets.token_hex(4).upper()
         return f"DOC-{timestamp}-{random_part}"
+
+    def storyboard_page(self, supplier_id, page, size):
+        with self._storyboard_lock:
+            boards = sorted(self._storyboards.get(supplier_id, {}).values(),
+                            key=lambda b: b["updated_at"], reverse=True)
+            return boards[(page - 1) * size:page * size], len(boards)
+
+    def write_storyboard(self, supplier_id, board_id, revision, board):
+        with self._storyboard_lock:
+            boards = self._storyboards.get(supplier_id, {})
+            if revision is None:
+                if board_id in boards:
+                    return 409
+                self._storyboards.setdefault(supplier_id, {})[board_id] = board
+                return 201
+            current = boards.get(board_id)
+            if current is None:
+                return 404
+            if current["revision"] != revision:
+                return 409
+            if board is None:
+                del boards[board_id]
+            else:
+                boards[board_id] = board
+            return 200
     
     def hash_password(self, password: str) -> Tuple[str, str]:
         """

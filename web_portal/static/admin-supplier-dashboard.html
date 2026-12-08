@@ -44,6 +44,7 @@
     }
     .tabs {
       display: flex;
+      flex-wrap: wrap;
       gap: 4px;
       border-bottom: 2px solid var(--border);
       margin-bottom: 24px;
@@ -510,6 +511,10 @@
   </style>
   <link rel="stylesheet" href="/phins-theme.css">
   <link rel="stylesheet" href="/phins-surface.css">
+  <link rel="stylesheet" href="/desk-outcomes.css">
+  <script src="/viewer-language.js"></script>
+  <script src="/phins-document.js"></script>
+  <script src="/desk-outcomes.js"></script>
 </head>
 <body class="phins-unified">
   <header class="phins-header">
@@ -518,15 +523,15 @@
         <div class="phins-logo-icon"><img src="/phins-logo.svg" alt="PHINS emblem"></div>
         <span class="phins-logo-text">PHINS</span>
       </a>
-      <button class="mobile-menu-btn" type="button" onclick="toggleMobileMenu()">Menu</button>
+      <button class="mobile-menu-btn" type="button" onclick="toggleMobileMenu()" data-he="תפריט">Menu</button>
       <nav class="phins-nav" id="mobile-nav">
-        <a href="/admin.html">Admin</a>
-        <a href="/admin-supplier-dashboard.html" class="active">Suppliers</a>
-        <a href="/admin-agents.html">Agents</a>
-        <a href="/actuary-dashboard.html">Actuary</a>
-        <a href="/billing.html">Billing</a>
-        <a href="/customer-management.html">Client</a>
-        <a href="/login.html" class="btn-logout" onclick="logout(event)">Logout</a>
+        <a href="/admin.html" data-he="ניהול">Admin</a>
+        <a href="/admin-supplier-dashboard.html" class="active" data-he="ספקים">Suppliers</a>
+        <a href="/admin-agents.html" data-he="סוכנים">Agents</a>
+        <a href="/actuary-dashboard.html" data-he="אקטואריה">Actuary</a>
+        <a href="/billing.html" data-he="חיובים">Billing</a>
+        <a href="/customer-management.html" data-he="לקוחות">Client</a>
+        <a href="/login.html" class="btn-logout" onclick="logout(event)" data-he="יציאה">Logout</a>
       </nav>
     </div>
   </header>
@@ -538,7 +543,7 @@
 
   <main class="container" style="padding-top:24px">
     <div class="page-header" style="margin-bottom:16px;">
-      <h1 style="margin:0;">Supplier Management</h1>
+      <h1 style="margin:0;" data-he="ניהול ספקים">Supplier Management</h1>
       <div class="muted-text" id="whoami">Loading session...</div>
     </div>
     <!-- Dashboard Stats -->
@@ -567,26 +572,30 @@
 
     <!-- Tabs -->
     <div class="tabs">
+      <a class="tab" data-tab="outcomes" data-desk-link="marketplace" href="#marketplace-outcomes">Order outcomes &amp; cash flow</a>
       <div class="tab active" data-tab="pending">
-        Pending Applications
+        <span data-he="בקשות ממתינות">Pending Applications</span>
         <span class="badge-count" id="pending-count">0</span>
       </div>
-      <div class="tab" data-tab="active">Active Suppliers</div>
+      <div class="tab" data-tab="active" data-he="ספקים פעילים">Active Suppliers</div>
       <div class="tab" data-tab="invitations">
-        Invitations
+        <span data-he="הזמנות הצטרפות">Invitations</span>
         <span class="badge-count" id="invitation-count" style="background:#3b82f6;">0</span>
       </div>
-      <div class="tab" data-tab="fee-schedule">Fee Schedule</div>
+      <div class="tab" data-tab="fee-schedule" data-he="תעריפי עמלות">Fee Schedule</div>
       <div class="tab" data-tab="settlements">
-        Settlements
+        <span data-he="תשלומים לספקים">Settlements</span>
         <span class="badge-count" id="settlement-count" style="background:#10b981;">0</span>
       </div>
-      <div class="tab" data-tab="transactions">Transactions</div>
-      <div class="tab" data-tab="analytics">AI/BI Analytics</div>
-      <div class="tab" data-tab="pipeline">Pipeline</div>
+      <div class="tab" data-tab="transactions" data-he="עסקאות">Transactions</div>
+      <div class="tab" data-tab="analytics" data-he="ניתוח נתונים">AI/BI Analytics</div>
+      <div class="tab" data-tab="pipeline" data-he="תהליכי עבודה">Pipeline</div>
     </div>
 
     <!-- Tab: Pending Applications -->
+    <div class="tab-content" id="tab-outcomes">
+      <section id="marketplace-outcomes" class="desk-outcomes" data-desk-outcome="marketplace" data-no-i18n></section>
+    </div>
     <div class="tab-content active" id="tab-pending">
       <div class="card">
         <div class="filter-row">
@@ -1108,16 +1117,40 @@
       }
     }
 
-    // Tab Management
-    document.querySelectorAll('.tab').forEach(tab => {
-      tab.addEventListener('click', () => {
-        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-        tab.classList.add('active');
-        document.getElementById('tab-' + tab.dataset.tab).classList.add('active');
-        if (tab.dataset.tab === 'pipeline') loadPipeline();
+    // A summary deep link reads only the aggregate. Drill-downs use the
+    // existing staff tabs and their own authorized loaders.
+    let deskSession, sessionChecked = false, regularDeskStarted = false;
+    function selectSupplierTab() {
+      const desired = location.hash === '#marketplace-outcomes' ? 'outcomes' : location.hash.replace(/^#tab-/, '');
+      const tabs = Array.from(document.querySelectorAll('.tab[data-tab]'));
+      const active = tabs.find(t => t.dataset.tab === desired) || tabs.find(t => t.dataset.tab === 'pending');
+      tabs.forEach(t => t.classList.toggle('active', t === active));
+      document.querySelectorAll('.tab-content').forEach(c => c.classList.toggle('active', c.id === 'tab-' + active.dataset.tab));
+      if (!sessionChecked) return;
+      if (active.dataset.tab === 'outcomes') {
+        PhinsDeskOutcomes.show('marketplace', deskSession && getToken());
+        return;
+      }
+      if (!deskSession) return;
+      if (!regularDeskStarted) {
+        regularDeskStarted = true;
+        loadDashboardStats();
+        refreshInvitations();
+        refreshSettlements();
+        if (['invitations', 'settlements'].includes(active.dataset.tab)) return;
+      }
+      const loaders = {pending: refreshPending, active: refreshActive, invitations: refreshInvitations,
+        settlements: refreshSettlements, 'fee-schedule': loadFeeSchedule, transactions: refreshTransactions,
+        analytics: loadAnalytics, pipeline: loadPipeline};
+      loaders[active.dataset.tab]();
+    }
+    document.querySelectorAll('.tab[data-tab]').forEach(t => {
+      t.addEventListener('click', () => {
+        location.hash = t.dataset.tab === 'outcomes' ? 'marketplace-outcomes' : 'tab-' + t.dataset.tab;
       });
     });
+    window.addEventListener('hashchange', selectSupplierTab);
+    selectSupplierTab();
 
     // Data Loading Functions
     async function loadDashboardStats() {
@@ -2103,18 +2136,9 @@
     }
 
     document.addEventListener('DOMContentLoaded', async () => {
-      const session = await loadSession();
-      if (session) {
-        await Promise.all([
-          loadDashboardStats(),
-          refreshPending(),
-          refreshActive(),
-          loadAnalytics(),
-          refreshInvitations(),
-          loadFeeSchedule(),
-          refreshSettlements()
-        ]);
-      }
+      deskSession = await loadSession();
+      sessionChecked = true;
+      selectSupplierTab();
     });
 
     // Close modal on escape key

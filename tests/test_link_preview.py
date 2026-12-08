@@ -27,6 +27,7 @@ def test_known_document_names_and_unknown_paths_stay_generic():
     assert lp.preview_title("/phins-customer-150k-one-pager.he.html") == "PHINS Customer Cover US$150,000 (Hebrew)"
     assert lp.preview_title("/investor-deck.html") == "PHINS Investor Deck"
     assert lp.preview_title("/investor-deck.he.html") == "PHINS Investor Deck (Hebrew)"
+    assert lp.preview_title("/internal/frishman-presentation.html?lang=he") == "PHINS · Dr. Udi Frishman · Meeting presentation"
     # The Hebrew meeting deck is an alias with no file of its own; it is still named.
     assert lp.preview_title("/reinsurer-deck.html") == "PHINS Swiss Re Israel Meeting Deck"
     assert lp.preview_title("/reinsurer-deck.he.html") == "PHINS Swiss Re Israel Meeting Deck (Hebrew)"

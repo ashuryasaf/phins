@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 Result = Optional[Tuple[int, Dict[str, Any]]]
 
 API_PREFIXES = (
+    '/api/admin/cashflow/marketplace-outcomes',
     '/api/admin/cashflow/period-close',
     '/api/admin/cashflow/books-tied',
     '/api/admin/cashflow/integrity-scorecard',
@@ -63,6 +64,20 @@ def _accounting_engine():
 
 def dispatch_get(path: str, session: Optional[Dict[str, Any]], qs: Dict[str, List[str]]) -> Result:
     path = path.rstrip('/')
+
+    if path == '/api/admin/cashflow/marketplace-outcomes':
+        if not session:
+            return 401, {'error': 'Authentication required'}
+        denied = _staff(session, ('admin',))
+        if denied:
+            return denied
+        from services.cashflow_unified_report import marketplace_outcomes
+        portal = _portal()
+        try:
+            return 200, marketplace_outcomes(list(portal.SUPPLIER_ORDERS.values()),
+                                             portal.SUPPLIER_OFFERS, exclude_customer=portal.is_suspended_account)
+        except Exception:
+            return 503, {'error': 'Marketplace order book unavailable'}
 
     if path == '/api/admin/cashflow/period-close':
         denied = _staff(session)

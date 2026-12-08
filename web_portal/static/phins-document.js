@@ -46,32 +46,34 @@
             .replace(/"/g, '&quot;');
     }
 
-    function returnMarkup(script) {
-        return '<nav class="phins-doc-return" aria-label="Leave this document">'
-            + '<span class="phins-doc-return-note">PHINS document</span>'
+    function returnMarkup(script, he) {
+        return '<nav class="phins-doc-return" aria-label="' + (he ? 'ניווט במסמך' : 'Leave this document') + '">'
+            + '<span class="phins-doc-return-note">' + (he ? 'מסמך PHINS' : 'PHINS document') + '</span>'
             + '<span class="phins-doc-return-actions">'
-            + '<button type="button" class="phins-doc-back">Go back</button>'
-            + '<button type="button" class="phins-doc-close">Close</button>'
+            + '<button type="button" class="phins-doc-back">' + (he ? 'חזרה' : 'Go back') + '</button>'
+            + '<button type="button" class="phins-doc-close">' + (he ? 'סגירה' : 'Close') + '</button>'
             + '</span></nav><script>' + script + '<\/script>';
     }
 
     async function render(opts) {
         const pack = await assets();
-        const title = esc(opts.title || 'PHINS document');
+        const he = opts.lang === 'he';
+        const title = esc(opts.title || (he ? 'מסמך PHINS' : 'PHINS document'));
         const eyebrow = esc(opts.eyebrow || 'PHINS');
         const subtitle = esc(opts.subtitle || '');
         const footer = opts.footer || '';
-        return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+        return '<!DOCTYPE html><html ' + (he ? 'lang="he" dir="rtl"' : 'lang="en" dir="ltr"') + '><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width, initial-scale=1">'
             + '<title>' + title + '</title>'
-            + '<link rel="preconnect" href="https://fonts.googleapis.com">'
-            + '<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">'
-            + '<style>' + pack.css + '</style></head><body>'
-            + returnMarkup(pack.returnJs)
+            + '<style>' + pack.css
+            + '\n.phins-doc .metric dd{margin:.25rem 0 0}'
+            + '\n@media print{.phins-doc-banner,.phins-doc-gold{print-color-adjust:exact;-webkit-print-color-adjust:exact}}'
+            + '</style></head><body>'
+            + returnMarkup(pack.returnJs, he)
             + '<article class="phins-doc"><header class="phins-doc-banner">'
             + '<div class="phins-doc-brand"><div class="phins-doc-logo">' + pack.logo + '</div>'
             + '<div><div class="phins-doc-wordmark">PHINS</div>'
-            + '<div class="phins-doc-tagline">Personal Health Insurance &amp; Savings</div></div></div>'
+            + '<div class="phins-doc-tagline">' + (he ? 'ביטוח בריאות אישי וחיסכון' : 'Personal Health Insurance &amp; Savings') + '</div></div></div>'
             + '<div class="phins-doc-kicker">' + eyebrow + '<span>' + subtitle + '</span></div>'
             + '</header><div class="phins-doc-gold"></div><div class="phins-doc-body">'
             + (opts.body || '')

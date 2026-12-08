@@ -543,6 +543,55 @@ def _session(portal, token, role, username, customer_id=None):
     return token
 
 
+def test_marketplace_desk_reads_only_recorded_order_outcomes(monkeypatch):
+    import web_portal.server as portal
+
+    sample = dict(customer_id="CUST-OPS", supplier_id="private-provider", total_amount=100,
+                  commission=11, supplier_payout=89, customer_name="private-person")
+    orders = {
+        "delivery": dict(sample, order_type="product", settlement_status="awaiting_customer_approval"),
+        "consult": dict(sample, order_type="service", offer_id="visit", status="completed",
+                        settlement_status="settled", customer_approval={"approved": True, "proof": "private-proof"}),
+        "other": dict(sample, order_type="service", category="medical_services", settlement_status="settlement_dispute"),
+        "legacy": dict(sample, status="completed", currency="ILS", commission=None, platform_fee=12,
+                       customer_approval={"approved": True, "approval_target": "admin_override"}),
+        "void": dict(sample, order_type="product", status="REFUNDED", settlement_status="settled"),
+        "excluded": dict(sample, customer_id="CUST-TESTSIM-X"),
+    }
+    offers = {"visit": {"category": "consultation"}}
+    monkeypatch.setattr(portal, "SUPPLIER_ORDERS", orders)
+    monkeypatch.setattr(portal, "SUPPLIER_OFFERS", offers)
+    before = copy.deepcopy((orders, offers))
+    path = "/api/admin/cashflow/marketplace-outcomes"
+    admin = _session(portal, "phins_outcomes-admin", "admin", "admin")
+    status, summary = _http("GET", path, admin)
+    assert status == 200, summary
+    ils, usd = summary["cash"]
+    assert ils["currency"] == "ILS" and ils["orders_not_tying_count"] == 1
+    assert usd == dict(currency="USD", incomplete=0, customer_price=300, commission=33, supplier_payout=267,
+                       orders_not_tying_count=0, settled=89, pending=89, disputed=89)
+    assert summary["lanes"] == {
+        "delivery": dict(orders=1, awaiting=1, confirmed=0, admin_override=0, disputed=0),
+        "consulting": dict(orders=1, awaiting=0, confirmed=1, admin_override=0, disputed=0),
+        "other_service": dict(orders=1, awaiting=0, confirmed=0, admin_override=0, disputed=1),
+        "unclassified": dict(orders=1, awaiting=0, confirmed=0, admin_override=1, disputed=0),
+    }
+    assert "private" not in json.dumps(summary)
+    assert _http("GET", path, admin) == (200, summary)
+    assert (orders, offers) == before
+    orders["legacy"]["supplier_payout"] = None
+    assert _http("GET", path, admin)[1]["cash"][0] == {"currency": "ILS", "incomplete": 1}
+    orders.clear()
+    empty = _http("GET", path, admin)[1]
+    assert empty["cash"] == [] and not any(lane["orders"] for lane in empty["lanes"].values())
+    for role in ("customer", "supplier", "underwriter"):
+        token = _session(portal, "phins_outcomes-" + role, role, role)
+        assert _http("GET", path, token)[0] == 403
+    assert _http("GET", path)[0] in (401, 403)
+    monkeypatch.setattr(portal, "SUPPLIER_ORDERS", None)
+    assert _http("GET", path, admin)[0] == 503
+
+
 def _issue_and_pay(portal, email, pay=True):
     """Apply with the balanced savings add-on, approve, and pay the first bill."""
     admin = _session(portal, "phins_streams-admin", "admin", "admin")

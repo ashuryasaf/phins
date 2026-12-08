@@ -31,6 +31,7 @@ SECTION_IDS = [
     "dnr-benzvi-meeting-12nov",
     "reinsurer-ceo-assessment-nov2026",
     "nba-law-meeting-22nov",
+    "frishman-meeting-13dec",
     "exec-summary-section",
     "scenario-assessment-section",
     "techno-yes-section",
@@ -80,6 +81,7 @@ def test_pitch_fold_script_registers_sections():
         "dnr-benzvi-meeting-12nov",
         "reinsurer-ceo-assessment-nov2026",
         "nba-law-meeting-22nov",
+        "frishman-meeting-13dec",
         "scenario-assessment-section",
         "techno-yes-section",
     ):
@@ -103,6 +105,147 @@ def test_pitch_document_viewer_return_controls():
     assert "Document unavailable" in html
     # Presentation-only; does not rewrite document contents or bypass the gate.
     assert "Presentation-only intercept" in html
+
+
+def test_frishman_presenter_route_opens_bilingual_brief_and_aggregate_desks(monkeypatch, tmp_path):
+    """Prove audience-safe summaries, then test the separate staff print actions."""
+    import os
+    import shutil
+    from urllib.parse import urlsplit
+    import pytest
+    from web_portal import server as portal
+
+    pw = pytest.importorskip("playwright.sync_api")
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    if not chrome:
+        pytest.skip("Chrome/Chromium not installed")
+    base = os.environ["TEST_BASE_URL"]
+    token = "phins_presenter_example"
+    # Playwright's external-request interception disables the browser cache;
+    # fetching every dashboard asset back-to-back exceeds the normal IP limit.
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 500)
+    portal._TEST_PORTS_INITIALIZED.add(int(os.environ["TEST_PORT"]))
+    monkeypatch.setitem(portal.SESSIONS, token, portal._stamp_session_payload({
+        "role": "admin", "username": "admin", "expires": "2099-01-01T00:00:00",
+    }))
+    monkeypatch.setitem(portal.SUPPLIER_ORDERS, "ORD-MEETING-TEST", {
+        "id": "ORD-MEETING-TEST", "customer_id": "CUST-MEETING-TEST", "order_type": "service",
+        "category": "consultation", "currency": "ILS", "total_amount": 200,
+        "commission": 22, "supplier_payout": 178, "settlement_status": "awaiting_customer_approval",
+    })
+    with pw.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=chrome)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="reduce")
+            page.add_init_script(f"localStorage.setItem('phins_token', '{token}')")
+            page.context.route("**/*", lambda route: route.continue_() if
+                               urlsplit(route.request.url).netloc == urlsplit(base).netloc else route.abort())
+            page.goto(base + "/pitch-dashboard.html#frishman-meeting-13dec")
+            card = page.locator("#frishman-meeting-13dec")
+            picker = card.get_by_role("combobox")
+            for lang, direction, pdf_suffix in (("en", "ltr", ""), ("he", "rtl", ".he")):
+                picker.select_option(lang)
+                pw.expect(card).to_have_attribute("dir", direction)
+                assert page.evaluate("localStorage.getItem('phins_language')") == lang
+                card.locator(".phins-meeting-banner").screenshot(path=tmp_path / f"meeting_picker_{lang}.png")
+                assert card.locator('a[href*="storyboards"]').get_attribute("href") == f"/supplier-portal.html?tab=storyboards&lang={lang}"
+                for prefix in ("/internal/frishman-meeting", "/internal/frishman-presentation",
+                               "/investor-docs/phins-unified-business-plan"):
+                    href = f"{prefix}{pdf_suffix}.pdf"
+                    with page.expect_download() as downloaded:
+                        card.locator(f'a[download][href="{href}"]').click()
+                    assert downloaded.value.path().read_bytes() == (REPO / "web_portal/static" / href[1:]).read_bytes()
+            card.locator('[href="/internal/frishman-meeting.html?lang=he"]').click()
+            brief = page.frame_locator("#pitch-doc-frame")
+            pw.expect(brief.locator("html")).to_have_attribute("dir", "rtl")
+            pw.expect(brief.get_by_text("החלטה שנרצה לצאת איתה")).to_be_visible()
+            brief.get_by_role("button", name="English").click()
+            pw.expect(brief.locator("html")).to_have_attribute("dir", "ltr")
+            pw.expect(brief.get_by_text("A decision to leave with")).to_be_visible()
+            page.locator("#pitch-doc-close").click()
+            pw.expect(picker).to_have_value("en")
+            page.reload()
+            pw.expect(picker).to_have_value("en")
+            pw.expect(card.get_by_role("heading", name="Presenter’s route")).to_be_visible()
+            card.get_by_role("link", name="Meeting diary").click()
+            assert page.locator('#pitch-top a[href="#il-meeting-diary"]').evaluate("el => el.classList.contains('is-active')")
+            assert not page.locator('#pitch-top a[href="#investor-meeting-section"]').evaluate("el => el.classList.contains('is-active')")
+            page.locator('#pitch-top a[href="#frishman-meeting-13dec"]').click()
+            picker.select_option("he")
+            paths = [card.locator(f'a[href*="#{anchor}"]').get_attribute("href")
+                     for anchor in ("underwriting-review", "marketplace-outcomes")]
+            calls = []
+            page.on("request", lambda req: calls.append((req.method, urlsplit(req.url).path)))
+            for path, heading, drill in zip(paths, ("תור הבדיקה", "מסירות ללקוח ומימוש שירותי ייעוץ"),
+                                            ("פתיחת תיקים לבדיקה פרטנית", "בדיקת עסקאות")):
+                page.goto(base + path)
+                pw.expect(page.get_by_role("heading", name=heading)).to_be_visible()
+                pw.expect(page.get_by_role("link", name=drill)).to_be_visible()
+                pw.expect(page.locator(".desk-outcomes")).to_have_attribute("dir", "rtl")
+            pw.expect(page.get_by_role("heading", name="ILS")).to_be_visible()
+            pw.expect(page.get_by_role("row", name="ייעוץ 1 1 0 0 0")).to_be_visible()
+            page.set_viewport_size({"width": 1280, "height": 1200})
+            page.locator(".desk-outcomes").screenshot(path=tmp_path / "marketplace_outcomes_he.png")
+            for label, direction, expected in (("הורדת דוח (HTML)", "rtl", "מחיר ללקוח"),
+                                               ("Download report (HTML)", "ltr", "Customer price")):
+                with page.expect_download() as downloaded:
+                    page.get_by_role("button", name=label).click()
+                report = downloaded.value.path().read_text()
+                assert f'dir="{direction}"' in report and expected in report and "178.00" in report
+                assert '<article class="phins-doc">' in report and 'class="phins-doc-gold"' in report
+                assert 'class="phins-doc-logo"><svg' in report or '<svg' in report.split('class="phins-doc-logo">')[1]
+                assert 'CUST-MEETING-TEST' not in report
+                if direction == "rtl":
+                    page.locator('.desk-controls').get_by_role("link", name="English").click()
+                    pw.expect(page.locator(".desk-outcomes")).to_have_attribute("dir", "ltr")
+            assert ("GET", "/api/underwriting") not in calls
+            assert ("GET", "/api/admin/suppliers/orders") not in calls
+            assert ("GET", "/api/admin/suppliers/pending") not in calls
+            # Only the individual-file view reads the case book. Exercise both
+            # print actions with a synthetic record, not real customer data.
+            page.route("**/api/underwriting", lambda route: route.fulfill(json=[{
+                "id": "UW-PRINT", "customer_name": "A & B", "policy_type": "life_only",
+                "coverage_amount": 150000, "risk_score": "", "risk_assessment": "low", "status": "pending"
+            }, {
+                "id": "UW-ZERO", "risk_score": 0, "risk_assessment": "high", "status": "pending"
+            }, {
+                "id": "UW-BLANK", "risk_score": "  ", "risk_assessment": None, "status": "pending"
+            }]))
+            page.goto(base + "/underwriter-dashboard.html?lang=he#review-queue")
+            pw.expect(page.locator("#applications-list")).to_contain_text("UW-PRINT")
+            for lang, direction, labels, titles in (
+                ("he", "rtl", ("דוח סיכונים", "ייצוא PDF"), ("דוח הערכת סיכונים", "דוח בקשות חיתום")),
+                ("en", "ltr", ("Report", "Export PDF"), ("Risk Assessment Report", "Underwriting Applications Report")),
+            ):
+                page.locator("#uw-report-language").select_option(lang)
+                for label, title in zip(labels, titles):
+                    with page.expect_popup() as opened:
+                        page.get_by_role("button", name=label, exact=True).click()
+                    report = opened.value
+                    pw.expect(report).to_have_title(title)
+                    pw.expect(report.locator("html")).to_have_attribute("dir", direction)
+                    pw.expect(report.locator(".phins-doc-banner")).to_be_visible()
+                    pw.expect(report.get_by_role("cell", name="A & B")).to_be_visible()
+                    pw.expect(report.get_by_role("cell", name="נמוך" if lang == "he" else "low", exact=True)).to_be_visible()
+                    for row_id, value in (("UW-ZERO", "0"), ("UW-BLANK", "לא תועד" if lang == "he" else "Not recorded")):
+                        row = report.get_by_role("row").filter(has=report.get_by_role("cell", name=row_id, exact=True))
+                        pw.expect(row.locator("td").nth(4)).to_have_text(value)
+                    if label == labels[0]:
+                        pw.expect(report.locator(".metric.ok strong")).to_have_text("1")
+                        pw.expect(report.locator(".metric.alert strong")).to_have_text("0")
+                    pw.expect(report.locator(".phins-doc-body")).to_contain_text("150,000")
+                    assert "Invalid Date" not in report.locator("body").inner_text()
+                    report.locator(".phins-doc").screenshot(path=tmp_path / f"{'risk' if label == labels[0] else 'applications'}-{lang}.png")
+                    report.close()
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.goto(base + "/internal/frishman-meeting.html?lang=en")
+            page.get_by_role("button", name="עברית").click()
+            pw.expect(page.locator("html")).to_have_attribute("dir", "rtl")
+            assert page.locator(".phins-doc").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            page.set_viewport_size({"width": 1280, "height": 1700})
+            page.locator(".phins-doc").screenshot(path=tmp_path / "hebrew_meeting_brief.png")
+        finally:
+            browser.close()
 
 
 def test_pitch_fold_preserves_data_integrity_notices():
@@ -298,15 +441,15 @@ def test_oct2026_diary_seed_and_designed_briefs():
     import importlib.util
 
     html = _html()
-    assert 'var STORAGE_ID = "phins.il.meeting.diary.v12"' in html
+    diary = html.split("function buildDefaults()", 1)[1].split("</script>", 1)[0]
     for date, person in (
         ("2026-10-25", "Keshet Sirota-Leviner"),
         ("2026-10-26", "Eyal Ohayun"),
         ("2026-10-28", "Meir Uzan"),
         ("2026-11-12", "Yosi Ben Zvi"),
     ):
-        assert date in html
-        assert person in html
+        assert date in diary
+        assert person in diary
     spec = importlib.util.spec_from_file_location(
         "generate_investor_pdfs", REPO / "scripts" / "generate_investor_pdfs.py"
     )

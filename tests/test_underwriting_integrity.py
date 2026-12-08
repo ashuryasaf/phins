@@ -28,6 +28,39 @@ def test_detect_smoking_contradiction_vs_prior_application():
     assert "smoking_status" in fields
 
 
+def test_underwriting_review_reads_aggregate_handoffs_only(monkeypatch):
+    import os
+    from copy import deepcopy
+    import requests
+    import web_portal.server as portal
+
+    url = os.environ["TEST_BASE_URL"] + "/api/assessment-center/underwriting-review"
+    portal._TEST_PORTS_INITIALIZED.add(int(os.environ["TEST_PORT"]))
+    applications = {
+        "private-open": dict(status=" pending ", customer_id="CUST-REVIEW", source="chat_adl_referral",
+                             chat_application_id="private-chat", medical_exam_required=True),
+        "private-approved": dict(status="approved", bot_report_id="private-report",
+                                 risk_assessment_snapshot={"record_id": "private-risk", "decision_aligned": False}),
+        "private-hidden": dict(status="pending", customer_id="CUST-TESTSIM-X"),
+    }
+    before = deepcopy(applications)
+    monkeypatch.setattr(portal, "UNDERWRITING_APPLICATIONS", applications)
+    expected = {"queue": {"open": 1, "senior": 1, "no_policy": 1, "medical_exam": 1},
+                "evidence": {"chat": 1, "bot_report": 1, "risk_snapshot": 1, "divergence": 1}}
+    assert requests.get(url, timeout=10).status_code == 401
+    for role in ("admin", "underwriter", "customer", "supplier"):
+        token = f"phins_review_test_{role}"
+        monkeypatch.setitem(portal.SESSIONS, token, portal._stamp_session_payload({
+            "role": role, "username": role, "expires": "2099-01-01T00:00:00",
+        }))
+        r = requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=10)
+        if role in {"admin", "underwriter"}:
+            assert r.status_code == 200 and r.json() == expected
+        else:
+            assert r.status_code == 403
+    assert before == applications
+
+
 def test_claim_narrative_flags_smoker_vs_nonsmoker_statement():
     current = {"tobacco": "no", "medications": "none"}
     claims = [{
