@@ -46,6 +46,93 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def claim_assessment_inputs(claim, customers, policies, applications) -> Tuple[Dict, Dict, Dict]:
+    """Resolve the policy, customer and underwriting evidence for one claim.
+
+    An explicit ID conflict disqualifies a row, even if its other ID or email
+    agrees. Prefer an exact policy over a legacy unbound application; never
+    choose among equally strong candidates by dictionary insertion order.
+    """
+    def normalized_email(value):
+        return value.strip().casefold() if isinstance(value, str) else ""
+
+    policy_id = str(claim.get("policy_id") or "").strip()
+    customer_id = str(claim.get("customer_id") or "").strip()
+    policy = (policies.get(policy_id) or {}) if policy_id else {}
+    owner = str(policy.get("customer_id") or "").strip()
+    customer_id = customer_id or owner
+    customer = (customers.get(customer_id) or {}) if customer_id else {}
+    if owner and customer_id != owner:
+        return customer, {}, {}
+    email = normalized_email(customer.get("email"))
+    bound_id = str(policy.get("underwriting_id") or "").strip()
+    candidates = (applications.get(bound_id),) if bound_id else applications.values()
+    best_rank, selected = 0, {}
+    for row in candidates:
+        if not isinstance(row, dict):
+            continue
+        pid = str(row.get("policy_id") or "").strip()
+        cid = str(row.get("customer_id") or "").strip()
+        if (pid and pid != policy_id) or (cid and cid != customer_id):
+            continue
+        row_email = normalized_email(row.get("customer_email"))
+        if not cid and row_email and email and row_email != email:
+            continue
+        if bound_id:
+            # A policy names one application. A missing/conflicting target
+            # must not silently resolve to a different application.
+            if not row.get("id") or row["id"] == bound_id:
+                selected = row
+            break
+        if pid:
+            rank = 4 if cid else 3
+        elif cid:
+            rank = 2
+        else:
+            if not email or row_email != email:
+                continue
+            rank = 1
+        if rank > best_rank:
+            best_rank, selected = rank, row
+        elif rank == best_rank:
+            selected = {}
+    if best_rank == 1 and selected:
+        # A family/shared mailbox does not identify which customer's file this was.
+        if any(other_id != customer_id and normalized_email(other.get("email")) == email
+               for other_id, other in customers.items() if isinstance(other, dict)):
+            selected = {}
+    return customer, policy, selected
+
+
+def claim_declared_conditions(underwriting: Dict) -> Tuple[List[str], bool]:
+    """Read declared names without mistaking missing or opaque evidence for 'none'.
+
+    The historical DB projection returns [] for SQL NULL and malformed JSON as
+    well as for an empty list. An empty list alone cannot justify nondisclosure.
+    Partially readable lists may support positive matches, never negative ones.
+    """
+    raw = underwriting.get("medical_conditions")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return [], False
+    if not isinstance(raw, list):
+        return [], False
+    if not raw:
+        answers = underwriting.get("questionnaire_responses")
+        explicit_no = isinstance(answers, dict) and answers.get("medical_conditions") == "no"
+        return [], explicit_no
+    names = []
+    for item in raw:
+        name = item.get("condition") if isinstance(item, dict) else item
+        if isinstance(name, str):
+            name = name.strip().lower()
+            if name not in ("", "-", "unknown", "not recorded", "not provided", "n/a", "none", "no", "yes"):
+                names.append(name)
+    return names, len(names) == len(raw)
+
+
 def underwriting_review_summary(applications, *, exclude_customer):
     """Count recorded workflow states and agent handoffs, without running a scorer."""
     queue = dict(open=0, senior=0, no_policy=0, medical_exam=0)
@@ -1735,6 +1822,8 @@ def persist_encrypted_contract_document(
 
 
 __all__ = [
+    "claim_assessment_inputs",
+    "claim_declared_conditions",
     "detect_statement_contradictions",
     "detect_claim_statement_contradictions",
     "find_prior_customer_records",
