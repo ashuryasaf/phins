@@ -957,10 +957,9 @@ def _handle_process_review(application_id: str, session: Optional[Dict[str, Any]
 
 def _stamp_process_head(underwriting_id: str, application_id: str,
                         submission: Dict[str, Any]) -> None:
-    """Remember the revision head on an in-memory underwriting row.
+    """Link the newly filed underwriting row to its chat in either store.
 
-    Database rows keep the seal on the ledger (`chat.process_sealed`). A plain
-    dict store also carries the head so the underwriter queue can link it.
+    The process seal itself remains on the ledger.
     """
     head = submission.get("revision_head")
     if not underwriting_id or not head:
@@ -971,13 +970,14 @@ def _stamp_process_head(underwriting_id: str, application_id: str,
         except ImportError:
             import server as portal  # type: ignore
         store = getattr(portal, "UNDERWRITING_APPLICATIONS", None)
-        if type(store) is not dict:
-            return
-        row = store.get(underwriting_id)
+        row = store.get(underwriting_id) if store is not None else None
         if isinstance(row, dict):
-            row["chat_process_head"] = head
-            row["chat_edit_count"] = submission.get("edit_count")
-            row.setdefault("chat_application_id", application_id)
+            if (row.get("chat_application_id") not in (None, "", application_id)
+                    or row.get("chat_process_head") not in (None, "", head)):
+                logger.warning("Existing chat link conflicts with the filed process seal")
+                return
+            row.update(chat_process_head=head, chat_edit_count=submission.get("edit_count"),
+                       chat_application_id=application_id)
     except Exception as exc:
         logger.warning("Chat process head stamp failed for %s: %s", underwriting_id, exc)
 
