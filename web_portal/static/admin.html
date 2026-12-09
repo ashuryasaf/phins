@@ -883,6 +883,7 @@
   </script>
   <link rel="stylesheet" href="/phins-theme.css">
   <script src="/agent-jobs.js"></script>
+  <script src="/claims-probability-report.js"></script>
   <script src="/viewer-language.js"></script>
   <script src="/desk-outcomes.js"></script>
 </head>
@@ -9490,7 +9491,9 @@
     }
     
     // Open probability report for a specific claim
+    let claimReportRequest = 0;
     async function openClaimProbabilityReport(claimId) {
+      const request = ++claimReportRequest;
       const modal = document.getElementById('claim-probability-modal');
       const content = document.getElementById('claim-probability-content');
       const info = document.getElementById('prob-modal-claim-info');
@@ -9499,7 +9502,7 @@
       content.innerHTML = `
         <div style="text-align:center;padding:40px;">
           <div style="width:40px;height:40px;border:3px solid #f3f3f3;border-top:3px solid #3b82f6;border-radius:50%;animation:spin 1s linear infinite;margin:0 auto;"></div>
-          <p style="margin-top:16px;color:#666;"> AI Claims Bot analyzing claim ${claimId}...</p>
+          <p style="margin-top:16px;color:#666;">AI Claims Bot analyzing claim...</p>
         </div>
       `;
       info.textContent = `Analyzing Claim #${claimId}`;
@@ -9514,20 +9517,15 @@
           body: JSON.stringify({ id: claimId })
         }), { token });
         
-        if (!response.ok) throw new Error('Failed to generate probability report');
-        
-        const data = await response.json();
-        if (data.success && data.report) {
-          renderClaimProbabilityReport(data.report, claimId);
-        } else {
-          throw new Error(data.error || 'Unknown error');
-        }
+        const report = await readClaimProbabilityReport(response, claimId);
+        if (request === claimReportRequest) renderClaimProbabilityReport(report, claimId);
       } catch (error) {
+        if (request !== claimReportRequest) return;
         console.error('Error:', error);
         content.innerHTML = `
           <div style="text-align:center;padding:40px;">
             <div style="font-size:48px;margin-bottom:16px;"></div>
-            <p style="color:#dc2626;">Error generating probability report: ${error.message}</p>
+            <p style="color:#dc2626;">Error generating probability report: ${adminAssistantEscapeHtml(error.message)}</p>
             <button class="btn" onclick="closeClaimProbabilityModal()" style="margin-top:16px;background:#6b7280;color:white;">Close</button>
           </div>
         `;
@@ -9667,6 +9665,7 @@
     }
     
     function closeClaimProbabilityModal() {
+      ++claimReportRequest;
       document.getElementById('claim-probability-modal').style.display = 'none';
     }
     

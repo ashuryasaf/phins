@@ -518,6 +518,7 @@
     </style>
   <link rel="stylesheet" href="/phins-theme.css">
   <script src="/agent-jobs.js"></script>
+  <script src="/claims-probability-report.js"></script>
   <script src="/phins-document.js"></script>
   <link rel="stylesheet" href="/phins-surface.css">
 </head>
@@ -790,6 +791,7 @@
             return {
                 id: claimId,
                 claim_id: claimId,
+                claims_chat_id: String(claim?.claims_chat_id || '').trim(),
                 policy_id: String(claim?.policy_id || '').trim(),
                 customer_id: String(claim?.customer_id || '').trim(),
                 customer_name: String(claim?.customer_name || '').trim(),
@@ -1194,8 +1196,10 @@
         // Store current report data for download
         let currentProbabilityReport = null;
         let currentReportClaim = null;
+        let reportRequest = 0;
         
         async function openProbabilityReport(claimId) {
+            const request = ++reportRequest;
             document.getElementById('probability-modal').style.display = 'block';
             document.getElementById('probability-content').innerHTML = '<div class="loading-spinner"><div class="spinner"></div></div><p style="text-align: center; margin-top: 16px;"> AI Claims Bot analyzing claim...</p>';
             document.getElementById('download-report-btn').style.display = 'none';
@@ -1204,9 +1208,9 @@
             currentReportClaim = null;
             
             const claim = allClaims.find(c => String(c.id || c.claim_id || '') === String(claimId));
-            if (claim) {
-                document.getElementById('prob-claim-info').textContent = `Claim #${claimId} | ${claim.customer_name || claim.customer_id || 'Customer'} | $${formatNumber(claim.claimed_amount || 0)}`;
-            }
+            document.getElementById('prob-claim-info').textContent = claim
+                ? `Claim #${claimId} | ${formatCustomerLabel(claim)} | $${formatNumber(claim.claimed_amount || 0)}`
+                : `Claim #${claimId}`;
             
             try {
                 const response = await phinsAwaitJob(await fetch('/api/claims/probability-report', {
@@ -1218,22 +1222,15 @@
                     body: JSON.stringify({ id: claimId })
                 }), { token });
                 
-                if (!response.ok) {
-                    throw new Error('Failed to generate probability report');
-                }
-                
-                const data = await response.json();
-                if (data.success && data.report) {
-                    currentProbabilityReport = data.report;
-                    currentReportClaim = claim;
-                    renderProbabilityReport(data.report, claim);
-                    // Show download buttons
-                    document.getElementById('download-report-btn').style.display = 'inline-flex';
-                    document.getElementById('download-json-btn').style.display = 'inline-flex';
-                } else {
-                    throw new Error(data.error || 'Unknown error');
-                }
+                const report = await readClaimProbabilityReport(response, claimId);
+                if (request !== reportRequest) return;
+                renderProbabilityReport(report, claim);
+                currentProbabilityReport = report;
+                currentReportClaim = claim;
+                document.getElementById('download-report-btn').style.display = 'inline-flex';
+                document.getElementById('download-json-btn').style.display = 'inline-flex';
             } catch (error) {
+                if (request !== reportRequest) return;
                 console.error('Error generating probability report:', error);
                 document.getElementById('probability-content').innerHTML = `
                     <div class="empty-state">
@@ -1429,6 +1426,7 @@
         }
         
         function closeProbabilityModal() {
+            ++reportRequest;
             document.getElementById('probability-modal').style.display = 'none';
             currentProbabilityReport = null;
             currentReportClaim = null;
