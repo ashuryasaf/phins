@@ -113,8 +113,11 @@ def idempotency_key(claim: Dict[str, Any], submitted_by: str) -> str:
     # Content-addressed on the claim record: an identical re-request by the
     # same principal returns the existing job; once the claim changes (new
     # files, status, amount) a fresh report is produced.
-    digest = hashlib.sha256(json.dumps(claim, sort_keys=True, default=str).encode('utf-8')).hexdigest()
-    return f"{digest}:{JOB_TYPE}:{submitted_by}"
+    # Version the inputs so a dead-letter row from the pre-legacy-reader bot
+    # cannot permanently shadow the corrected assessment after deployment.
+    inputs = [2, claim, submitted_by]
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode('utf-8')).hexdigest()
+    return f"{digest}:{JOB_TYPE}"
 
 
 def enqueue_probability_report(queue: AgentJobQueue, *, claim_id: str, claim: Dict[str, Any],
