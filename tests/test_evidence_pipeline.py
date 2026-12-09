@@ -761,6 +761,53 @@ class TestClaimsBotEvidence:
         del apps["bound"]
         assert not linked()
 
+    def test_owner_conflict_is_not_scored_as_day_zero_or_default_coverage(self, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"]["customer_id"] = "CUST-OTHER"
+        claims["CLM-1"]["claimed_amount"] = 480000  # 96% of the $500,000 stand-in
+        customers["CUST-OTHER"] = {"name": "B", "age": 45, "email": "b@x.io"}
+        report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
+        kinds = [fi.indicator_type.value for fi in report.fraud_indicators]
+        assert "timing_suspicious" not in kinds
+        assert "amount_suspicious" not in kinds
+        assert report.timing_legitimacy_score == pytest.approx(0.85)
+        assert report.amount_reasonability_score == pytest.approx(0.85)
+        assert report.recommendation.value == "approve_partial"
+
+    def test_recorded_policy_dates_and_coverage_still_score(self, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        policies["POL-1"]["start_date"] = "2024-06-01"
+        claims["CLM-1"]["filed_date"] = "2024-06-01"
+        claims["CLM-1"]["claimed_amount"] = 96000  # 96% of the recorded $100,000
+        report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
+        kinds = [fi.indicator_type.value for fi in report.fraud_indicators]
+        assert kinds.count("timing_suspicious") == 1
+        assert "amount_suspicious" in kinds
+        assert report.time_since_policy_start_days == 0
+        assert report.timing_legitimacy_score == pytest.approx(0.55)
+
+    def test_incomplete_declarations_keep_the_authenticity_band(self):
+        bot = ClaimsBotService({}, {}, {}, {})
+        claim = {"type": "medical", "claimed_amount": 90000}
+
+        def headline(authenticity, complete):
+            summary, _, _, _ = bot._generate_ai_summary(
+                claim, authenticity, [], [], "high", complete)
+            return summary
+
+        low = headline(0.2, False)
+        assert "HIGH FRAUD PROBABILITY" in low
+        assert "does not establish whether conditions were disclosed" in low
+        elevated = headline(0.5, False)
+        assert "ELEVATED RISK" in elevated
+        assert "does not establish whether conditions were disclosed" in elevated
+        legitimate = headline(0.9, False)
+        assert "LEGITIMATE" in legitimate
+        assert "does not establish whether conditions were disclosed" in legitimate
+        complete = headline(0.2, True)
+        assert "HIGH FRAUD PROBABILITY" in complete
+        assert "does not establish" not in complete
+
     def test_pipeline_documents_count_as_evidence_with_provenance_refs(self, wired, clean_decision_log):
         doc_service, center = wired
         customers, policies, claims = _claims_fixture()

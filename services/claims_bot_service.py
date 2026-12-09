@@ -572,18 +572,22 @@ class ClaimsBotService:
                                                                 default=None, finite_only=True),
                             'bmi': safe_float(underwriting.get('bmi'), default=None, finite_only=True)}
         
-        # Calculate timeline
+        # Calculate timeline. Both dates have to parse. A policy withheld
+        # from this assessment (an owner conflict clears it) has no elapsed
+        # time — that is not a claim filed on day zero.
         policy_start = self._parse_date(policy.get('start_date'))
         claim_filed = self._parse_date(claim.get('filed_date') or claim.get('created_date'))
         
         days_since_policy = 0
         years_since_policy = 0.0
         within_contestability = True
+        elapsed_days = None
         
         if policy_start and claim_filed:
             days_since_policy = (claim_filed - policy_start).days
             years_since_policy = days_since_policy / 365.25
             within_contestability = years_since_policy < self.CONTESTABILITY_PERIOD_YEARS
+            elapsed_days = days_since_policy
         
         # Shared evidence pipeline (B1): facts the Document Intelligence
         # pipeline already extracted from this claim's documents.
@@ -592,7 +596,7 @@ class ClaimsBotService:
         # Calculate component scores
         document_score = self._analyze_document_authenticity(claim, evidence)
         medical_score = self._analyze_medical_consistency(claim, underwriting, declarations_complete)
-        timing_score = self._analyze_timing_legitimacy(claim, policy, days_since_policy)
+        timing_score = self._analyze_timing_legitimacy(claim, policy, elapsed_days)
         amount_score = self._analyze_amount_reasonability(claim, policy)
         history_score = self._analyze_customer_history(customer_id)
         uw_alignment_score = self._analyze_underwriting_alignment(claim, underwriting)
@@ -604,7 +608,7 @@ class ClaimsBotService:
         # Detect fraud indicators
         fraud_indicators = self._detect_fraud_indicators(
             claim, customer, policy, underwriting,
-            days_since_policy, hidden_conditions
+            elapsed_days, hidden_conditions
         )
         
         # Calculate overall probability
@@ -944,9 +948,12 @@ class ClaimsBotService:
         
         return max(0.0, min(1.0, score))
     
-    def _analyze_timing_legitimacy(self, claim: Dict, policy: Dict, days_since_policy: int) -> float:
+    def _analyze_timing_legitimacy(self, claim: Dict, policy: Dict,
+                                    days_since_policy: Optional[int]) -> float:
         """Analyze timing legitimacy"""
         score = 0.85  # Base score
+        if days_since_policy is None:
+            return score
         
         # Very early claims are suspicious
         if days_since_policy < 30:
@@ -968,14 +975,27 @@ class ClaimsBotService:
         
         return max(0.0, min(1.0, score))
     
+    def _recorded_coverage(self, policy: Dict) -> Optional[float]:
+        """Coverage for an amount ratio.
+
+        A policy that is not on this assessment is not the $500,000 stand-in.
+        A policy that is on the assessment and omits coverage keeps that stand-in.
+        """
+        if not policy:
+            return None
+        try:
+            return float(policy.get('coverage_amount', 0) or 500000)
+        except (TypeError, ValueError):
+            return None
+
     def _analyze_amount_reasonability(self, claim: Dict, policy: Dict) -> float:
         """Analyze claim amount reasonability"""
         score = 0.85  # Base score
         
         claimed_amount = float(claim.get('claimed_amount', 0) or 0)
-        coverage_amount = float(policy.get('coverage_amount', 0) or 500000)
+        coverage_amount = self._recorded_coverage(policy)
         
-        if coverage_amount > 0:
+        if coverage_amount and coverage_amount > 0:
             ratio = claimed_amount / coverage_amount
             
             if ratio >= 0.95:
@@ -1131,17 +1151,17 @@ class ClaimsBotService:
     # =========================================================================
     
     def _detect_fraud_indicators(self, claim: Dict, customer: Dict, policy: Dict,
-                                   underwriting: Dict, days_since_policy: int,
+                                   underwriting: Dict, days_since_policy: Optional[int],
                                    hidden_conditions: List[HiddenCondition]) -> List[FraudIndicator]:
         """Detect fraud indicators based on multiple factors"""
         indicators = []
         
         claimed_amount = float(claim.get('claimed_amount', 0) or 0)
-        coverage_amount = float(policy.get('coverage_amount', 0) or 500000)
-        years_since_policy = days_since_policy / 365.25
+        coverage_amount = self._recorded_coverage(policy)
+        years_since_policy = None if days_since_policy is None else days_since_policy / 365.25
         
-        # 1. Timing-based fraud indicators
-        if days_since_policy < 30:
+        # 1. Timing-based fraud indicators. Unknown elapsed time is not day zero.
+        if days_since_policy is not None and days_since_policy < 30:
             indicators.append(FraudIndicator(
                 id=self._generate_id('FI'),
                 indicator_type=FraudIndicatorType.TIMING_SUSPICIOUS,
@@ -1151,7 +1171,7 @@ class ClaimsBotService:
                 recommendation="Require additional documentation and medical records",
                 requires_investigation=True
             ))
-        elif days_since_policy < 90:
+        elif days_since_policy is not None and days_since_policy < 90:
             indicators.append(FraudIndicator(
                 id=self._generate_id('FI'),
                 indicator_type=FraudIndicatorType.TIMING_SUSPICIOUS,
@@ -1163,7 +1183,8 @@ class ClaimsBotService:
             ))
         
         # Special case: 7-8 year window (user mentioned ~7.66 years)
-        if 7 <= years_since_policy <= 8 and claimed_amount >= coverage_amount * 0.8:
+        if (years_since_policy is not None and coverage_amount and coverage_amount > 0
+                and 7 <= years_since_policy <= 8 and claimed_amount >= coverage_amount * 0.8):
             indicators.append(FraudIndicator(
                 id=self._generate_id('FI'),
                 indicator_type=FraudIndicatorType.TIMING_SUSPICIOUS,
@@ -1178,7 +1199,7 @@ class ClaimsBotService:
             ))
         
         # 2. Amount-based fraud indicators
-        if coverage_amount > 0:
+        if coverage_amount and coverage_amount > 0:
             ratio = claimed_amount / coverage_amount
             if ratio >= 0.95:
                 indicators.append(FraudIndicator(
@@ -1347,11 +1368,9 @@ class ClaimsBotService:
         if claim.get('files_count', 0) > 0:
             green_flags.append("✅ Supporting documentation provided")
         
-        # Summary
-        if not declarations_complete:
-            summary = (f"This {claim_type} claim has an authenticity score of {authenticity:.1%}. "
-                       "The available underwriting evidence does not establish whether conditions were disclosed.")
-        elif authenticity >= 0.85:
+        # Summary. Missing declarations qualify the headline; they do not
+        # replace the authenticity band already established by the score.
+        if authenticity >= 0.85:
             summary = f"This {claim_type} claim appears to be LEGITIMATE with high confidence. The customer's documentation is consistent with their underwriting profile and no significant red flags were identified."
         elif authenticity >= 0.65:
             summary = f"This {claim_type} claim has MODERATE legitimacy indicators. Some concerns were noted that warrant additional review, but no definitive fraud signals detected."
@@ -1359,6 +1378,8 @@ class ClaimsBotService:
             summary = f"This {claim_type} claim has ELEVATED RISK indicators. Multiple concerns were identified that require careful investigation before any approval."
         else:
             summary = f"This {claim_type} claim has HIGH FRAUD PROBABILITY. Significant red flags detected including potential hidden pre-existing conditions and/or suspicious timing patterns."
+        if not declarations_complete:
+            summary += " The available underwriting evidence does not establish whether conditions were disclosed."
         
         return summary, findings, red_flags, green_flags
     
