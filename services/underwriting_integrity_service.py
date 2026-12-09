@@ -25,6 +25,8 @@ import secrets
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from services.agent_helpers import safe_float
+
 logger = logging.getLogger("phins.underwriting_integrity")
 
 COMPARE_FIELDS = (
@@ -44,6 +46,15 @@ COMPARE_FIELDS = (
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def recorded_claim_coverage(policy: Dict) -> Optional[float]:
+    """Only a recorded positive amount can be the denominator of a claim ratio."""
+    raw = policy.get("coverage_amount")
+    if isinstance(raw, bool):
+        return None
+    amount = safe_float(raw, strip_commas=False, finite_only=True)
+    return amount if amount > 0 else None
 
 
 def claim_assessment_inputs(claim, customers, policies, applications) -> Tuple[Dict, Dict, Dict]:

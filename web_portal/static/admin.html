@@ -9545,7 +9545,7 @@
       const ai = report.ai_analysis || {};
       const hidden = report.hidden_conditions || {};
       const fraud = report.fraud_indicators || {};
-      const timeline = report.timeline_analysis || {};
+      const timeline = claimTimelineLabels(report.timeline_analysis || {});
       
       info.textContent = `Claim #${claimId} | ${labels.authentic} Authentic`;
       
@@ -9603,9 +9603,9 @@
         <div style="background:#f8f9fa;padding:20px;border-radius:12px;margin-bottom:24px;">
           <h4 style="margin:0 0 16px 0;"> Policy Timeline</h4>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;">
-            <div><strong>Days:</strong> ${timeline.days_since_policy || 0}</div>
-            <div><strong>Years:</strong> ${(timeline.years_since_policy || 0).toFixed(2)}</div>
-            <div><strong>Contestability:</strong> <span style="color:${timeline.within_contestability ? '#f59e0b' : '#10b981'};">${timeline.within_contestability ? 'ACTIVE' : 'EXPIRED'}</span></div>
+            <div><strong>Days:</strong> ${timeline.days}</div>
+            <div><strong>Years:</strong> ${timeline.years}</div>
+            <div><strong>Contestability:</strong> ${timeline.contestability}</div>
           </div>
         </div>
         
@@ -9647,6 +9647,7 @@
     }
     
     function renderAdminScoreBar(label, score) {
+      if (!Number.isFinite(score)) return `<div>${label}: Not assessed</div>`;
       const pct = ((score || 0) * 100).toFixed(0);
       let color = '#10b981';
       if (score < 0.5) color = '#ef4444';

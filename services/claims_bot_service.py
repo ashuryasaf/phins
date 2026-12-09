@@ -33,7 +33,9 @@ import sys
 from services.agent_metrics import instrument_agent
 from services.agent_helpers import safe_float, safe_int
 from services.hydrated_store import artifact_store, db_mode_enabled
-from services.underwriting_integrity_service import claim_assessment_inputs, claim_declared_conditions
+from services.underwriting_integrity_service import (
+    claim_assessment_inputs, claim_declared_conditions, recorded_claim_coverage,
+)
 
 logger = logging.getLogger('phins.claims_bot')
 
@@ -167,9 +169,9 @@ class ClaimProbabilityReport:
     fraud_indicators: List[FraudIndicator] = field(default_factory=list)
     
     # Policy Timeline Analysis
-    time_since_policy_start_days: int = 0
-    time_since_policy_start_years: float = 0.0
-    is_within_contestability: bool = False
+    time_since_policy_start_days: Optional[int] = None
+    time_since_policy_start_years: Optional[float] = None
+    is_within_contestability: Optional[bool] = None
     contestability_period_years: float = 2.0
     
     # Decision
@@ -241,7 +243,8 @@ class ClaimProbabilityReport:
             # Timeline
             'timeline_analysis': {
                 'days_since_policy': self.time_since_policy_start_days,
-                'years_since_policy': round(self.time_since_policy_start_years, 2),
+                'years_since_policy': (round(self.time_since_policy_start_years, 2)
+                                       if self.time_since_policy_start_years is not None else None),
                 'within_contestability': self.is_within_contestability,
                 'contestability_period_years': self.contestability_period_years
             },
@@ -578,16 +581,16 @@ class ClaimsBotService:
         policy_start = self._parse_date(policy.get('start_date'))
         claim_filed = self._parse_date(claim.get('filed_date') or claim.get('created_date'))
         
-        days_since_policy = 0
-        years_since_policy = 0.0
-        within_contestability = True
-        elapsed_days = None
+        days_since_policy = None
+        years_since_policy = None
+        within_contestability = None
         
         if policy_start and claim_filed:
-            days_since_policy = (claim_filed - policy_start).days
+            # Policy inception and filing are calendar dates, including when
+            # one source supplies a timestamp and the other only a date.
+            days_since_policy = (claim_filed.date() - policy_start.date()).days
             years_since_policy = days_since_policy / 365.25
             within_contestability = years_since_policy < self.CONTESTABILITY_PERIOD_YEARS
-            elapsed_days = days_since_policy
         
         # Shared evidence pipeline (B1): facts the Document Intelligence
         # pipeline already extracted from this claim's documents.
@@ -596,7 +599,7 @@ class ClaimsBotService:
         # Calculate component scores
         document_score = self._analyze_document_authenticity(claim, evidence)
         medical_score = self._analyze_medical_consistency(claim, underwriting, declarations_complete)
-        timing_score = self._analyze_timing_legitimacy(claim, policy, elapsed_days)
+        timing_score = self._analyze_timing_legitimacy(claim, policy, days_since_policy)
         amount_score = self._analyze_amount_reasonability(claim, policy)
         history_score = self._analyze_customer_history(customer_id)
         uw_alignment_score = self._analyze_underwriting_alignment(claim, underwriting)
@@ -608,7 +611,7 @@ class ClaimsBotService:
         # Detect fraud indicators
         fraud_indicators = self._detect_fraud_indicators(
             claim, customer, policy, underwriting,
-            elapsed_days, hidden_conditions
+            days_since_policy, hidden_conditions
         )
         
         # Calculate overall probability
@@ -650,6 +653,10 @@ class ClaimsBotService:
             hidden_conditions, risk_level, declarations_complete
         )
         self._append_evidence_findings(evidence, key_findings, red_flags)
+        if days_since_policy is None:
+            key_findings.append("Policy timing not assessed: linked start and filing dates are required.")
+        if recorded_claim_coverage(policy) is None:
+            key_findings.append("Amount-to-coverage ratio not assessed: no verified coverage amount.")
         evidence_summary = evidence.to_dict() if evidence else {}
         evidence_count = _evidence_record_count(claim, evidence)
         if filing is not None:
@@ -666,8 +673,9 @@ class ClaimsBotService:
             'timing_score': timing_score, 'amount_score': amount_score,
             'history_score': history_score, 'uw_alignment_score': uw_alignment_score,
             'fraud_indicators': len(fraud_indicators), 'hidden_conditions': len(hidden_conditions),
-            'days_since_policy': days_since_policy,
         }
+        if days_since_policy is not None:
+            shadow_features['days_since_policy'] = days_since_policy
         shadow = self._shadow(shadow_features, authenticity_probability, claim_id)
         
         # Create report
@@ -791,11 +799,8 @@ class ClaimsBotService:
         if isinstance(date_str, date):
             return datetime.combine(date_str, datetime.min.time())
         try:
-            # Handle ISO format
-            if 'T' in str(date_str):
-                return datetime.fromisoformat(str(date_str).replace('Z', '+00:00').split('+')[0])
-            return datetime.strptime(str(date_str), '%Y-%m-%d')
-        except:
+            return datetime.fromisoformat(str(date_str).replace('Z', '+00:00'))
+        except ValueError:
             return None
     
     def _analyze_document_authenticity(self, claim: Dict, evidence=None) -> float:
@@ -975,27 +980,14 @@ class ClaimsBotService:
         
         return max(0.0, min(1.0, score))
     
-    def _recorded_coverage(self, policy: Dict) -> Optional[float]:
-        """Coverage for an amount ratio.
-
-        A policy that is not on this assessment is not the $500,000 stand-in.
-        A policy that is on the assessment and omits coverage keeps that stand-in.
-        """
-        if not policy:
-            return None
-        try:
-            return float(policy.get('coverage_amount', 0) or 500000)
-        except (TypeError, ValueError):
-            return None
-
     def _analyze_amount_reasonability(self, claim: Dict, policy: Dict) -> float:
         """Analyze claim amount reasonability"""
         score = 0.85  # Base score
         
         claimed_amount = float(claim.get('claimed_amount', 0) or 0)
-        coverage_amount = self._recorded_coverage(policy)
+        coverage_amount = recorded_claim_coverage(policy)
         
-        if coverage_amount and coverage_amount > 0:
+        if coverage_amount is not None:
             ratio = claimed_amount / coverage_amount
             
             if ratio >= 0.95:
@@ -1157,7 +1149,7 @@ class ClaimsBotService:
         indicators = []
         
         claimed_amount = float(claim.get('claimed_amount', 0) or 0)
-        coverage_amount = self._recorded_coverage(policy)
+        coverage_amount = recorded_claim_coverage(policy)
         years_since_policy = None if days_since_policy is None else days_since_policy / 365.25
         
         # 1. Timing-based fraud indicators. Unknown elapsed time is not day zero.
@@ -1183,7 +1175,7 @@ class ClaimsBotService:
             ))
         
         # Special case: 7-8 year window (user mentioned ~7.66 years)
-        if (years_since_policy is not None and coverage_amount and coverage_amount > 0
+        if (years_since_policy is not None and coverage_amount is not None
                 and 7 <= years_since_policy <= 8 and claimed_amount >= coverage_amount * 0.8):
             indicators.append(FraudIndicator(
                 id=self._generate_id('FI'),
@@ -1199,7 +1191,7 @@ class ClaimsBotService:
             ))
         
         # 2. Amount-based fraud indicators
-        if coverage_amount and coverage_amount > 0:
+        if coverage_amount is not None:
             ratio = claimed_amount / coverage_amount
             if ratio >= 0.95:
                 indicators.append(FraudIndicator(
@@ -1254,7 +1246,7 @@ class ClaimsBotService:
     def _make_recommendation(self, authenticity: float, 
                               fraud_indicators: List[FraudIndicator],
                               hidden_conditions: List[HiddenCondition],
-                              within_contestability: bool,
+                              within_contestability: Optional[bool],
                               claim: Dict) -> Tuple[ClaimDecisionType, float, str]:
         """Make claim decision recommendation"""
         
@@ -1371,13 +1363,13 @@ class ClaimsBotService:
         # Summary. Missing declarations qualify the headline; they do not
         # replace the authenticity band already established by the score.
         if authenticity >= 0.85:
-            summary = f"This {claim_type} claim appears to be LEGITIMATE with high confidence. The customer's documentation is consistent with their underwriting profile and no significant red flags were identified."
+            summary = f"This {claim_type} claim appears to be LEGITIMATE based on the available evidence."
         elif authenticity >= 0.65:
             summary = f"This {claim_type} claim has MODERATE legitimacy indicators. Some concerns were noted that warrant additional review, but no definitive fraud signals detected."
         elif authenticity >= 0.45:
             summary = f"This {claim_type} claim has ELEVATED RISK indicators. Multiple concerns were identified that require careful investigation before any approval."
         else:
-            summary = f"This {claim_type} claim has HIGH FRAUD PROBABILITY. Significant red flags detected including potential hidden pre-existing conditions and/or suspicious timing patterns."
+            summary = f"This {claim_type} claim has HIGH FRAUD PROBABILITY. Review the recorded findings before making a decision."
         if not declarations_complete:
             summary += " The available underwriting evidence does not establish whether conditions were disclosed."
         

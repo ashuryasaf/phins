@@ -747,6 +747,18 @@ class TestClaimsBotEvidence:
         assert report["component_scores"]["underwriting_alignment"] == 0.8
         assert not report["ai_analysis"]["green_flags"]
 
+        claims["CLM-1"]["claimed_amount"] = 96000
+        covered = claims_bot_job.generate_probability_report(ctx, "CLM-1")
+        assert covered["authenticity_probability"] == pytest.approx(0.55)
+        assert "96.0% of coverage" in covered["ai_analysis"]["key_findings"][0]
+        policies["POL-1"]["customer_id"] = "CUST-OTHER"
+        claims["CLM-1"]["claimed_amount"] = 480000
+        withheld = claims_bot_job.generate_probability_report(ctx, "CLM-1")
+        assert withheld["authenticity_probability"] == 0.75
+        assert withheld["component_scores"]["amount_reasonability"] is None
+        assert "not assessed" in withheld["ai_analysis"]["key_findings"][0]
+        assert not withheld["ai_analysis"]["red_flags"]
+
     def test_explicit_policy_application_link_wins_but_cannot_override_owner_conflict(self):
         from services.underwriting_integrity_service import claim_assessment_inputs
         customers, policies, claims = _claims_fixture()
@@ -773,17 +785,33 @@ class TestClaimsBotEvidence:
         assert report.timing_legitimacy_score == pytest.approx(0.85)
         assert report.amount_reasonability_score == pytest.approx(0.85)
         assert report.recommendation.value == "approve_partial"
+        timeline = report.to_dict()["timeline_analysis"]
+        assert all(timeline[k] is None for k in ("days_since_policy", "years_since_policy", "within_contestability"))
+        assert any("no verified coverage amount" in finding for finding in report.key_findings)
+
+    @pytest.mark.parametrize("coverage", [None, "", True, 0, -1, "unrecorded", "nan", "inf"])
+    def test_incomplete_linked_policy_is_not_scored_as_recorded(self, coverage, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        policies["POL-1"].update(coverage_amount=coverage, start_date="unrecorded")
+        claims["CLM-1"]["claimed_amount"] = 480000
+        report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
+        assert not report.fraud_indicators
+        assert report.amount_reasonability_score == pytest.approx(0.85)
+        assert report.to_dict()["timeline_analysis"]["within_contestability"] is None
+        assert any("no verified coverage amount" in finding for finding in report.key_findings)
 
     def test_recorded_policy_dates_and_coverage_still_score(self, wired, clean_decision_log):
         customers, policies, claims = _claims_fixture()
         policies["POL-1"]["start_date"] = "2024-06-01"
-        claims["CLM-1"]["filed_date"] = "2024-06-01"
+        claims["CLM-1"]["filed_date"] = "2024-06-01T22:00:00-03:00"
         claims["CLM-1"]["claimed_amount"] = 96000  # 96% of the recorded $100,000
         report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
         kinds = [fi.indicator_type.value for fi in report.fraud_indicators]
         assert kinds.count("timing_suspicious") == 1
         assert "amount_suspicious" in kinds
         assert report.time_since_policy_start_days == 0
+        timeline = report.to_dict()["timeline_analysis"]
+        assert timeline["years_since_policy"] == 0.0 and timeline["within_contestability"] is True
         assert report.timing_legitimacy_score == pytest.approx(0.55)
 
     def test_incomplete_declarations_keep_the_authenticity_band(self):
@@ -797,12 +825,14 @@ class TestClaimsBotEvidence:
 
         low = headline(0.2, False)
         assert "HIGH FRAUD PROBABILITY" in low
+        assert "potential hidden pre-existing conditions" not in low
         assert "does not establish whether conditions were disclosed" in low
         elevated = headline(0.5, False)
         assert "ELEVATED RISK" in elevated
         assert "does not establish whether conditions were disclosed" in elevated
         legitimate = headline(0.9, False)
         assert "LEGITIMATE" in legitimate
+        assert "consistent with their underwriting profile" not in legitimate
         assert "does not establish whether conditions were disclosed" in legitimate
         complete = headline(0.2, True)
         assert "HIGH FRAUD PROBABILITY" in complete

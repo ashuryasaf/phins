@@ -1274,7 +1274,7 @@
             const ai = report.ai_analysis || {};
             const hidden = report.hidden_conditions || {};
             const fraud = report.fraud_indicators || {};
-            const timeline = report.timeline_analysis || {};
+            const timeline = claimTimelineLabels(report.timeline_analysis || {});
             
             let html = `
                 <!-- Main Scores -->
@@ -1320,16 +1320,14 @@
                     <h4>Policy Timeline Analysis</h4>
                     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px;">
                         <div>
-                            <strong>Days Since Policy:</strong> ${safeNumber(timeline.days_since_policy, 0)}
+                            <strong>Days Since Policy:</strong> ${timeline.days}
                         </div>
                         <div>
-                            <strong>Years Since Policy:</strong> ${safeNumber(timeline.years_since_policy, 0).toFixed(2)}
+                            <strong>Years Since Policy:</strong> ${timeline.years}
                         </div>
                         <div>
                             <strong>Within Contestability:</strong> 
-                            <span style="color: ${timeline.within_contestability ? '#f59e0b' : '#10b981'};">
-                                ${timeline.within_contestability ? 'YES (< 2 years)' : 'NO (> 2 years)'}
-                            </span>
+                            ${timeline.contestability}
                         </div>
                     </div>
                 </div>
@@ -1416,6 +1414,7 @@
         }
         
         function renderScoreBar(label, score) {
+            if (!Number.isFinite(score)) return `<div>${label}: Not assessed</div>`;
             const pct = ((score || 0) * 100).toFixed(0);
             let color = '#10b981';
             if (score < 0.5) color = '#ef4444';
@@ -1457,7 +1456,7 @@
             const ai = report.ai_analysis || {};
             const hidden = report.hidden_conditions || {};
             const fraud = report.fraud_indicators || {};
-            const timeline = report.timeline_analysis || {};
+            const timeline = claimTimelineLabels(report.timeline_analysis || {});
             
             // Determine colors
             let authColor = '#10b981';
@@ -1520,7 +1519,7 @@
                     ${Object.entries(scores).map(([key, value]) => `
                         <div class="component">
                             <div class="component-label">${key.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase())}</div>
-                            <div class="component-value" style="color: ${value >= 0.7 ? '#10b981' : (value >= 0.5 ? '#f59e0b' : '#ef4444')};">${(value * 100).toFixed(0)}%</div>
+                            <div class="component-value">${Number.isFinite(value) ? (value * 100).toFixed(0) + '%' : 'Not assessed'}</div>
                             <div class="bar"><div class="bar-fill" style="width: ${value * 100}%; background: ${value >= 0.7 ? '#10b981' : (value >= 0.5 ? '#f59e0b' : '#ef4444')};"></div></div>
                         </div>
                     `).join('')}
@@ -1531,9 +1530,9 @@
             <div class="section">
                 <h3>Policy Timeline Analysis</h3>
                 <div class="component-grid">
-                    <div class="component"><div class="component-label">Days Since Policy</div><div class="component-value">${timeline.days_since_policy || 0}</div></div>
-                    <div class="component"><div class="component-label">Years Since Policy</div><div class="component-value">${(timeline.years_since_policy || 0).toFixed(2)}</div></div>
-                    <div class="component"><div class="component-label">Within Contestability</div><div class="component-value" style="color: ${timeline.within_contestability ? '#f59e0b' : '#10b981'};">${timeline.within_contestability ? 'YES' : 'NO'}</div></div>
+                    <div class="component"><div class="component-label">Days Since Policy</div><div class="component-value">${timeline.days}</div></div>
+                    <div class="component"><div class="component-label">Years Since Policy</div><div class="component-value">${timeline.years}</div></div>
+                    <div class="component"><div class="component-label">Within Contestability</div><div class="component-value">${timeline.contestability}</div></div>
                     <div class="component"><div class="component-label">Confidence Level</div><div class="component-value">${((report.confidence_level || 0.75) * 100).toFixed(0)}%</div></div>
                 </div>
             </div>

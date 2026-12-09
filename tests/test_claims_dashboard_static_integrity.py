@@ -82,6 +82,13 @@ def test_report_modal_keeps_the_selected_claim_and_its_chat():
             assert.deepEqual(claimProbabilityLabels({authenticity_probability:0.8625,
                 authenticity_percentage:'86.2%'}), {authentic:'86.2%', fraud:'13.8%'});
             assert.deepEqual(claimProbabilityLabels({authenticity_probability:1}), {authentic:'100.0%', fraud:'0.0%'});
+            const unknown = {days:'Not assessed', years:'Not assessed', contestability:'Not assessed'};
+            assert.deepEqual(claimTimelineLabels(), unknown);
+            assert.deepEqual(claimTimelineLabels({days_since_policy:null, years_since_policy:null,
+                within_contestability:null}), unknown);
+            assert.deepEqual(claimTimelineLabels({days_since_policy:0, years_since_policy:0,
+                within_contestability:true}), {days:'0', years:'0.00', contestability:'Active'});
+            assert.equal(claimTimelineLabels({within_contestability:false}).contestability, 'Expired');
             assert.equal(allClaims[0].claims_chat_id, 'CLCHAT-A');
             const first = openProbabilityReport('A');
             const second = openProbabilityReport('B');
@@ -103,6 +110,8 @@ def test_report_modal_keeps_the_selected_claim_and_its_chat():
         })().catch(err => {console.error(err); process.exitCode = 1});
     """
     helper = static / "claims-probability-report.js"
+    assert script.count("claimTimelineLabels(report.timeline_analysis") == 2  # adjuster modal and print
+    assert "claimTimelineLabels(report.timeline_analysis" in (static / "admin.html").read_text()
     subprocess.run([node, "-"], input="\n".join([
         helper.read_text(), functions, handler, summary, listing, harness,
     ]), text=True, check=True, timeout=10)

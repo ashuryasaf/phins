@@ -16,7 +16,9 @@ from typing import Any, Dict, Optional
 
 from services.agent_job_queue import AgentJobQueue
 from services.agent_helpers import safe_int
-from services.underwriting_integrity_service import claim_assessment_inputs, claim_declared_conditions
+from services.underwriting_integrity_service import (
+    claim_assessment_inputs, claim_declared_conditions, recorded_claim_coverage,
+)
 
 JOB_TYPE = 'claims_probability_report'
 SUBJECT_TYPE = 'claim'
@@ -54,13 +56,13 @@ def generate_probability_report(context, claim_id: str) -> Optional[Dict[str, An
         policy_id = claim.get('policy_id', '')
         claimed_amount = float(claim.get('claimed_amount', 0) or 0)
 
-        coverage = float(policy.get('coverage_amount', 500000) or 500000)
-        amount_ratio = claimed_amount / coverage if coverage > 0 else 0
+        coverage = recorded_claim_coverage(policy)
+        amount_ratio = claimed_amount / coverage if coverage is not None else None
 
         auth_score = 0.75
-        if amount_ratio > 0.9:
+        if amount_ratio is not None and amount_ratio > 0.9:
             auth_score -= 0.2
-        elif amount_ratio > 0.7:
+        elif amount_ratio is not None and amount_ratio > 0.7:
             auth_score -= 0.1
         if uw_data:
             declared, _ = claim_declared_conditions(uw_data)
@@ -84,7 +86,7 @@ def generate_probability_report(context, claim_id: str) -> Optional[Dict[str, An
                 'document_authenticity': 0.85,
                 'medical_consistency': 0.80,
                 'timing_legitimacy': 0.75,
-                'amount_reasonability': 1 - (amount_ratio * 0.5),
+                'amount_reasonability': 1 - (amount_ratio * 0.5) if amount_ratio is not None else None,
                 'customer_history': 0.85,
                 'underwriting_alignment': 0.80 if uw_data else 0.50,
             },
@@ -97,7 +99,8 @@ def generate_probability_report(context, claim_id: str) -> Optional[Dict[str, An
             'explanation': f"Basic assessment completed. Authenticity probability: {auth_score:.1%}",
             'ai_analysis': {
                 'summary': f"This claim has been assessed with {auth_score:.1%} authenticity probability.",
-                'key_findings': [f"Claim amount ratio: {amount_ratio:.1%} of coverage"],
+                'key_findings': [f"Claim amount ratio: {amount_ratio:.1%} of coverage" if amount_ratio is not None
+                                 else "Amount-to-coverage ratio not assessed: no verified coverage amount."],
                 'red_flags': [] if auth_score >= 0.7 else ['Amount ratio high'],
                 'green_flags': ['Documentation provided'] if safe_int(claim.get('files_count')) > 0 else [],
             },

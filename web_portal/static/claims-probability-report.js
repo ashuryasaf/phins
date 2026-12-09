@@ -18,6 +18,15 @@ function claimProbabilityLabels(report) {
     return {authentic: (tenths / 10).toFixed(1) + '%', fraud: ((1000 - tenths) / 10).toFixed(1) + '%'};
 }
 
+function claimTimelineLabels(timeline = {}) {
+    return {
+        days: Number.isFinite(timeline.days_since_policy) ? String(timeline.days_since_policy) : 'Not assessed',
+        years: Number.isFinite(timeline.years_since_policy) ? timeline.years_since_policy.toFixed(2) : 'Not assessed',
+        contestability: timeline.within_contestability === true ? 'Active'
+            : timeline.within_contestability === false ? 'Expired' : 'Not assessed'
+    };
+}
+
 async function readClaimProbabilityReport(response, claimId) {
     if (!response.ok) {
         const messages = {
