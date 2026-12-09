@@ -326,8 +326,14 @@ PHINS is a Python platform built around:
   (`chat.process_sealed` / `claims_chat.process_sealed`; the seal sits on
   the ledger row) and refuses a broken chain. After the session is gone the
   same review is rebuilt from that seal, including the database row when the
-  in-memory ledger does not have it. The page is
-  `/chat-process-review.html`.
+  in-memory ledger does not have it. `/chat-process-review.html` searches
+  and pages through live and archived chats. Full → Chat evidence shows
+  redacted turns, current answers, file metadata, journey and the advisory
+  assessment recorded at filing. New seals cover that evidence; older seals
+  are not rewritten. A separately verified same-chat event can supplement
+  the history, but missing words and file contents are never reconstructed.
+  The adjuster’s Probability Report assesses the claim as it stands now;
+  it does not replace the assessment at filing.
   `services/chat_application_service.py` (+ `chat_application_i18n.py`) runs
  the conversational state machine, `web_portal/api_chat_application.py`
  handles OTP + invitation attribution + ledger writes and finalises through
