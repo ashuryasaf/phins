@@ -1942,13 +1942,37 @@
       const disputeBody = document.getElementById('settlement-disputes-body');
       tbody.innerHTML = '<tr><td colspan="6" class="muted-text">Loading...</td></tr>';
       disputeBody.innerHTML = '<tr><td colspan="6" class="muted-text">Loading...</td></tr>';
-      
+
+      // Load settlements and disputes independently so one failure does not
+      // overwrite the other, and keep supplier-name lookup fail-open.
+      let data = {};
+      let disputes = [];
+      let settlementsError = null;
+      let disputesError = null;
       try {
-        const [data, disputesData] = await Promise.all([
-          apiGet('/api/supply-chain/settlements'),
-          apiGet('/api/supply-chain/settlement-disputes')
-        ]);
-        
+        data = await apiGet('/api/supply-chain/settlements') || {};
+      } catch (e) {
+        settlementsError = e;
+        console.error('Failed to load settlements:', e);
+      }
+      try {
+        const disputesData = await apiGet('/api/supply-chain/settlement-disputes');
+        disputes = (disputesData && disputesData.items) || [];
+      } catch (e) {
+        disputesError = e;
+        console.error('Failed to load settlement disputes:', e);
+      }
+
+      if (settlementsError) {
+        tbody.innerHTML = `<tr><td colspan="6" class="muted-text">Could not load settlements: ${esc(settlementsError.message)}. Click Refresh to retry.</td></tr>`;
+        document.getElementById('settlement-total').textContent = '$0.00';
+        document.getElementById('suppliers-awaiting').textContent = '0';
+        document.getElementById('avg-settlement').textContent = '$0.00';
+        document.getElementById('settlement-count').textContent = '0';
+        document.getElementById('awaiting-customer-total').textContent = '$0.00';
+        document.getElementById('approval-queue-summary').textContent =
+          'Settlements queue unavailable. Click Refresh to retry.';
+      } else {
         // Ready = admin-payable only; awaiting customer stays visible even when ready is 0.
         // Avg ready divides only by suppliers that actually have ready cash.
         let totalReady = 0;
@@ -1960,38 +1984,40 @@
             || Number(v.awaiting_customer_approval_amount || 0) > 0
             || Number(v.dispute_orders || 0) > 0;
         });
-        const disputes = disputesData.items || [];
-        
+
         entries.forEach(([supplierId, info]) => {
           const readyAmount = Number(info.ready_for_payout_amount != null ? info.ready_for_payout_amount : info.pending_amount) || 0;
           totalReady += readyAmount;
           if (readyAmount > 0) readySuppliersCount++;
           awaitingCustomerTotal += info.awaiting_customer_approval_amount || 0;
         });
-        
+
         document.getElementById('settlement-total').textContent = formatCurrency(totalReady);
         document.getElementById('suppliers-awaiting').textContent = entries.length;
         document.getElementById('avg-settlement').textContent = readySuppliersCount > 0 ? formatCurrency(totalReady / readySuppliersCount) : '$0.00';
         // Tab badge = all settlement work (ready + awaiting + disputes), not ready-only.
         document.getElementById('settlement-count').textContent = entries.length;
         document.getElementById('awaiting-customer-total').textContent = formatCurrency(awaitingCustomerTotal);
-        document.getElementById('settlement-dispute-count').textContent = disputes.length;
-        
-        if (!entries.length) {
-          document.getElementById('approval-queue-summary').textContent = 'No suppliers are waiting for customer approval or admin payout.';
-          tbody.innerHTML = '<tr><td colspan="6" class="muted-text">No supplier cashflow pending</td></tr>';
-        }
-        
-        // Get supplier details
-        const supplierData = await apiGet('/api/admin/suppliers');
+
         const suppliers = {};
-        (supplierData.items || []).forEach(s => suppliers[s.id] = s);
+        try {
+          const supplierData = await apiGet('/api/admin/suppliers');
+          (supplierData.items || []).forEach(s => { suppliers[s.id] = s; });
+        } catch (e) {
+          // Names stay "Unknown"; do not wipe a successful settlements load.
+          console.error('Failed to load supplier names for settlements:', e);
+        }
+
         const readyCount = entries.filter(([, info]) => Number(info.pending_amount || info.ready_for_payout_amount || 0) > 0).length;
         const awaitingCount = entries.filter(([, info]) => Number(info.awaiting_customer_approval_orders || 0) > 0).length;
-        document.getElementById('approval-queue-summary').textContent =
-          `${readyCount} ready for Process Payout · ${awaitingCount} awaiting customer · ${disputes.length} dispute(s)`;
-        
-        if (entries.length) {
+        const disputeCountLabel = disputesError ? 'disputes unavailable' : `${disputes.length} dispute(s)`;
+        document.getElementById('approval-queue-summary').textContent = entries.length
+          ? `${readyCount} ready for Process Payout · ${awaitingCount} awaiting customer · ${disputeCountLabel}`
+          : 'No suppliers are waiting for customer approval or admin payout.';
+
+        if (!entries.length) {
+          tbody.innerHTML = '<tr><td colspan="6" class="muted-text">No supplier cashflow pending</td></tr>';
+        } else {
           tbody.innerHTML = entries.map(([supplierId, info]) => {
             const supplier = suppliers[supplierId] || {};
             const readyAmount = Number(info.ready_for_payout_amount != null ? info.ready_for_payout_amount : info.pending_amount) || 0;
@@ -2018,7 +2044,12 @@
             `;
           }).join('');
         }
+      }
 
+      document.getElementById('settlement-dispute-count').textContent = disputesError ? '!' : String(disputes.length);
+      if (disputesError) {
+        disputeBody.innerHTML = `<tr><td colspan="6" class="muted-text">Could not load disputes: ${esc(disputesError.message)}. Click Refresh to retry.</td></tr>`;
+      } else {
         disputeBody.innerHTML = disputes.length ? disputes.map(item => {
           const dispute = item.settlement_dispute || {};
           const messages = item.settlement_messages || [];
@@ -2050,13 +2081,6 @@
             </tr>
           `;
         }).join('') : '<tr><td colspan="6" class="muted-text">No open settlement disputes</td></tr>';
-        
-      } catch (e) {
-        tbody.innerHTML = `<tr><td colspan="6" class="muted-text">Error: ${esc(e.message)}</td></tr>`;
-        disputeBody.innerHTML = `<tr><td colspan="6" class="muted-text">Error: ${esc(e.message)}</td></tr>`;
-        console.error('Failed to load settlements:', e);
-        tbody.innerHTML = `<tr><td colspan="6" class="muted-text">Could not load settlements. Click Refresh to retry.</td></tr>`;
-        disputeBody.innerHTML = `<tr><td colspan="6" class="muted-text">Could not load disputes. Click Refresh to retry.</td></tr>`;
       }
     }
     
