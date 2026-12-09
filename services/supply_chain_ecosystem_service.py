@@ -597,12 +597,13 @@ class SupplyChainEcosystemService:
         """Ensure an order is not left in the supplier payout queue twice."""
         if not supplier_id:
             return
-        pending = self.pending_settlements.get(supplier_id, [])
-        filtered = [row for row in pending if row.get("order_id") != order_id]
-        if filtered:
-            self.pending_settlements[supplier_id] = filtered
-        elif supplier_id in self.pending_settlements:
-            self.pending_settlements.pop(supplier_id, None)
+        with self._settlement_lock:
+            pending = self.pending_settlements.get(supplier_id, [])
+            filtered = [row for row in pending if row.get("order_id") != order_id]
+            if filtered:
+                self.pending_settlements[supplier_id] = filtered
+            elif supplier_id in self.pending_settlements:
+                self.pending_settlements.pop(supplier_id, None)
 
     def _append_settlement_message(
         self,
@@ -3724,15 +3725,18 @@ class SupplyChainEcosystemService:
             supplier["updated_date"] = now.isoformat()
             
             # Add to pending settlement (skip if sync already queued this order).
-            queue = self.pending_settlements.setdefault(supplier_id, [])
-            if not any(str(item.get("order_id") or "") == order_id for item in queue):
-                queue.append({
-                    "order_id": order_id,
-                    "amount": order["supplier_payout"],
-                    "completed_date": now.isoformat(),
-                    "settlement_status": order.get("settlement_status"),
-                    "customer_approved_at": ((order.get("customer_approval") or {}).get("approved_at")),
-                })
+            # Hold the same lock as sync/process so a concurrent rebuild cannot
+            # raise while iterating values() or append a duplicate row.
+            with self._settlement_lock:
+                queue = self.pending_settlements.setdefault(supplier_id, [])
+                if not any(str(item.get("order_id") or "") == order_id for item in queue):
+                    queue.append({
+                        "order_id": order_id,
+                        "amount": order["supplier_payout"],
+                        "completed_date": now.isoformat(),
+                        "settlement_status": order.get("settlement_status"),
+                        "customer_approved_at": ((order.get("customer_approval") or {}).get("approved_at")),
+                    })
         
 
         # Record on ledger

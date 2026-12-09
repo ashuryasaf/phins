@@ -140,6 +140,37 @@ def test_customer_approved_is_not_payable_until_complete_order(monkeypatch):
     assert svc.orders["ORD-CA"]["settlement_status"] == "settled"
 
 
+def test_complete_order_queues_under_settlement_lock(monkeypatch):
+    """complete_order must append under _settlement_lock (same as sync/process)."""
+    svc = _bare_service()
+    svc.suppliers["SUP-C"] = {"id": "SUP-C"}
+    svc.orders["ORD-C"] = {
+        "id": "ORD-C",
+        "supplier_id": "SUP-C",
+        "customer_id": "CUST-1",
+        "item_name": "Visit",
+        "status": "delivered",
+        "settlement_status": "customer_approved",
+        "total_amount": 40.0,
+        "commission": 7.0,
+        "supplier_payout": 33.0,
+        "requires_customer_settlement_approval": True,
+        "customer_approval": {"approved_at": "2026-01-06T00:00:00Z"},
+    }
+    monkeypatch.setattr(svc, "_record_ledger_entry", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_accrue_gmv_commission_for_order", lambda *a, **k: None)
+    svc.complete_order("ORD-C", completed_by="system")
+    assert svc.orders["ORD-C"]["settlement_status"] == "pending_admin_payout"
+    assert len(svc.pending_settlements["SUP-C"]) == 1
+    # Second complete refuses; queue stays one row.
+    try:
+        svc.complete_order("ORD-C", completed_by="retry")
+        assert False, "expected already-completed refusal"
+    except ValueError:
+        pass
+    assert len(svc.pending_settlements["SUP-C"]) == 1
+
+
 def test_sync_dedupes_duplicate_queue_rows_and_restores_legacy_completed(monkeypatch):
     svc = _bare_service()
     svc.orders["ORD-LEG"] = {

@@ -1965,7 +1965,8 @@
         document.getElementById('settlement-total').textContent = formatCurrency(totalReady);
         document.getElementById('suppliers-awaiting').textContent = entries.length;
         document.getElementById('avg-settlement').textContent = readySuppliersCount > 0 ? formatCurrency(totalReady / readySuppliersCount) : '$0.00';
-        document.getElementById('settlement-count').textContent = readySuppliersCount;
+        // Tab badge = all settlement work (ready + awaiting + disputes), not ready-only.
+        document.getElementById('settlement-count').textContent = entries.length;
         document.getElementById('awaiting-customer-total').textContent = formatCurrency(awaitingCustomerTotal);
         document.getElementById('settlement-dispute-count').textContent = disputes.length;
         
