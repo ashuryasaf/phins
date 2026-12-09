@@ -112,6 +112,13 @@
     .btn-approve:hover {
       background: #059669;
     }
+    .btn-approve:disabled,
+    .btn-approve:disabled:hover {
+      background: #94a3b8;
+      color: #f8fafc;
+      cursor: not-allowed;
+      opacity: 0.85;
+    }
     .btn-reject {
       background: #ef4444;
       color: white;
@@ -2048,6 +2055,8 @@
         tbody.innerHTML = `<tr><td colspan="6" class="muted-text">Error: ${esc(e.message)}</td></tr>`;
         disputeBody.innerHTML = `<tr><td colspan="6" class="muted-text">Error: ${esc(e.message)}</td></tr>`;
         console.error('Failed to load settlements:', e);
+        tbody.innerHTML = `<tr><td colspan="6" class="muted-text">Could not load settlements. Click Refresh to retry.</td></tr>`;
+        disputeBody.innerHTML = `<tr><td colspan="6" class="muted-text">Could not load disputes. Click Refresh to retry.</td></tr>`;
       }
     }
     
