@@ -63,6 +63,7 @@ def test_report_modal_keeps_the_selected_claim_and_its_chat():
     functions = script[script.index("function escapeHtml("):script.index("// View customer risk report")]
     handler = script[script.index("let currentProbabilityReport"):script.index("function renderProbabilityReport")]
     summary = script[script.index("function updateRiskSummary()"):script.index("// Initial load", script.index("function updateRiskSummary()"))]
+    listing = script[script.index("let claimsLoadError"):script.index("function displayClaims")]
     harness = """
         const assert = require('node:assert/strict');
         const elements = {};
@@ -95,9 +96,13 @@ def test_report_modal_keeps_the_selected_claim_and_its_chat():
             fetches[3]({ok:false, status:403, json:async () => ({error:'Claims report access denied'})});
             await denied;
             assert.match(elements['probability-content'].innerHTML, /access|permission/i);
+            const refresh = loadClaims();
+            fetches[4]({ok:false, status:429}); await refresh;
+            filterClaims();
+            assert.match(elements['claims-list'].textContent, /Too many requests/);
         })().catch(err => {console.error(err); process.exitCode = 1});
     """
     helper = static / "claims-probability-report.js"
     subprocess.run([node, "-"], input="\n".join([
-        helper.read_text(), functions, handler, summary, harness,
+        helper.read_text(), functions, handler, summary, listing, harness,
     ]), text=True, check=True, timeout=10)

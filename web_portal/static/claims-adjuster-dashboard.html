@@ -822,6 +822,7 @@
             window.location.href = `/risk-assessment-viewer.html?customer_id=${encodeURIComponent(customerId)}`;
         }
         
+        let claimsLoadError = '';
         async function loadClaims() {
             try {
                 const response = await fetch('/api/claims', {
@@ -833,7 +834,9 @@
                         window.location.href = '/login.html';
                         return;
                     }
-                    throw new Error('Failed to load claims');
+                    throw new Error(response.status === 429
+                        ? 'Too many requests. The claims list will refresh automatically.'
+                        : 'Unable to load the claims list. Please refresh the page.');
                 }
                 
                 const data = await response.json();
@@ -846,16 +849,21 @@
                 allClaims = claimsList
                     .filter(claim => claim && typeof claim === 'object')
                     .map(claim => sanitizeClaimForUI(claim));
+                claimsLoadError = '';
                 filterClaims();
                 updateStats(allClaims);
             } catch (error) {
                 console.error('Error loading claims:', error);
-                document.getElementById('claims-list').innerHTML = 
-                    '<div class="empty-state"><div class="empty-state-icon"></div><p>Error loading claims. Please refresh the page.</p></div>';
+                claimsLoadError = error.message || 'Unable to load the claims list.';
+                filterClaims();
             }
         }
         
         function filterClaims() {
+            if (claimsLoadError) {
+                document.getElementById('claims-list').textContent = claimsLoadError;
+                return;
+            }
             const statusFilter = document.getElementById('status-filter').value.toLowerCase();
             const priorityFilter = document.getElementById('priority-filter').value;
             const searchTerm = document.getElementById('search-input').value.toLowerCase();
