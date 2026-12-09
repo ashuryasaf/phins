@@ -76,3 +76,35 @@ def test_process_settlement_syncs_before_payout(monkeypatch):
     assert float(result["amount"]) == 12.5
     assert svc.orders["ORD-PAY"]["settlement_status"] == "settled"
     assert svc.pending_settlements.get("SUP-PAY") == []
+
+
+def test_sync_and_process_include_customer_approved(monkeypatch):
+    svc = _bare_service()
+    svc.orders["ORD-CA"] = {
+        "id": "ORD-CA",
+        "supplier_id": "SUP-CA",
+        "supplier_payout": 33.0,
+        "settlement_status": "customer_approved",
+        "settlement_phase": "ready_for_payout",
+        "customer_approval": {"approved_at": "2026-01-04T00:00:00Z"},
+    }
+    # Stale queue entry for an already-settled peer order must not be paid again.
+    svc.orders["ORD-DONE"] = {
+        "id": "ORD-DONE",
+        "supplier_id": "SUP-CA",
+        "supplier_payout": 99.0,
+        "settlement_status": "settled",
+    }
+    svc.pending_settlements["SUP-CA"] = [
+        {"order_id": "ORD-DONE", "amount": 99.0, "settlement_status": "pending_admin_payout"},
+    ]
+    monkeypatch.setattr(svc, "_record_ledger_entry", lambda *a, **k: None)
+    out = svc.get_pending_settlements("SUP-CA")
+    assert out["ready_for_payout_amount"] == 33.0
+    # Stale settled queue row was pruned; only customer_approved remains.
+    assert [p["order_id"] for p in out["orders"]] == ["ORD-CA"]
+    result = svc.process_settlement("SUP-CA", processed_by="accountant")
+    assert float(result["amount"]) == 33.0
+    assert svc.orders["ORD-CA"]["settlement_status"] == "settled"
+    assert svc.orders["ORD-DONE"]["settlement_status"] == "settled"
+    assert result.get("order_ids") == ["ORD-CA"]

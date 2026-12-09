@@ -322,9 +322,13 @@ def _supplier_payout_phase(phase: str) -> str:
         return "settled"
     if phase in ("settlement_dispute", "settlement_rejected"):
         return "disputed"
-    if phase == "pending_admin_payout":
+    # customer_approved is set after the customer (or admin override) releases
+    # settlement and before/as complete_order stamps pending_admin_payout —
+    # settlement_phase is already ready_for_payout; do not understate it as
+    # still waiting on the customer.
+    if phase in ("pending_admin_payout", "customer_approved"):
         return "ready_for_payout"
-    if phase in ("awaiting_customer_approval", "customer_approved"):
+    if phase == "awaiting_customer_approval":
         return "awaiting_customer"
     return "open"
 

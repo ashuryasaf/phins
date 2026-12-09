@@ -377,13 +377,17 @@ def test_marketplace_splits_awaiting_customer_from_admin_ready():
         {"id": "ORD-C", "customer_id": "CUST-U1", "supplier_id": "SUP-1", "status": "confirmed",
          "total_amount": 50.00, "commission": 5.00, "supplier_payout": 45.00,
          "settlement_status": "pending_supplier_request"},
+        {"id": "ORD-D", "customer_id": "CUST-U1", "supplier_id": "SUP-1", "status": "delivered",
+         "total_amount": 80.00, "commission": 8.00, "supplier_payout": 72.00,
+         "settlement_status": "customer_approved"},
     ]
     report = unified_cashflow_report(orders=orders)
     suppliers = report["marketplace"]["suppliers"]
     assert suppliers["awaiting_customer"] == 85.00
-    assert suppliers["ready_for_payout"] == 170.00
+    # customer_approved counts with pending_admin_payout as admin-ready.
+    assert suppliers["ready_for_payout"] == 242.00
     assert suppliers["open"] == 45.00
-    assert suppliers["pending"] == 300.00
+    assert suppliers["pending"] == 372.00
     assert _check(report, "supplier_payout_phases_tie")["ok"] is True
 
 
