@@ -805,6 +805,7 @@
         reportLanguage.onchange = () => {
             PhinsViewerLanguage.choose(reportLanguage.value);
             PhinsDeskOutcomes.labels();
+            if (window.PhinsI18n && PhinsI18n.applyLive) PhinsI18n.applyLive(reportLanguage.value);
         };
         const rpt = (en, he) => reportLanguage.value === 'he' ? he : en;
         const reportLocale = () => rpt('en-US', 'he-IL');

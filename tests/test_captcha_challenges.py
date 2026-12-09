@@ -129,6 +129,14 @@ def test_language_switch_keeps_english_hashes_and_skips_record_cells():
     i18n = (_REPO / "web_portal/static/i18n.js").read_text(encoding="utf-8")
     viewer = (_REPO / "web_portal/static/viewer-language.js").read_text(encoding="utf-8")
     assert "applyDirection(lang)" in i18n
+    assert "applyLive" in i18n
+    assert "PHINS_I18N_LIVE" in i18n
+    assert "getComputedStyle" in i18n
+    assert "if (document.getElementById('language-selector')) return" not in i18n
+    story = (_REPO / "web_portal/static/supplier-storyboards.js").read_text(encoding="utf-8")
+    underwriter = (_REPO / "web_portal/static/underwriter-dashboard.html").read_text(encoding="utf-8")
+    assert "window.PHINS_I18N_LIVE = true" in story
+    assert "PhinsI18n.applyLive" in underwriter
     assert "url.hash = hash" in i18n
     assert "setAttribute('href'" not in i18n
     assert "el.tagName === 'TD'" in i18n
