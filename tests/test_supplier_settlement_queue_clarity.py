@@ -81,17 +81,24 @@ def test_process_settlement_syncs_before_payout(monkeypatch):
     assert svc.pending_settlements.get("SUP-PAY") == []
 
 
-def test_sync_and_process_include_customer_approved(monkeypatch):
+def test_customer_approved_is_not_payable_until_complete_order(monkeypatch):
+    """Bare customer_approved must not Process Payout (avoids double-pay)."""
     svc = _bare_service()
     svc.orders["ORD-CA"] = {
         "id": "ORD-CA",
         "supplier_id": "SUP-CA",
         "supplier_payout": 33.0,
+        "status": "delivered",
         "settlement_status": "customer_approved",
         "settlement_phase": "ready_for_payout",
+        "customer_id": "CUST-1",
+        "item_name": "Visit",
+        "total_amount": 40.0,
+        "commission": 7.0,
         "customer_approval": {"approved_at": "2026-01-04T00:00:00Z"},
+        "requires_customer_settlement_approval": True,
     }
-    # Stale queue entry for an already-settled peer order must not be paid again.
+    # Stale queue row for settled peer + mistaken customer_approved queue entry.
     svc.orders["ORD-DONE"] = {
         "id": "ORD-DONE",
         "supplier_id": "SUP-CA",
@@ -100,17 +107,37 @@ def test_sync_and_process_include_customer_approved(monkeypatch):
     }
     svc.pending_settlements["SUP-CA"] = [
         {"order_id": "ORD-DONE", "amount": 99.0, "settlement_status": "pending_admin_payout"},
+        {"order_id": "ORD-CA", "amount": 33.0, "settlement_status": "customer_approved"},
     ]
+    svc.suppliers["SUP-CA"] = {"id": "SUP-CA"}
     monkeypatch.setattr(svc, "_record_ledger_entry", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_accrue_gmv_commission_for_order", lambda *a, **k: None)
+
     out = svc.get_pending_settlements("SUP-CA")
-    assert out["ready_for_payout_amount"] == 33.0
-    # Stale settled queue row was pruned; only customer_approved remains.
-    assert [p["order_id"] for p in out["orders"]] == ["ORD-CA"]
-    result = svc.process_settlement("SUP-CA", processed_by="accountant")
-    assert float(result["amount"]) == 33.0
+    assert out["ready_for_payout_amount"] == 0.0
+    assert out["orders"] == []
+
+    # Paying while only customer_approved must be a no-op (no cash moved).
+    skipped = svc.process_settlement("SUP-CA", processed_by="accountant")
+    assert float(skipped.get("amount") or 0) == 0.0
+    assert svc.orders["ORD-CA"]["settlement_status"] == "customer_approved"
+
+    # After complete_order stamps pending_admin_payout, pay exactly once.
+    svc.complete_order("ORD-CA", completed_by="system")
+    assert svc.orders["ORD-CA"]["settlement_status"] == "pending_admin_payout"
+    paid = svc.process_settlement("SUP-CA", processed_by="accountant")
+    assert float(paid["amount"]) == 33.0
+    assert paid.get("order_ids") == ["ORD-CA"]
     assert svc.orders["ORD-CA"]["settlement_status"] == "settled"
-    assert svc.orders["ORD-DONE"]["settlement_status"] == "settled"
-    assert result.get("order_ids") == ["ORD-CA"]
+
+    # Retrying complete_order after payout must not re-queue cash.
+    try:
+        svc.complete_order("ORD-CA", completed_by="retry")
+        assert False, "expected settled order to refuse complete_order"
+    except ValueError as exc:
+        assert "paid out" in str(exc).lower() or "already" in str(exc).lower()
+    assert svc.pending_settlements.get("SUP-CA") in (None, [])
+    assert svc.orders["ORD-CA"]["settlement_status"] == "settled"
 
 
 def test_sync_dedupes_duplicate_queue_rows_and_restores_legacy_completed(monkeypatch):

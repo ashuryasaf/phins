@@ -3684,13 +3684,15 @@ class SupplyChainEcosystemService:
             raise ValueError(f"Order {order_id} not found")
         
         order = self.orders[order_id]
+        settlement_status = str(order.get("settlement_status") or "").strip().lower()
+        # Never re-open a paid settlement into pending_admin_payout (double-pay).
+        if settlement_status == "settled":
+            raise ValueError("Order settlement is already paid out")
         if order["status"] == OrderStatus.COMPLETED.value:
             raise ValueError("Order is already completed")
-        settlement_status = str(order.get("settlement_status") or "").strip().lower()
         if bool(order.get("requires_customer_settlement_approval", True)) and settlement_status not in {
             "customer_approved",
             "pending_admin_payout",
-            "settled",
         }:
             raise ValueError("Customer settlement approval is required before supplier payout can be released")
         
@@ -3893,14 +3895,16 @@ class SupplyChainEcosystemService:
     def _admin_payable_phase(order: Optional[Dict[str, Any]]) -> Optional[str]:
         """Return the admin-payable settlement phase, or None.
 
-        Mirrors portal normalize: completed + missing settlement_status →
-        pending_admin_payout. Also accepts customer_approved.
+        Process Payout releases only ``pending_admin_payout`` (set by
+        ``complete_order``) or legacy completed rows with no status.
+        Bare ``customer_approved`` is pre-complete and must not be paid —
+        paying it then retrying ``complete_order`` would re-queue cash.
         """
         if not isinstance(order, dict):
             return None
         phase = str(order.get("settlement_status") or "").strip().lower()
         status = str(order.get("status") or "").strip().lower()
-        if phase in {"pending_admin_payout", "customer_approved"}:
+        if phase == "pending_admin_payout":
             return phase
         if not phase and status == "completed":
             return "pending_admin_payout"
@@ -3910,11 +3914,11 @@ class SupplyChainEcosystemService:
         """Re-queue admin-ready orders missing from the payout dict.
 
         Order status is durable; the in-memory payout queue can lag after a
-        restart or peer complete. Include ``pending_admin_payout``,
-        ``customer_approved``, and legacy completed-without-status rows so
-        cashflow ready-for-payout and Process Payout agree. Never re-queue
-        settled or disputed cash. Holds ``_settlement_lock`` so concurrent
-        get/process cannot append the same order twice.
+        restart or peer complete. Restore only ``pending_admin_payout`` and
+        legacy completed-without-status rows. Never queue bare
+        ``customer_approved`` (still needs ``complete_order``), settled, or
+        disputed cash. Holds ``_settlement_lock`` so concurrent get/process
+        cannot append the same order twice.
         """
         with self._settlement_lock:
             def _stamp_legacy_payable(order: Dict[str, Any], phase: str) -> None:
@@ -4008,9 +4012,10 @@ class SupplyChainEcosystemService:
         """Get pending settlements for suppliers.
 
         ``pending_amount`` is cash ready for admin Process Payout only
-        (``pending_admin_payout`` / ``customer_approved`` / legacy completed).
-        Awaiting-customer amounts are separate so the approval admin queue
-        is not confused with the payout queue.
+        (``pending_admin_payout`` / legacy completed). Bare
+        ``customer_approved`` stays off the payout queue until
+        ``complete_order`` stamps it. Awaiting-customer amounts are separate
+        so the approval queue is not confused with Process Payout.
         """
         with self._settlement_lock:
             self._sync_pending_settlements_from_orders()
