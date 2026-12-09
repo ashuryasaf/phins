@@ -1,4 +1,16 @@
 // The same result is consumed by the adjuster and admin desks, inline or polled.
+function claimProbabilityLabels(report) {
+    // Use the explanation's display precision, including for previously queued
+    // reports. Only numeric percentages can enter a report's HTML or print view.
+    const printed = /^(\d{1,3}\.\d)%$/.exec(report.authenticity_percentage || '');
+    const percent = printed ? Number(printed[1]) : Number(report.authenticity_probability) * 100;
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
+        return {authentic: '—', fraud: '—'};
+    }
+    const tenths = Math.round(percent * 10);
+    return {authentic: (tenths / 10).toFixed(1) + '%', fraud: ((1000 - tenths) / 10).toFixed(1) + '%'};
+}
+
 async function readClaimProbabilityReport(response, claimId) {
     if (!response.ok) {
         const messages = {

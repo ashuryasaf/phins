@@ -62,6 +62,7 @@ def test_report_modal_keeps_the_selected_claim_and_its_chat():
     script = max(_extract_inline_scripts(CLAIMS_DASHBOARD_PATH.read_text()), key=len)
     functions = script[script.index("function escapeHtml("):script.index("// View customer risk report")]
     handler = script[script.index("let currentProbabilityReport"):script.index("function renderProbabilityReport")]
+    summary = script[script.index("function updateRiskSummary()"):script.index("// Initial load", script.index("function updateRiskSummary()"))]
     harness = """
         const assert = require('node:assert/strict');
         const elements = {};
@@ -75,6 +76,11 @@ def test_report_modal_keeps_the_selected_claim_and_its_chat():
         const allClaims = [{id:'A', claims_chat_id:'CLCHAT-A'}, {id:'B'}].map(sanitizeClaimForUI);
         const ok = id => ({ok:true, status:200, json:async () => ({success:true, report:{claim_id:id}})});
         (async () => {
+            updateRiskSummary();
+            assert.equal(elements['sum-at-risk'].textContent, '—');
+            assert.deepEqual(claimProbabilityLabels({authenticity_probability:0.8625,
+                authenticity_percentage:'86.2%'}), {authentic:'86.2%', fraud:'13.8%'});
+            assert.deepEqual(claimProbabilityLabels({authenticity_probability:1}), {authentic:'100.0%', fraud:'0.0%'});
             assert.equal(allClaims[0].claims_chat_id, 'CLCHAT-A');
             const first = openProbabilityReport('A');
             const second = openProbabilityReport('B');
@@ -93,5 +99,5 @@ def test_report_modal_keeps_the_selected_claim_and_its_chat():
     """
     helper = static / "claims-probability-report.js"
     subprocess.run([node, "-"], input="\n".join([
-        helper.read_text(), functions, handler, harness,
+        helper.read_text(), functions, handler, summary, harness,
     ]), text=True, check=True, timeout=10)

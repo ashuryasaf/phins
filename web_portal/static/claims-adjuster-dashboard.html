@@ -1243,6 +1243,7 @@
         }
         
         function renderProbabilityReport(report, claim) {
+            const labels = claimProbabilityLabels(report);
             const authProb = report.authenticity_probability || 0;
             const fraudProb = report.fraud_probability || 0;
             const riskLevel = report.risk_level || 'medium';
@@ -1271,12 +1272,12 @@
                 <!-- Main Scores -->
                 <div class="prob-score-grid">
                     <div class="prob-score-card ${authClass}">
-                        <div class="prob-score-value">${(authProb * 100).toFixed(1)}%</div>
+                        <div class="prob-score-value">${labels.authentic}</div>
                         <div class="prob-score-label">Authenticity Probability</div>
                         <div style="font-size: 0.8rem; margin-top: 8px;">Claim appears ${authProb >= 0.7 ? 'LEGITIMATE' : (authProb >= 0.5 ? 'UNCERTAIN' : 'SUSPICIOUS')}</div>
                     </div>
                     <div class="prob-score-card ${fraudProb > 0.5 ? 'danger' : (fraudProb > 0.3 ? 'warning' : '')}">
-                        <div class="prob-score-value">${(fraudProb * 100).toFixed(1)}%</div>
+                        <div class="prob-score-value">${labels.fraud}</div>
                         <div class="prob-score-label">Fraud Probability</div>
                         <div style="font-size: 0.8rem; margin-top: 8px;">Risk Level: ${riskLevel.toUpperCase()}</div>
                     </div>
@@ -1441,6 +1442,7 @@
             
             const report = currentProbabilityReport;
             const claim = currentReportClaim || {};
+            const labels = claimProbabilityLabels(report);
             const authProb = report.authenticity_probability || 0;
             const fraudProb = report.fraud_probability || 0;
             const scores = report.component_scores || {};
@@ -1484,11 +1486,11 @@
             <!-- Main Scores -->
             <div class="score-grid">
                 <div class="score-card ${authProb >= 0.7 ? 'green' : (authProb >= 0.5 ? 'yellow' : 'red')}">
-                    <div class="score-value">${(authProb * 100).toFixed(1)}%</div>
+                    <div class="score-value">${labels.authentic}</div>
                     <div class="score-label">Authenticity Probability</div>
                 </div>
                 <div class="score-card ${fraudProb > 0.5 ? 'red' : (fraudProb > 0.3 ? 'yellow' : 'neutral')}">
-                    <div class="score-value">${(fraudProb * 100).toFixed(1)}%</div>
+                    <div class="score-value">${labels.fraud}</div>
                     <div class="score-label">Fraud Probability</div>
                 </div>
                 <div class="score-card neutral">
@@ -1950,6 +1952,9 @@
             document.getElementById('high-risk-count').textContent = highRiskClaims.length;
             document.getElementById('fraud-flag-count').textContent = fraudFlaggedClaims.length;
             document.getElementById('sum-at-risk').textContent = '$' + sumAtRisk.toLocaleString();
+            for (const id of ['high-risk-count', 'fraud-flag-count', 'sum-at-risk']) {
+                document.getElementById(id).removeAttribute('title');
+            }
             
             // Sort by risk score descending
             riskAnalyses.sort((a, b) => b.analysis.score - a.analysis.score);
@@ -2173,14 +2178,13 @@
                 return;
             }
             
-            // Quick calculation without full analysis
-            const highRisk = claimsForSummary.filter(c => Number(c.claimed_amount || 0) > 50000).length;
-            const totalAmount = claimsForSummary.reduce((sum, c) => sum + Number(c.claimed_amount || 0), 0);
-            
+            // These figures belong to the aggregate risk analysis. A percentage
+            // of the face amounts is neither an assessment nor a cash reserve.
             document.getElementById('total-claims-count').textContent = claimsForSummary.length;
-            document.getElementById('high-risk-count').textContent = highRisk;
-            document.getElementById('fraud-flag-count').textContent = '-';
-            document.getElementById('sum-at-risk').textContent = '$' + Math.round(totalAmount * 0.3).toLocaleString();
+            for (const id of ['high-risk-count', 'fraud-flag-count', 'sum-at-risk']) {
+                document.getElementById(id).textContent = '—';
+                document.getElementById(id).title = 'Run the aggregate risk report to calculate this figure.';
+            }
         }
         
         // Initial load
