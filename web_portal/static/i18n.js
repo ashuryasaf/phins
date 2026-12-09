@@ -369,13 +369,20 @@
   }
 
   function boot() {
+    var started = applyGen;
+    var lang = currentLang();
     window.addEventListener('resize', syncToggle);
-    loadDictionary(currentLang(), function () {
+    loadDictionary(lang, function () {
       onReady(function () {
-        // A live switch during the dictionary fetch already painted the
-        // language now in storage. Painting the language captured at boot
-        // would put the old copy back on the page.
-        var lang = currentLang();
+        // applyLive moves applyGen. A card picker only writes the stored
+        // language, so that choice must not repaint the rest of the page.
+        // A live switch that already ran owns the paint.
+        if (started !== applyGen) {
+          if (paintedLang) {
+            document.dispatchEvent(new CustomEvent('phins:i18n-ready', { detail: { lang: paintedLang } }));
+          }
+          return;
+        }
         if (lang !== DEFAULT_LANG && !cached) return;
         if (paintedLang !== lang) paint(lang);
         document.dispatchEvent(new CustomEvent('phins:i18n-ready', { detail: { lang: paintedLang } }));

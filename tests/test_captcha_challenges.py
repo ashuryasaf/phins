@@ -135,6 +135,7 @@ def test_language_switch_keeps_english_hashes_and_skips_record_cells():
     assert "applyDirection(lang)" in i18n
     assert "applyLive" in i18n
     assert "if (paintedLang !== lang) paint(lang)" in i18n
+    assert "if (started !== applyGen)" in i18n
     assert "PHINS_I18N_LIVE" in i18n
     assert "getComputedStyle" in i18n
     assert "if (document.getElementById('language-selector')) return" not in i18n
