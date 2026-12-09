@@ -1,0 +1,78 @@
+"""Admin supplier cashflow queue: ready vs awaiting, sync from order status."""
+
+from __future__ import annotations
+
+from services.supply_chain_ecosystem_service import SupplyChainEcosystemService
+
+
+def _bare_service() -> SupplyChainEcosystemService:
+    svc = SupplyChainEcosystemService.__new__(SupplyChainEcosystemService)
+    svc.orders = {}
+    svc.pending_settlements = {}
+    svc.suppliers = {}
+    svc.settlement_history = []
+    svc.ledger_chain = []
+    svc.ledger_entries = {}
+    return svc
+
+
+def test_get_pending_settlements_includes_awaiting_only_suppliers():
+    svc = _bare_service()
+    svc.orders["ORD-WAIT"] = {
+        "id": "ORD-WAIT",
+        "supplier_id": "SUP-WAIT",
+        "supplier_payout": 55.0,
+        "settlement_status": "awaiting_customer_approval",
+        "item_name": "Consult",
+        "customer_id": "CUST-1",
+        "customer_name": "Pat",
+    }
+    out = svc.get_pending_settlements()
+    assert "SUP-WAIT" in out
+    assert out["SUP-WAIT"]["ready_for_payout_amount"] == 0.0
+    assert out["SUP-WAIT"]["pending_amount"] == 0.0
+    assert out["SUP-WAIT"]["awaiting_customer_approval_amount"] == 55.0
+    assert out["SUP-WAIT"]["awaiting_customer_approval_orders"] == 1
+
+
+def test_get_pending_settlements_resyncs_ready_queue_from_order_status():
+    svc = _bare_service()
+    svc.orders["ORD-READY"] = {
+        "id": "ORD-READY",
+        "supplier_id": "SUP-READY",
+        "supplier_payout": 40.0,
+        "settlement_status": "pending_admin_payout",
+        "completed_date": "2026-01-02T00:00:00Z",
+        "customer_approval": {"approved_at": "2026-01-01T00:00:00Z"},
+    }
+    # Queue empty after restart — order seal still says ready for admin.
+    assert svc.pending_settlements == {}
+    out = svc.get_pending_settlements("SUP-READY")
+    assert out["ready_for_payout_amount"] == 40.0
+    assert out["pending_amount"] == 40.0
+    assert len(out["orders"]) == 1
+    assert out["orders"][0]["order_id"] == "ORD-READY"
+    assert out["orders"][0].get("restored_from_order") is True
+
+    # Idempotent: second sync does not duplicate.
+    again = svc.get_pending_settlements("SUP-READY")
+    assert again["ready_for_payout_orders"] == 1
+    assert len(svc.pending_settlements["SUP-READY"]) == 1
+
+
+def test_process_settlement_syncs_before_payout(monkeypatch):
+    svc = _bare_service()
+    svc.orders["ORD-PAY"] = {
+        "id": "ORD-PAY",
+        "supplier_id": "SUP-PAY",
+        "supplier_payout": 12.5,
+        "settlement_status": "pending_admin_payout",
+        "completed_date": "2026-01-03T00:00:00Z",
+        "customer_approval": {},
+    }
+    monkeypatch.setattr(svc, "_record_ledger_entry", lambda *a, **k: None)
+    result = svc.process_settlement("SUP-PAY", processed_by="accountant")
+    assert result["success"] is True
+    assert float(result["amount"]) == 12.5
+    assert svc.orders["ORD-PAY"]["settlement_status"] == "settled"
+    assert svc.pending_settlements.get("SUP-PAY") == []

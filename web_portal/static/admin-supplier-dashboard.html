@@ -792,35 +792,39 @@
     <div class="tab-content" id="tab-settlements">
       <div class="card">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
-          <h3 style="margin:0;">Pending Settlements</h3>
+          <h3 style="margin:0;">Supplier cashflow · Settlements</h3>
           <button class="btn btn-outline" onclick="refreshSettlements()">Refresh</button>
         </div>
+        <p class="muted-text" style="margin:0 0 16px;">
+          Ready for admin is cash the customer already approved — use Process Payout.
+          Awaiting customer is not admin-payable yet. Disputes stay in the queue below.
+        </p>
 
         <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:16px; margin-bottom:24px;">
           <div style="background:var(--bg); padding:16px; border-radius:8px; text-align:center;">
-            <div style="font-size:0.9rem; color:var(--text-muted);">Total Pending</div>
+            <div style="font-size:0.9rem; color:var(--text-muted);">Ready for admin payout</div>
             <div style="font-size:1.5rem; font-weight:bold; color:#f59e0b;" id="settlement-total">$0.00</div>
           </div>
           <div style="background:var(--bg); padding:16px; border-radius:8px; text-align:center;">
-            <div style="font-size:0.9rem; color:var(--text-muted);">Suppliers Awaiting</div>
+            <div style="font-size:0.9rem; color:var(--text-muted);">Suppliers in queue</div>
             <div style="font-size:1.5rem; font-weight:bold;" id="suppliers-awaiting">0</div>
           </div>
           <div style="background:var(--bg); padding:16px; border-radius:8px; text-align:center;">
-            <div style="font-size:0.9rem; color:var(--text-muted);">Avg Settlement</div>
+            <div style="font-size:0.9rem; color:var(--text-muted);">Avg ready payout</div>
             <div style="font-size:1.5rem; font-weight:bold;" id="avg-settlement">$0.00</div>
           </div>
         </div>
         <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:16px; margin-bottom:24px;">
           <div style="background:#eff6ff; padding:16px; border-radius:8px; text-align:center; border:1px solid #bfdbfe;">
-            <div style="font-size:0.9rem; color:#1d4ed8;">Awaiting Customer Approval</div>
+            <div style="font-size:0.9rem; color:#1d4ed8;">Awaiting customer approval</div>
             <div style="font-size:1.4rem; font-weight:bold; color:#1d4ed8;" id="awaiting-customer-total">$0.00</div>
           </div>
           <div style="background:#fef2f2; padding:16px; border-radius:8px; text-align:center; border:1px solid #fecaca;">
-            <div style="font-size:0.9rem; color:#b91c1c;">Settlement Disputes</div>
+            <div style="font-size:0.9rem; color:#b91c1c;">Settlement disputes</div>
             <div style="font-size:1.4rem; font-weight:bold; color:#b91c1c;" id="settlement-dispute-count">0</div>
           </div>
           <div style="background:#f8fafc; padding:16px; border-radius:8px; border:1px solid var(--border);">
-            <div style="font-size:0.9rem; color:var(--text-muted); margin-bottom:8px;">Approval Queue</div>
+            <div style="font-size:0.9rem; color:var(--text-muted); margin-bottom:8px;">Queue summary</div>
             <div id="approval-queue-summary" class="muted-text">Loading supplier approval queue...</div>
           </div>
         </div>
@@ -831,8 +835,8 @@
               <tr>
                 <th>Supplier ID</th>
                 <th>Company Name</th>
-                <th>Pending Orders</th>
-                <th>Pending Amount</th>
+                <th>Ready / awaiting orders</th>
+                <th>Ready for admin</th>
                 <th>Settlement Frequency</th>
                 <th>Actions</th>
               </tr>
@@ -1938,66 +1942,67 @@
           apiGet('/api/supply-chain/settlement-disputes')
         ]);
         
-        // Calculate totals
-        let totalPending = 0;
+        // Ready = admin-payable only; awaiting customer stays visible even when ready is 0.
+        let totalReady = 0;
         let suppliersCount = 0;
         let awaitingCustomerTotal = 0;
-        const entries = Object.entries(data || {}).filter(([k, v]) => typeof v === 'object' && v.pending_amount);
+        const entries = Object.entries(data || {}).filter(([k, v]) => {
+          if (typeof v !== 'object' || v == null) return false;
+          return Number(v.pending_amount || v.ready_for_payout_amount || 0) > 0
+            || Number(v.awaiting_customer_approval_amount || 0) > 0
+            || Number(v.dispute_orders || 0) > 0;
+        });
         const disputes = disputesData.items || [];
         
         entries.forEach(([supplierId, info]) => {
-          totalPending += info.pending_amount || 0;
+          totalReady += Number(info.ready_for_payout_amount != null ? info.ready_for_payout_amount : info.pending_amount) || 0;
           awaitingCustomerTotal += info.awaiting_customer_approval_amount || 0;
           suppliersCount++;
         });
         
-        document.getElementById('settlement-total').textContent = formatCurrency(totalPending);
+        document.getElementById('settlement-total').textContent = formatCurrency(totalReady);
         document.getElementById('suppliers-awaiting').textContent = suppliersCount;
-        document.getElementById('avg-settlement').textContent = suppliersCount > 0 ? formatCurrency(totalPending / suppliersCount) : '$0.00';
+        document.getElementById('avg-settlement').textContent = suppliersCount > 0 ? formatCurrency(totalReady / suppliersCount) : '$0.00';
         document.getElementById('settlement-count').textContent = suppliersCount;
         document.getElementById('awaiting-customer-total').textContent = formatCurrency(awaitingCustomerTotal);
         document.getElementById('settlement-dispute-count').textContent = disputes.length;
         
         if (!entries.length) {
-          document.getElementById('approval-queue-summary').textContent = 'No suppliers are waiting for settlement actions.';
-          tbody.innerHTML = '<tr><td colspan="6" class="muted-text">No pending settlements</td></tr>';
+          document.getElementById('approval-queue-summary').textContent = 'No suppliers are waiting for customer approval or admin payout.';
+          tbody.innerHTML = '<tr><td colspan="6" class="muted-text">No supplier cashflow pending</td></tr>';
         }
         
         // Get supplier details
         const supplierData = await apiGet('/api/admin/suppliers');
         const suppliers = {};
         (supplierData.items || []).forEach(s => suppliers[s.id] = s);
-        const approvalSummary = entries
-          .filter(([, info]) => Number(info.awaiting_customer_approval_orders || 0) > 0)
-          .map(([supplierId, info]) => {
-            const supplier = suppliers[supplierId] || {};
-            const companyName = supplier.company_name || supplierId;
-            return `${companyName}: ${info.awaiting_customer_approval_orders || 0} awaiting customer`;
-          });
-        document.getElementById('approval-queue-summary').textContent = approvalSummary.length
-          ? approvalSummary.join(' | ')
-          : 'All listed suppliers are payout-ready.';
+        const readyCount = entries.filter(([, info]) => Number(info.pending_amount || info.ready_for_payout_amount || 0) > 0).length;
+        const awaitingCount = entries.filter(([, info]) => Number(info.awaiting_customer_approval_orders || 0) > 0).length;
+        document.getElementById('approval-queue-summary').textContent =
+          `${readyCount} ready for Process Payout · ${awaitingCount} awaiting customer · ${disputes.length} dispute(s)`;
         
         if (entries.length) {
           tbody.innerHTML = entries.map(([supplierId, info]) => {
             const supplier = suppliers[supplierId] || {};
+            const readyAmount = Number(info.ready_for_payout_amount != null ? info.ready_for_payout_amount : info.pending_amount) || 0;
+            const readyOrders = Number(info.ready_for_payout_orders != null ? info.ready_for_payout_orders : info.pending_orders) || 0;
             return `
               <tr>
                 <td>${esc(supplierId)}</td>
                 <td>${esc(supplier.company_name) || 'Unknown'}</td>
                 <td>
-                  ${info.pending_orders || 0}
-                  ${info.awaiting_customer_approval_orders ? `<div class="muted-text" style="font-size:11px;">+ ${info.awaiting_customer_approval_orders} awaiting customer</div>` : ''}
-                  ${info.dispute_orders ? `<div class="muted-text" style="font-size:11px;color:#b91c1c;">+ ${info.dispute_orders} dispute(s)</div>` : ''}
+                  ${readyOrders} ready
+                  ${info.awaiting_customer_approval_orders ? `<div class="muted-text" style="font-size:11px;">${info.awaiting_customer_approval_orders} awaiting customer</div>` : ''}
+                  ${info.dispute_orders ? `<div class="muted-text" style="font-size:11px;color:#b91c1c;">${info.dispute_orders} dispute(s)</div>` : ''}
                 </td>
                 <td style="font-weight:bold;color:#f59e0b;">
-                  ${formatCurrency(info.pending_amount)}
+                  ${formatCurrency(readyAmount)}
                   ${info.awaiting_customer_approval_amount ? `<div class="muted-text" style="font-size:11px;">Awaiting customer: ${formatCurrency(info.awaiting_customer_approval_amount)}</div>` : ''}
                   ${info.dispute_amount ? `<div class="muted-text" style="font-size:11px;color:#b91c1c;">Disputed: ${formatCurrency(info.dispute_amount)}</div>` : ''}
                 </td>
                 <td>${formatSupplierType(supplier.settlement_frequency) || 'Weekly'}</td>
                 <td>
-                  <button class="btn-sm btn-approve" onclick="processSettlement('${esc(supplierId)}')" ${Number(info.pending_amount || 0) > 0 ? '' : 'disabled'}>Process Payout</button>
+                  <button class="btn-sm btn-approve" onclick="processSettlement('${esc(supplierId)}')" ${readyAmount > 0 ? '' : 'disabled'} title="${readyAmount > 0 ? 'Release customer-approved payout' : 'Nothing ready — waiting on customer or dispute'}">Process Payout</button>
                 </td>
               </tr>
             `;

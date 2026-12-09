@@ -350,12 +350,41 @@ def test_marketplace_commission_comes_out_of_the_bid():
     assert market["paid_from_health_wallet"] == 260.00
     assert market["suppliers"]["settled"] == 85.00
     assert market["suppliers"]["pending"] == 170.00
+    assert market["suppliers"]["ready_for_payout"] == 170.00
+    assert market["suppliers"]["awaiting_customer"] == 0.00
+    assert market["suppliers"]["open"] == 0.00
     assert market["suppliers"]["disputed"] == 50.00
     assert market["orders_not_tying"] == ["ORD-4"]
     assert market["suppliers"]["rows"][0]["name"] == "Clinic One"
     assert _check(report, "marketplace_orders_tie")["ok"] is False
+    assert _check(report, "supplier_payout_phases_tie")["ok"] is True
     income = next(s for s in report["statement"] if s["section"] == "Company income")
     assert {"label": "Marketplace commission", "amount": 52.50, "book": "company"} in income["lines"]
+    owed = next(s for s in report["statement"] if s["section"] == "Owed to suppliers, agents, and affiliates")
+    assert {"label": "Supplier payouts ready for admin", "amount": 170.00, "book": "supplier"} in owed["lines"]
+    assert {"label": "Supplier payouts awaiting customer approval", "amount": 0.00, "book": "supplier"} in owed["lines"]
+    assert {"label": "Supplier payouts not yet requested", "amount": 0.00, "book": "supplier"} in owed["lines"]
+
+
+def test_marketplace_splits_awaiting_customer_from_admin_ready():
+    orders = [
+        {"id": "ORD-A", "customer_id": "CUST-U1", "supplier_id": "SUP-1", "status": "delivered",
+         "total_amount": 100.00, "commission": 15.00, "supplier_payout": 85.00,
+         "settlement_status": "awaiting_customer_approval"},
+        {"id": "ORD-B", "customer_id": "CUST-U1", "supplier_id": "SUP-1", "status": "completed",
+         "total_amount": 200.00, "commission": 30.00, "supplier_payout": 170.00,
+         "settlement_status": "pending_admin_payout"},
+        {"id": "ORD-C", "customer_id": "CUST-U1", "supplier_id": "SUP-1", "status": "confirmed",
+         "total_amount": 50.00, "commission": 5.00, "supplier_payout": 45.00,
+         "settlement_status": "pending_supplier_request"},
+    ]
+    report = unified_cashflow_report(orders=orders)
+    suppliers = report["marketplace"]["suppliers"]
+    assert suppliers["awaiting_customer"] == 85.00
+    assert suppliers["ready_for_payout"] == 170.00
+    assert suppliers["open"] == 45.00
+    assert suppliers["pending"] == 300.00
+    assert _check(report, "supplier_payout_phases_tie")["ok"] is True
 
 
 def test_marketplace_reads_platform_fee_when_commission_absent():
@@ -568,8 +597,11 @@ def test_marketplace_desk_reads_only_recorded_order_outcomes(monkeypatch):
     assert status == 200, summary
     ils, usd = summary["cash"]
     assert ils["currency"] == "ILS" and ils["orders_not_tying_count"] == 1
-    assert usd == dict(currency="USD", incomplete=0, customer_price=300, commission=33, supplier_payout=267,
-                       orders_not_tying_count=0, settled=89, pending=89, disputed=89)
+    assert usd == dict(
+        currency="USD", incomplete=0, customer_price=300, commission=33, supplier_payout=267,
+        orders_not_tying_count=0, settled=89, pending=89, disputed=89,
+        ready_for_payout=0.0, awaiting_customer=89.0, open=0.0,
+    )
     assert summary["lanes"] == {
         "delivery": dict(orders=1, awaiting=1, confirmed=0, admin_override=0, disputed=0),
         "consulting": dict(orders=1, awaiting=0, confirmed=1, admin_override=0, disputed=0),

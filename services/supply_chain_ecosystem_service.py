@@ -3885,27 +3885,90 @@ class SupplyChainEcosystemService:
     # =========================================================================
     # SETTLEMENT AND PAYOUTS
     # =========================================================================
+
+    def _sync_pending_settlements_from_orders(self) -> None:
+        """Re-queue ``pending_admin_payout`` orders missing from the payout dict.
+
+        Order status is durable; the in-memory payout queue can lag after a
+        restart or peer complete. Sync before admin reads or processes so
+        cashflow ready-for-payout and Process Payout agree.
+        """
+        queued = {
+            str(item.get("order_id") or "")
+            for items in self.pending_settlements.values()
+            for item in (items or [])
+        }
+        for order in self.orders.values():
+            phase = str(order.get("settlement_status") or "").strip().lower()
+            if phase != "pending_admin_payout":
+                continue
+            order_id = str(order.get("id") or "").strip()
+            supplier_id = str(order.get("supplier_id") or "").strip()
+            if not order_id or not supplier_id or order_id in queued:
+                continue
+            self.pending_settlements.setdefault(supplier_id, []).append({
+                "order_id": order_id,
+                "amount": float(order.get("supplier_payout", 0) or 0),
+                "completed_date": order.get("completed_date") or order.get("updated_date"),
+                "settlement_status": phase,
+                "customer_approved_at": ((order.get("customer_approval") or {}).get("approved_at")),
+                "restored_from_order": True,
+            })
+            queued.add(order_id)
+
+    def _awaiting_customer_orders(self, supplier_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        rows = []
+        for order in self.orders.values():
+            if str(order.get("settlement_status") or "").strip().lower() != "awaiting_customer_approval":
+                continue
+            if supplier_id and order.get("supplier_id") != supplier_id:
+                continue
+            rows.append(order)
+        return rows
+
+    def _settlement_row_for_supplier(self, supplier_id: str) -> Dict[str, Any]:
+        pending = list(self.pending_settlements.get(supplier_id, []) or [])
+        awaiting = self._awaiting_customer_orders(supplier_id)
+        disputes = [
+            o for o in self.orders.values()
+            if o.get("supplier_id") == supplier_id
+            and str(o.get("settlement_status") or "").strip().lower()
+            in {"settlement_dispute", "settlement_rejected"}
+        ]
+        ready_amount = round(sum(float(p.get("amount", 0) or 0) for p in pending), 2)
+        awaiting_amount = round(
+            sum(float(o.get("supplier_payout", 0) or 0) for o in awaiting), 2,
+        )
+        return {
+            "pending_orders": len(pending),
+            "pending_amount": ready_amount,
+            # Explicit aliases so admin UI can label ready vs awaiting clearly.
+            "ready_for_payout_orders": len(pending),
+            "ready_for_payout_amount": ready_amount,
+            "awaiting_customer_approval_orders": len(awaiting),
+            "awaiting_customer_approval_amount": awaiting_amount,
+            "dispute_orders": len(disputes),
+            "dispute_amount": round(
+                sum(float(o.get("supplier_payout", 0) or 0) for o in disputes), 2,
+            ),
+        }
     
     def get_pending_settlements(self, supplier_id: str = None) -> Dict[str, Any]:
-        """Get pending settlements for suppliers"""
+        """Get pending settlements for suppliers.
+
+        ``pending_amount`` is cash ready for admin Process Payout only
+        (``pending_admin_payout``). Awaiting-customer amounts are separate so
+        the approval admin queue is not confused with the payout queue.
+        """
+        self._sync_pending_settlements_from_orders()
         if supplier_id:
-            pending = self.pending_settlements.get(supplier_id, [])
-            total = sum(p["amount"] for p in pending)
-            awaiting_customer_approval = [
-                o for o in self.orders.values()
-                if o.get("supplier_id") == supplier_id
-                and str(o.get("settlement_status") or "").strip().lower() == "awaiting_customer_approval"
-            ]
+            row = self._settlement_row_for_supplier(supplier_id)
+            awaiting_customer_approval = self._awaiting_customer_orders(supplier_id)
+            pending = list(self.pending_settlements.get(supplier_id, []) or [])
             return {
                 "supplier_id": supplier_id,
-                "pending_orders": len(pending),
-                "pending_amount": total,
+                **row,
                 "orders": pending,
-                "awaiting_customer_approval_orders": len(awaiting_customer_approval),
-                "awaiting_customer_approval_amount": round(
-                    sum(float(o.get("supplier_payout", 0) or 0) for o in awaiting_customer_approval),
-                    2,
-                ),
                 "approval_required": [
                     {
                         "order_id": o.get("id"),
@@ -3920,28 +3983,28 @@ class SupplyChainEcosystemService:
                 ],
             }
         
-        # All suppliers
+        # All suppliers with ready payout, awaiting customer, or open disputes.
+        supplier_ids = set(self.pending_settlements.keys())
+        for order in self.orders.values():
+            phase = str(order.get("settlement_status") or "").strip().lower()
+            sid = str(order.get("supplier_id") or "").strip()
+            if not sid:
+                continue
+            if phase in {
+                "awaiting_customer_approval",
+                "pending_admin_payout",
+                "settlement_dispute",
+                "settlement_rejected",
+            }:
+                supplier_ids.add(sid)
         result = {}
-        for sup_id, pending in self.pending_settlements.items():
-            total = sum(p["amount"] for p in pending)
-            awaiting_customer_approval = [
-                o for o in self.orders.values()
-                if o.get("supplier_id") == sup_id
-                and str(o.get("settlement_status") or "").strip().lower() == "awaiting_customer_approval"
-            ]
-            result[sup_id] = {
-                "pending_orders": len(pending),
-                "pending_amount": total,
-                "awaiting_customer_approval_orders": len(awaiting_customer_approval),
-                "awaiting_customer_approval_amount": round(
-                    sum(float(o.get("supplier_payout", 0) or 0) for o in awaiting_customer_approval),
-                    2,
-                ),
-            }
+        for sup_id in sorted(supplier_ids):
+            result[sup_id] = self._settlement_row_for_supplier(sup_id)
         return result
     
     def process_settlement(self, supplier_id: str, processed_by: str) -> Dict[str, Any]:
         """Process settlement/payout for a supplier"""
+        self._sync_pending_settlements_from_orders()
         pending = self.pending_settlements.get(supplier_id, [])
         if not pending:
             return {"success": True, "message": "No pending settlements", "amount": 0}
