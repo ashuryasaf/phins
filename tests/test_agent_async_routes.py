@@ -217,6 +217,30 @@ def test_report_errors_do_not_publish_source_values(monkeypatch):
         assert polled['error_message'] and 'private source value' not in polled['error_message']
 
 
+def test_fresh_assessment_uses_new_underwriting_without_rewriting_claim(async_on):
+    _seed_claim()
+    cid = 'CLM-ASYNC-1'
+    _seed_session('tok-adj', 'claims_adjuster')
+    url = '/api/claims/probability-report'
+    def submit(request_id):
+        return _call('POST', url, {'id': cid, 'request_id': request_id}, token='tok-adj')
+    assert submit(['invalid'])[0] == 400
+    status, first = submit('first-review')
+    assert status == 202
+    assert _drain()['completed'] == 1
+    assert submit('first-review')[1]['job_id'] == first['job_id']
+    first_report = _call('GET', first['poll_url'], token='tok-adj')[1]['result']['report']
+    portal.UNDERWRITING_APPLICATIONS['UW-FRESH'] = {
+        'id': 'UW-FRESH', 'policy_id': 'POL-ASYNC-1', 'customer_id': 'CUST-ASYNC-1',
+        'medical_conditions': ['diabetes'],
+    }
+    status, second = submit('second-review')
+    assert status == 202 and first['job_id'] != second['job_id']
+    assert _drain()['completed'] == 1
+    second_report = _call('GET', second['poll_url'], token='tok-adj')[1]['result']['report']
+    assert first_report['component_scores']['underwriting_alignment'] != second_report['component_scores']['underwriting_alignment']
+
+
 # ── GET /api/jobs/{id}: scope ─────────────────────────────────────────────────
 
 def test_job_read_is_scoped_to_submitter_or_staff(async_on):

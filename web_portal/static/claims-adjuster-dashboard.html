@@ -1227,7 +1227,7 @@
                         'Authorization': `Bearer ${token}`,
                         'Content-Type': 'application/json'
                     },
-                    body: JSON.stringify({ id: claimId })
+                    body: claimAssessmentRequest(claimId)
                 }), { token });
                 
                 const report = await readClaimProbabilityReport(response, claimId);

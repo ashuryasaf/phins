@@ -60879,6 +60879,13 @@ For claims or questions, please contact:
                     self.wfile.write(json.dumps({'error': 'Claim ID is required'}).encode('utf-8'))
                     return
                 claim_id = claim_id.strip()
+                request_id = data.get('request_id')
+                from re import fullmatch
+                if request_id is not None and (not isinstance(request_id, str)
+                                               or not fullmatch(r'[A-Za-z0-9_-]{1,64}', request_id)):
+                    self._set_json_headers(400)
+                    self.wfile.write(b'{"error":"Invalid assessment request ID"}')
+                    return
                 
                 claim = CLAIMS.get(claim_id)
                 if not claim:
@@ -60915,6 +60922,7 @@ For claims or questions, please contact:
                         claim_id=claim_id,
                         claim=claim,
                         submitted_by=str(report_actor),
+                        request_id=request_id,
                     )
                     self._set_json_headers(202)
                     self.wfile.write(json.dumps(queued_response(job)).encode('utf-8'))

@@ -1,4 +1,11 @@
 // The same result is consumed by the adjuster and admin desks, inline or polled.
+function claimAssessmentRequest(claimId) {
+    // Each intentional click reads the current evidence. A retry of that POST
+    // retains its key; an older completed job is not today's assessment.
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return JSON.stringify({id: claimId, request_id: Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')});
+}
+
 function claimProbabilityLabels(report) {
     // Use the explanation's display precision, including for previously queued
     // reports. Only numeric percentages can enter a report's HTML or print view.
