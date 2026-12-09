@@ -43,6 +43,7 @@
   var cached = null;
   var observer = null;
   var applyGen = 0;
+  var paintedLang = null;
   var originalTitle = null;
   var textOriginals = typeof WeakMap === 'function' ? new WeakMap() : null;
   var attrOriginals = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -313,6 +314,7 @@
     }
     syncToggle();
     markToggle(lang);
+    paintedLang = lang;
     document.dispatchEvent(new CustomEvent('phins:language', { detail: { lang: lang } }));
   }
 
@@ -350,12 +352,16 @@
   }
 
   function boot() {
-    var lang = currentLang();
     window.addEventListener('resize', syncToggle);
-    loadDictionary(lang, function () {
+    loadDictionary(currentLang(), function () {
       onReady(function () {
-        paint(lang);
-        document.dispatchEvent(new CustomEvent('phins:i18n-ready', { detail: { lang: lang } }));
+        // A live switch during the dictionary fetch already painted the
+        // language now in storage. Painting the language captured at boot
+        // would put the old copy back on the page.
+        var lang = currentLang();
+        if (lang !== DEFAULT_LANG && !cached) return;
+        if (paintedLang !== lang) paint(lang);
+        document.dispatchEvent(new CustomEvent('phins:i18n-ready', { detail: { lang: paintedLang } }));
       });
     });
   }
