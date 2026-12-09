@@ -333,6 +333,21 @@
       .catch(function () { /* stay in English */ });
   }
 
+  // A WHATWG path may be "//host/page". location.replace treats that as a
+  // scheme-relative URL and leaves this origin. Only a same-origin path is used.
+  function sameOriginTarget(url, hash) {
+    if (!url) return null;
+    var path = url.pathname || '';
+    if (path.charAt(0) !== '/' || path.charAt(1) === '/' || path.indexOf('\\') !== -1) return null;
+    var target = path + url.search + (hash || '');
+    try {
+      if (new URL(target, window.location.origin).origin !== window.location.origin) return null;
+    } catch (e) {
+      return null;
+    }
+    return target;
+  }
+
   function applyLive(lang) {
     var next = TRANSLATED_LANGS[lang] ? lang : DEFAULT_LANG;
     var gen = ++applyGen;
@@ -342,9 +357,11 @@
     var hash = url ? url.hash : (window.location.hash || '');
     if (url && url.searchParams.has('lang')) url.searchParams.set('lang', next);
     if (url) url.hash = hash;
-    var nextHref = url ? (url.pathname + url.search + hash) : null;
+    var nextHref = sameOriginTarget(url, hash);
     var here = window.location.pathname + window.location.search + (window.location.hash || '');
-    if (nextHref && nextHref !== here) history.replaceState(history.state, '', nextHref);
+    if (nextHref && nextHref !== here) {
+      try { history.replaceState(history.state, '', nextHref); } catch (e) { /* stay on this document */ }
+    }
     loadDictionary(next, function () {
       if (gen !== applyGen) return;
       paint(next);
@@ -387,9 +404,9 @@
       var hash = url ? url.hash : (window.location.hash || '');
       if (url && url.searchParams.has('lang')) url.searchParams.set('lang', next);
       if (url) url.hash = hash;
-      var nextHref = url ? (url.pathname + url.search + hash) : (window.location.pathname + window.location.search + hash);
+      var nextHref = sameOriginTarget(url, hash);
       var here = window.location.pathname + window.location.search + (window.location.hash || '');
-      if (nextHref !== here) {
+      if (nextHref && nextHref !== here) {
         window.location.replace(nextHref);
         return;
       }

@@ -7851,8 +7851,13 @@
         return;
       }
       try { localStorage.setItem('phins_language', lang); } catch (err) { /* private mode */ }
+      const path = window.location.pathname || '';
       const hash = window.location.hash || '';
-      window.location.replace(window.location.pathname + window.location.search + hash);
+      if (path.charAt(0) === '/' && path.charAt(1) !== '/' && path.indexOf('\\') < 0) {
+        window.location.replace(path + window.location.search + hash);
+      } else {
+        window.location.reload();
+      }
     }
     
     // Enhanced New Policy Button Handler

@@ -20,7 +20,15 @@ window.PhinsViewerLanguage = (() => {
     url.searchParams.set('lang', lang);
     // Hashes are English anchors on every language. Do not rename them.
     url.hash = hash;
-    history.replaceState(history.state, '', url.pathname + url.search + hash);
+    const path = url.pathname || '';
+    const target = path + url.search + hash;
+    // A path that starts with "//" is scheme-relative. Leave the address alone.
+    if (path.startsWith('/') && !path.startsWith('//') && !path.includes('\\')) {
+      try {
+        const resolved = new URL(target, location.origin);
+        if (resolved.origin === location.origin) history.replaceState(history.state, '', target);
+      } catch (_) { /* stay on this document */ }
+    }
     try { localStorage.setItem(key, lang); } catch (_) {}
   }
   const english = new WeakMap();

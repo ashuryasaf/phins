@@ -1,8 +1,12 @@
 """Interactive human-verification prompts stay answerable and unambiguous."""
 
 import json
+import os
 import re
+import socket
+import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 from services.otp_security_service import (
     OTPSecurityService,
@@ -144,6 +148,12 @@ def test_language_switch_keeps_english_hashes_and_skips_record_cells():
     assert "el.tagName === 'OPTION' && !el.hasAttribute('value')" in i18n
     assert "data-he" in i18n
     assert "url.hash = hash" in viewer
+    assert "function sameOriginTarget(" in i18n
+    assert "path.charAt(1) === '/'" in i18n
+    assert "window.location.replace(url.pathname" not in i18n
+    assert "!path.startsWith('//')" in viewer
+    admin = (_REPO / "web_portal/static/admin.html").read_text(encoding="utf-8")
+    assert "window.location.replace(window.location.pathname +" not in admin
     catalog = json.loads((_REPO / "web_portal/static/locales/he.json").read_text(encoding="utf-8"))
     assert catalog["strings"]["Admin"] == "ניהול"
     assert catalog["strings"]["Quick sum"] == "תרגיל קצר"
@@ -173,3 +183,34 @@ def test_platform_pages_receive_the_language_engine_and_documents_do_not():
     assert _inject_platform_i18n("/legal/nda.html", page) == page
     already = "<html><head><script src=\"/i18n.js\"></script><link rel=\"stylesheet\" href=\"/i18n-rtl.css\"></head><body></body></html>"
     assert _inject_platform_i18n("/dashboard.html", already) == already
+
+
+def test_scheme_relative_request_does_not_serve_the_login_page():
+    """A request-target of //host/page must not return the login document.
+
+    The language switch also refuses to navigate to a path that starts with
+    //, which a browser would read as another site.
+    """
+    base = urlparse(os.environ["TEST_BASE_URL"])
+    sock = socket.create_connection((base.hostname, base.port), timeout=5)
+    try:
+        host = base.hostname.encode()
+        sock.sendall(
+            b"GET //attacker.example/login.html?lang=en HTTP/1.1\r\n"
+            b"Host: " + host + b"\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        sock.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    assert not head.startswith(b"HTTP/1.1 200")
+    assert b"captcha" not in body.lower()
+    with urllib.request.urlopen(os.environ["TEST_BASE_URL"] + "/login.html", timeout=5) as resp:
+        assert resp.status == 200
+        assert b"captcha" in resp.read().lower()
