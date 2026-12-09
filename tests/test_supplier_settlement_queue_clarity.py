@@ -6,6 +6,8 @@ from services.supply_chain_ecosystem_service import SupplyChainEcosystemService
 
 
 def _bare_service() -> SupplyChainEcosystemService:
+    import threading
+
     svc = SupplyChainEcosystemService.__new__(SupplyChainEcosystemService)
     svc.orders = {}
     svc.pending_settlements = {}
@@ -13,6 +15,7 @@ def _bare_service() -> SupplyChainEcosystemService:
     svc.settlement_history = []
     svc.ledger_chain = []
     svc.ledger_entries = {}
+    svc._settlement_lock = threading.RLock()
     return svc
 
 
@@ -108,3 +111,27 @@ def test_sync_and_process_include_customer_approved(monkeypatch):
     assert svc.orders["ORD-CA"]["settlement_status"] == "settled"
     assert svc.orders["ORD-DONE"]["settlement_status"] == "settled"
     assert result.get("order_ids") == ["ORD-CA"]
+
+
+def test_sync_dedupes_duplicate_queue_rows_and_restores_legacy_completed(monkeypatch):
+    svc = _bare_service()
+    svc.orders["ORD-LEG"] = {
+        "id": "ORD-LEG",
+        "supplier_id": "SUP-LEG",
+        "supplier_payout": 22.0,
+        "status": "completed",
+        # Legacy unpaid completed: no settlement_status stamp.
+        "completed_date": "2026-01-05T00:00:00Z",
+    }
+    svc.pending_settlements["SUP-LEG"] = [
+        {"order_id": "ORD-LEG", "amount": 22.0, "settlement_status": "pending_admin_payout"},
+        {"order_id": "ORD-LEG", "amount": 22.0, "settlement_status": "pending_admin_payout"},
+    ]
+    monkeypatch.setattr(svc, "_record_ledger_entry", lambda *a, **k: None)
+    out = svc.get_pending_settlements("SUP-LEG")
+    assert out["ready_for_payout_amount"] == 22.0
+    assert len(out["orders"]) == 1
+    assert svc.orders["ORD-LEG"]["settlement_status"] == "pending_admin_payout"
+    result = svc.process_settlement("SUP-LEG", processed_by="accountant")
+    assert float(result["amount"]) == 22.0
+    assert svc.orders["ORD-LEG"]["settlement_status"] == "settled"

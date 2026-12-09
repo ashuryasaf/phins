@@ -311,12 +311,25 @@ def marketplace_outcomes(orders, offers, *, exclude_customer=None):
     return {"cash": cash, "lanes": lanes}
 
 
+def _effective_settlement_status(order: Mapping[str, Any]) -> str:
+    """Mirror ``normalize_supply_chain_order_row`` for cashflow phase mapping.
+
+    A completed order with no settlement_status is treated as
+    ``pending_admin_payout`` (legacy unpaid completed payout).
+    """
+    phase = _status(order, "settlement_status")
+    if phase:
+        return phase
+    if _status(order) == "completed":
+        return "pending_admin_payout"
+    return phase
+
+
 def _supplier_payout_phase(phase: str) -> str:
     """Map settlement_status onto cashflow supplier buckets.
 
     ``pending`` (legacy total) is the sum of ready + awaiting + open.
-    Admin Process Payout only releases ``ready_for_payout``
-    (``pending_admin_payout``).
+    Admin Process Payout only releases ``ready_for_payout``.
     """
     if phase == "settled":
         return "settled"
@@ -364,7 +377,7 @@ def _marketplace_section(
         external += _dec(order.get("external_payment_amount"))
         if abs(total - fee - due) > _CENT:
             mismatched.append(str(order.get("id") or ""))
-        bucket = _supplier_payout_phase(_status(order, "settlement_status"))
+        bucket = _supplier_payout_phase(_effective_settlement_status(order))
         if bucket == "settled":
             settled += due
         elif bucket == "disputed":

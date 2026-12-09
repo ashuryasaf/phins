@@ -1943,8 +1943,9 @@
         ]);
         
         // Ready = admin-payable only; awaiting customer stays visible even when ready is 0.
+        // Avg ready divides only by suppliers that actually have ready cash.
         let totalReady = 0;
-        let suppliersCount = 0;
+        let readySuppliersCount = 0;
         let awaitingCustomerTotal = 0;
         const entries = Object.entries(data || {}).filter(([k, v]) => {
           if (typeof v !== 'object' || v == null) return false;
@@ -1955,15 +1956,16 @@
         const disputes = disputesData.items || [];
         
         entries.forEach(([supplierId, info]) => {
-          totalReady += Number(info.ready_for_payout_amount != null ? info.ready_for_payout_amount : info.pending_amount) || 0;
+          const readyAmount = Number(info.ready_for_payout_amount != null ? info.ready_for_payout_amount : info.pending_amount) || 0;
+          totalReady += readyAmount;
+          if (readyAmount > 0) readySuppliersCount++;
           awaitingCustomerTotal += info.awaiting_customer_approval_amount || 0;
-          suppliersCount++;
         });
         
         document.getElementById('settlement-total').textContent = formatCurrency(totalReady);
-        document.getElementById('suppliers-awaiting').textContent = suppliersCount;
-        document.getElementById('avg-settlement').textContent = suppliersCount > 0 ? formatCurrency(totalReady / suppliersCount) : '$0.00';
-        document.getElementById('settlement-count').textContent = suppliersCount;
+        document.getElementById('suppliers-awaiting').textContent = entries.length;
+        document.getElementById('avg-settlement').textContent = readySuppliersCount > 0 ? formatCurrency(totalReady / readySuppliersCount) : '$0.00';
+        document.getElementById('settlement-count').textContent = readySuppliersCount;
         document.getElementById('awaiting-customer-total').textContent = formatCurrency(awaitingCustomerTotal);
         document.getElementById('settlement-dispute-count').textContent = disputes.length;
         

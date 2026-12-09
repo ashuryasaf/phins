@@ -391,6 +391,20 @@ def test_marketplace_splits_awaiting_customer_from_admin_ready():
     assert _check(report, "supplier_payout_phases_tie")["ok"] is True
 
 
+def test_marketplace_legacy_completed_without_status_is_admin_ready():
+    """Portal normalize stamps completed+empty as pending_admin_payout; cashflow must match."""
+    orders = [
+        {"id": "ORD-LEG", "customer_id": "CUST-U1", "supplier_id": "SUP-1", "status": "completed",
+         "total_amount": 100.00, "commission": 12.00, "supplier_payout": 88.00},
+    ]
+    report = unified_cashflow_report(orders=orders)
+    suppliers = report["marketplace"]["suppliers"]
+    assert suppliers["ready_for_payout"] == 88.00
+    assert suppliers["open"] == 0.00
+    assert suppliers["pending"] == 88.00
+    assert _check(report, "supplier_payout_phases_tie")["ok"] is True
+
+
 def test_marketplace_reads_platform_fee_when_commission_absent():
     """Admin/supply-chain fee stamp ``platform_fee`` still feeds the statement."""
     orders = [

@@ -43,8 +43,11 @@ Version: 2.0 - Supply Chain Architecture
 import hashlib
 import hmac
 import json
+import logging
 import os
+import random
 import secrets
+import threading
 import uuid
 from urllib.parse import parse_qs, quote, urlsplit
 from datetime import datetime, timedelta, timezone
@@ -52,8 +55,6 @@ from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from html import escape as html_escape
-import logging
-import random
 
 from services.delivery_provider_connectors import (
     create_delivery_provider_connector,
@@ -426,6 +427,7 @@ class SupplyChainEcosystemService:
         self.connector_retry_queue: List[Dict[str, Any]] = []
         self.connector_audit_log: List[Dict[str, Any]] = []
         self.delivery_shipments: Dict[str, Dict[str, Any]] = {}
+        self._settlement_lock = threading.RLock()
         
         # Ledger chain tracking
         self.ledger_chain: List[str] = []  # List of entry hashes in order
@@ -3887,52 +3889,83 @@ class SupplyChainEcosystemService:
     # SETTLEMENT AND PAYOUTS
     # =========================================================================
 
+    @staticmethod
+    def _admin_payable_phase(order: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Return the admin-payable settlement phase, or None.
+
+        Mirrors portal normalize: completed + missing settlement_status →
+        pending_admin_payout. Also accepts customer_approved.
+        """
+        if not isinstance(order, dict):
+            return None
+        phase = str(order.get("settlement_status") or "").strip().lower()
+        status = str(order.get("status") or "").strip().lower()
+        if phase in {"pending_admin_payout", "customer_approved"}:
+            return phase
+        if not phase and status == "completed":
+            return "pending_admin_payout"
+        return None
+
     def _sync_pending_settlements_from_orders(self) -> None:
         """Re-queue admin-ready orders missing from the payout dict.
 
         Order status is durable; the in-memory payout queue can lag after a
-        restart or peer complete. Include both ``pending_admin_payout`` and
-        ``customer_approved`` (post-approval, pre-queue stamp) so cashflow
-        ready-for-payout and Process Payout agree. Never re-queue settled
-        or disputed cash.
+        restart or peer complete. Include ``pending_admin_payout``,
+        ``customer_approved``, and legacy completed-without-status rows so
+        cashflow ready-for-payout and Process Payout agree. Never re-queue
+        settled or disputed cash. Holds ``_settlement_lock`` so concurrent
+        get/process cannot append the same order twice.
         """
-        payable_phases = {"pending_admin_payout", "customer_approved"}
-        # Drop stale queue rows whose order is no longer admin-payable.
-        for supplier_id, items in list(self.pending_settlements.items()):
-            kept = []
-            for item in (items or []):
-                order_id = str(item.get("order_id") or "")
-                order = self.orders.get(order_id) if order_id else None
-                phase = str((order or {}).get("settlement_status") or "").strip().lower()
-                if order is not None and phase in payable_phases:
-                    kept.append(item)
-            if kept:
-                self.pending_settlements[supplier_id] = kept
-            else:
-                self.pending_settlements.pop(supplier_id, None)
+        with self._settlement_lock:
+            def _stamp_legacy_payable(order: Dict[str, Any], phase: str) -> None:
+                if not str(order.get("settlement_status") or "").strip():
+                    order["settlement_status"] = phase
+                    order["settlement_phase"] = order.get("settlement_phase") or phase
 
-        queued = {
-            str(item.get("order_id") or "")
-            for items in self.pending_settlements.values()
-            for item in (items or [])
-        }
-        for order in self.orders.values():
-            phase = str(order.get("settlement_status") or "").strip().lower()
-            if phase not in payable_phases:
-                continue
-            order_id = str(order.get("id") or "").strip()
-            supplier_id = str(order.get("supplier_id") or "").strip()
-            if not order_id or not supplier_id or order_id in queued:
-                continue
-            self.pending_settlements.setdefault(supplier_id, []).append({
-                "order_id": order_id,
-                "amount": float(order.get("supplier_payout", 0) or 0),
-                "completed_date": order.get("completed_date") or order.get("updated_date"),
-                "settlement_status": phase,
-                "customer_approved_at": ((order.get("customer_approval") or {}).get("approved_at")),
-                "restored_from_order": True,
-            })
-            queued.add(order_id)
+            # Drop stale / duplicate queue rows; keep one entry per order_id.
+            for supplier_id, items in list(self.pending_settlements.items()):
+                kept = []
+                seen = set()
+                for item in (items or []):
+                    order_id = str(item.get("order_id") or "")
+                    if not order_id or order_id in seen:
+                        continue
+                    order = self.orders.get(order_id)
+                    phase = self._admin_payable_phase(order)
+                    if phase is None:
+                        continue
+                    _stamp_legacy_payable(order, phase)
+                    seen.add(order_id)
+                    kept.append(item)
+                if kept:
+                    self.pending_settlements[supplier_id] = kept
+                else:
+                    self.pending_settlements.pop(supplier_id, None)
+
+            queued = {
+                str(item.get("order_id") or "")
+                for items in self.pending_settlements.values()
+                for item in (items or [])
+            }
+            for order in self.orders.values():
+                phase = self._admin_payable_phase(order)
+                if phase is None:
+                    continue
+                order_id = str(order.get("id") or "").strip()
+                supplier_id = str(order.get("supplier_id") or "").strip()
+                if not order_id or not supplier_id or order_id in queued:
+                    continue
+                # Stamp legacy completed rows so later reads match the portal.
+                _stamp_legacy_payable(order, phase)
+                self.pending_settlements.setdefault(supplier_id, []).append({
+                    "order_id": order_id,
+                    "amount": float(order.get("supplier_payout", 0) or 0),
+                    "completed_date": order.get("completed_date") or order.get("updated_date"),
+                    "settlement_status": phase,
+                    "customer_approved_at": ((order.get("customer_approval") or {}).get("approved_at")),
+                    "restored_from_order": True,
+                })
+                queued.add(order_id)
 
     def _awaiting_customer_orders(self, supplier_id: Optional[str] = None) -> List[Dict[str, Any]]:
         rows = []
@@ -3975,110 +4008,109 @@ class SupplyChainEcosystemService:
         """Get pending settlements for suppliers.
 
         ``pending_amount`` is cash ready for admin Process Payout only
-        (``pending_admin_payout``). Awaiting-customer amounts are separate so
-        the approval admin queue is not confused with the payout queue.
+        (``pending_admin_payout`` / ``customer_approved`` / legacy completed).
+        Awaiting-customer amounts are separate so the approval admin queue
+        is not confused with the payout queue.
         """
-        self._sync_pending_settlements_from_orders()
-        if supplier_id:
-            row = self._settlement_row_for_supplier(supplier_id)
-            awaiting_customer_approval = self._awaiting_customer_orders(supplier_id)
-            pending = list(self.pending_settlements.get(supplier_id, []) or [])
-            return {
-                "supplier_id": supplier_id,
-                **row,
-                "orders": pending,
-                "approval_required": [
-                    {
-                        "order_id": o.get("id"),
-                        "item_name": o.get("item_name"),
-                        "customer_id": o.get("customer_id"),
-                        "customer_name": o.get("customer_name"),
-                        "requested_at": (o.get("settlement_request") or {}).get("requested_at"),
-                        "amount": round(float(o.get("supplier_payout", 0) or 0), 2),
-                        "settlement_code": o.get("settlement_code"),
-                    }
-                    for o in awaiting_customer_approval
-                ],
-            }
-        
-        # All suppliers with ready payout, awaiting customer, or open disputes.
-        supplier_ids = set(self.pending_settlements.keys())
-        for order in self.orders.values():
-            phase = str(order.get("settlement_status") or "").strip().lower()
-            sid = str(order.get("supplier_id") or "").strip()
-            if not sid:
-                continue
-            if phase in {
-                "awaiting_customer_approval",
-                "customer_approved",
-                "pending_admin_payout",
-                "settlement_dispute",
-                "settlement_rejected",
-            }:
-                supplier_ids.add(sid)
-        result = {}
-        for sup_id in sorted(supplier_ids):
-            result[sup_id] = self._settlement_row_for_supplier(sup_id)
-        return result
+        with self._settlement_lock:
+            self._sync_pending_settlements_from_orders()
+            if supplier_id:
+                row = self._settlement_row_for_supplier(supplier_id)
+                awaiting_customer_approval = self._awaiting_customer_orders(supplier_id)
+                pending = list(self.pending_settlements.get(supplier_id, []) or [])
+                return {
+                    "supplier_id": supplier_id,
+                    **row,
+                    "orders": pending,
+                    "approval_required": [
+                        {
+                            "order_id": o.get("id"),
+                            "item_name": o.get("item_name"),
+                            "customer_id": o.get("customer_id"),
+                            "customer_name": o.get("customer_name"),
+                            "requested_at": (o.get("settlement_request") or {}).get("requested_at"),
+                            "amount": round(float(o.get("supplier_payout", 0) or 0), 2),
+                            "settlement_code": o.get("settlement_code"),
+                        }
+                        for o in awaiting_customer_approval
+                    ],
+                }
+
+            # All suppliers with ready payout, awaiting customer, or open disputes.
+            supplier_ids = set(self.pending_settlements.keys())
+            for order in self.orders.values():
+                sid = str(order.get("supplier_id") or "").strip()
+                if not sid:
+                    continue
+                phase = str(order.get("settlement_status") or "").strip().lower()
+                if phase in {
+                    "awaiting_customer_approval",
+                    "settlement_dispute",
+                    "settlement_rejected",
+                } or self._admin_payable_phase(order) is not None:
+                    supplier_ids.add(sid)
+            result = {}
+            for sup_id in sorted(supplier_ids):
+                result[sup_id] = self._settlement_row_for_supplier(sup_id)
+            return result
     
     def process_settlement(self, supplier_id: str, processed_by: str) -> Dict[str, Any]:
         """Process settlement/payout for a supplier"""
-        self._sync_pending_settlements_from_orders()
-        pending = list(self.pending_settlements.get(supplier_id, []) or [])
-        if not pending:
-            return {"success": True, "message": "No pending settlements", "amount": 0}
+        with self._settlement_lock:
+            self._sync_pending_settlements_from_orders()
+            pending = list(self.pending_settlements.get(supplier_id, []) or [])
+            if not pending:
+                return {"success": True, "message": "No pending settlements", "amount": 0}
 
-        # Only release cash still marked admin-ready. Skip settled/disputed/
-        # awaiting rows that may linger in a stale queue after a peer write.
-        payable_phases = {"pending_admin_payout", "customer_approved"}
-        payable = []
-        skipped = []
-        for item in pending:
-            order_id = str(item.get("order_id") or "")
-            order = self.orders.get(order_id) if order_id else None
-            phase = str((order or {}).get("settlement_status") or item.get("settlement_status") or "").strip().lower()
-            if order is None or phase not in payable_phases:
-                skipped.append(order_id)
-                continue
-            payable.append(item)
-        if not payable:
+            # Only release cash still admin-payable. Skip settled/disputed/
+            # awaiting rows that may linger in a stale queue after a peer write.
+            payable = []
+            skipped = []
+            for item in pending:
+                order_id = str(item.get("order_id") or "")
+                order = self.orders.get(order_id) if order_id else None
+                if order is None or self._admin_payable_phase(order) is None:
+                    skipped.append(order_id)
+                    continue
+                payable.append(item)
+            if not payable:
+                self.pending_settlements[supplier_id] = []
+                return {
+                    "success": True,
+                    "message": "No pending settlements",
+                    "amount": 0,
+                    "skipped_order_ids": [oid for oid in skipped if oid],
+                }
+
+            total_amount = sum(float(p.get("amount", 0) or 0) for p in payable)
+            order_ids = [p["order_id"] for p in payable]
+
+            now = datetime.now(timezone.utc)
+            settlement_id = f"SET-{now.strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4).upper()}"
+
             self.pending_settlements[supplier_id] = []
-            return {
-                "success": True,
-                "message": "No pending settlements",
-                "amount": 0,
+            for order_id in order_ids:
+                order = self.orders.get(order_id)
+                if not order:
+                    continue
+                order["settlement_status"] = "settled"
+                order["settlement_phase"] = "paid_out"
+                order["settled_at"] = now.isoformat()
+                order["settled_by"] = processed_by
+                order["updated_date"] = now.isoformat()
+
+            settlement_record = {
+                "settlement_id": settlement_id,
+                "supplier_id": supplier_id,
+                "amount": total_amount,
+                "orders_settled": len(order_ids),
+                "order_ids": order_ids,
+                "processed_by": processed_by,
+                "processed_at": now.isoformat(),
+                "status": "processed",
                 "skipped_order_ids": [oid for oid in skipped if oid],
             }
-
-        total_amount = sum(float(p.get("amount", 0) or 0) for p in payable)
-        order_ids = [p["order_id"] for p in payable]
-
-        now = datetime.now(timezone.utc)
-        settlement_id = f"SET-{now.strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4).upper()}"
-
-        self.pending_settlements[supplier_id] = []
-        for order_id in order_ids:
-            order = self.orders.get(order_id)
-            if not order:
-                continue
-            order["settlement_status"] = "settled"
-            order["settlement_phase"] = "paid_out"
-            order["settled_at"] = now.isoformat()
-            order["settled_by"] = processed_by
-            order["updated_date"] = now.isoformat()
-
-        settlement_record = {
-            "settlement_id": settlement_id,
-            "supplier_id": supplier_id,
-            "amount": total_amount,
-            "orders_settled": len(order_ids),
-            "order_ids": order_ids,
-            "processed_by": processed_by,
-            "processed_at": now.isoformat(),
-            "status": "processed",
-            "skipped_order_ids": [oid for oid in skipped if oid],
-        }
-        self.settlement_history.append(settlement_record)
+            self.settlement_history.append(settlement_record)
 
         self._record_ledger_entry(
             entry_type="settlement",
