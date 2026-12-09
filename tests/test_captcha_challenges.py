@@ -1,6 +1,8 @@
 """Interactive human-verification prompts stay answerable and unambiguous."""
 
+import json
 import re
+from pathlib import Path
 
 from services.otp_security_service import (
     OTPSecurityService,
@@ -104,3 +106,61 @@ def test_client_challenge_lists_choices_without_marking_the_answer():
     wrong = next(option for option in payload["options"] if option != challenge.expected_answer)
     assert captcha_answer_ok(challenge.challenge_id, challenge.expected_answer) is True
     assert captcha_answer_ok(challenge.challenge_id, wrong) is False
+
+
+_REPO = Path(__file__).resolve().parents[1]
+
+
+def test_login_captcha_direction_follows_language_and_keeps_the_answer():
+    """English flows left to right. Hebrew flows right to left. The stored choice does not."""
+    login_js = (_REPO / "web_portal/static/login.js").read_text(encoding="utf-8")
+    login_html = (_REPO / "web_portal/static/login.html").read_text(encoding="utf-8")
+    assert "function applyCaptchaDirection(" in login_js
+    assert "captchaSection.setAttribute('dir', dir)" in login_js
+    assert "rtl ? e.key === 'ArrowLeft' : e.key === 'ArrowRight'" in login_js
+    assert "button.setAttribute('data-value', String(option))" in login_js
+    assert '.captcha-box[dir="ltr"]' in login_html
+    assert '.captcha-box[dir="rtl"]' in login_html
+    assert "direction: ltr" in login_html.split('.captcha-box[dir="ltr"]', 1)[1].split('.captcha-box[dir="rtl"]', 1)[0]
+    assert "direction: rtl" in login_html.split('.captcha-box[dir="rtl"]', 1)[1][:400]
+
+
+def test_language_switch_keeps_english_hashes_and_skips_record_cells():
+    i18n = (_REPO / "web_portal/static/i18n.js").read_text(encoding="utf-8")
+    viewer = (_REPO / "web_portal/static/viewer-language.js").read_text(encoding="utf-8")
+    assert "applyDirection(lang)" in i18n
+    assert "url.hash = hash" in i18n
+    assert "setAttribute('href'" not in i18n
+    assert "el.tagName === 'TD'" in i18n
+    assert "el.tagName === 'OPTION' && !el.hasAttribute('value')" in i18n
+    assert "data-he" in i18n
+    assert "url.hash = hash" in viewer
+    catalog = json.loads((_REPO / "web_portal/static/locales/he.json").read_text(encoding="utf-8"))
+    assert catalog["strings"]["Admin"] == "ניהול"
+    assert catalog["strings"]["Quick sum"] == "תרגיל קצר"
+    assert catalog["patterns"]["What is # + #?"] == "כמה זה # + #?"
+
+
+def test_platform_pages_receive_the_language_engine_and_documents_do_not():
+    from web_portal.server import _inject_platform_i18n, _platform_i18n_enabled
+
+    assert _platform_i18n_enabled("/admin.html")
+    assert _platform_i18n_enabled("/underwriter-dashboard.html")
+    assert _platform_i18n_enabled("/cashflow-integrity.html")
+    assert not _platform_i18n_enabled("/legal/nda.html")
+    assert not _platform_i18n_enabled("/investor-deck.html")
+    assert not _platform_i18n_enabled("/business-plan.html")
+    assert not _platform_i18n_enabled("/internal/frishman-meeting.html")
+    page = (
+        "<html><head><title>Admin</title></head><body>"
+        "<a href=\"/documents.html#archive\">Documents</a>"
+        "<td>POL-100</td></body></html>"
+    )
+    served = _inject_platform_i18n("/admin.html", page)
+    assert '<script src="/i18n.js"></script>' in served
+    assert 'href="/i18n-rtl.css"' in served
+    assert 'href="/documents.html#archive"' in served
+    assert served.index("/i18n.js") < served.lower().index("</head>")
+    assert _inject_platform_i18n("/legal/nda.html", page) == page
+    already = "<html><head><script src=\"/i18n.js\"></script><link rel=\"stylesheet\" href=\"/i18n-rtl.css\"></head><body></body></html>"
+    assert _inject_platform_i18n("/dashboard.html", already) == already

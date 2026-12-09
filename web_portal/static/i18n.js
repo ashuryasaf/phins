@@ -13,11 +13,16 @@
  *    so dynamically injected rows/messages are localized too.
  *  - When the dictionary declares dir=rtl the whole document flips to RTL
  *    (styling handled by /i18n-rtl.css).
+ *  - URL hashes stay English anchors (#archive, #review-queue). Switching
+ *    language reloads the same hash and never renames it.
+ *  - Record cells, authored data-he labels, desk outcome panels, and option
+ *    labels that are themselves the submitted value are not rewritten.
  *
  * Usage: include <script src="/i18n.js"></script> in <head> (not deferred, so
  * the dir attribute applies before first paint). Optional page hooks:
  *  - <element data-i18n="key">           translate content by key
  *  - <element data-no-i18n>              never translate this subtree
+ *  - <element data-he="עברית">           authored label; viewer-language owns it
  *  - window.PHINS_I18N_NO_TOGGLE = true  suppress the floating toggle
  *  - PhinsI18n.setLanguage('he'|'en')    switch programmatically
  */
@@ -29,6 +34,8 @@
   var TRANSLATED_LANGS = { he: 'עברית' };
   var ATTRS = ['placeholder', 'title', 'alt', 'aria-label'];
   var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, CODE: 1, PRE: 1, TEXTAREA: 1 };
+  // Identifiers, seals, and English URL anchors are data. They stay as stored.
+  var RECORD_TEXT = /^(?:[A-Z]{2,12}-[A-Z0-9][A-Z0-9-]{2,}|[0-9a-fA-F]{16,}|#[A-Za-z0-9_-]+)$/;
 
   var dict = null;
   var observer = null;
@@ -40,9 +47,17 @@
     try { window.localStorage.setItem(key, value); } catch (e) { /* private mode */ }
   }
 
-  function currentLang() {
+  function explicitLang() {
+    try {
+      var requested = new URLSearchParams(window.location.search).get('lang');
+      if (requested === 'he' || requested === 'en') return requested;
+    } catch (e) { /* a missing URL still uses the saved choice */ }
     var l = safeGet(LANG_STORAGE_KEY) || DEFAULT_LANG;
     return TRANSLATED_LANGS[l] ? l : DEFAULT_LANG;
+  }
+
+  function currentLang() {
+    return explicitLang();
   }
 
   function lookup(text) {
@@ -68,10 +83,23 @@
     return null;
   }
 
+  function locksRecord(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (SKIP_TAGS[el.tagName] || el.hasAttribute('data-no-i18n') || el.hasAttribute('data-he') || el.getAttribute('translate') === 'no') return true;
+    if (el.hasAttribute('data-desk-outcome') || el.hasAttribute('data-phins-data')) return true;
+    // Table cells hold stored records. Headers (th) remain translatable chrome.
+    if (el.tagName === 'TD') return true;
+    // An option with no value attribute submits its label. Leave that label.
+    if (el.tagName === 'OPTION' && !el.hasAttribute('value')) return true;
+    if (el.classList && (el.classList.contains('checksum') || el.classList.contains('mono') || el.classList.contains('hash'))) return true;
+    return false;
+  }
+
   function translateTextNode(node) {
     var value = node.nodeValue;
     if (!value || !/[A-Za-z]/.test(value)) return;
     var trimmed = value.replace(/\s+/g, ' ').trim();
+    if (RECORD_TEXT.test(trimmed)) return;
     var translated = lookup(trimmed);
     if (translated && translated !== trimmed) {
       var lead = value.match(/^\s*/)[0];
@@ -82,7 +110,7 @@
 
   function isSkipped(el) {
     for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
-      if (SKIP_TAGS[n.tagName] || n.hasAttribute('data-no-i18n') || n.getAttribute('translate') === 'no') return true;
+      if (locksRecord(n)) return true;
     }
     return false;
   }
@@ -122,7 +150,7 @@
     }
     var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
       acceptNode: function (n) {
-        if (n.nodeType === 1 && (SKIP_TAGS[n.tagName] || n.hasAttribute('data-no-i18n') || n.getAttribute('translate') === 'no')) {
+        if (n.nodeType === 1 && locksRecord(n)) {
           return NodeFilter.FILTER_REJECT; // skip the whole subtree
         }
         return NodeFilter.FILTER_ACCEPT;
@@ -190,7 +218,10 @@
   function boot() {
     var lang = currentLang();
     if (lang === DEFAULT_LANG) {
-      onReady(function () { injectToggle(lang); });
+      onReady(function () {
+        applyDirection(lang);
+        injectToggle(lang);
+      });
       return;
     }
     // Fetch dictionary early; flip direction as soon as it arrives.
@@ -225,9 +256,21 @@
       return (dict.keys && dict.keys[key]) || lookup(key) || key;
     },
     setLanguage: function (lang) {
-      safeSet(LANG_STORAGE_KEY, TRANSLATED_LANGS[lang] ? lang : DEFAULT_LANG);
-      // Reload so the whole page (including scripts that cached strings)
-      // renders consistently in the selected language.
+      var next = TRANSLATED_LANGS[lang] ? lang : DEFAULT_LANG;
+      safeSet(LANG_STORAGE_KEY, next);
+      // Reload so the whole page renders in the selected language.
+      // The hash is an English anchor and is written back unchanged.
+      var url;
+      try { url = new URL(window.location.href); } catch (e) { url = null; }
+      var hash = url ? url.hash : (window.location.hash || '');
+      if (url && url.searchParams.has('lang')) url.searchParams.set('lang', next);
+      if (url) url.hash = hash;
+      var nextHref = url ? (url.pathname + url.search + hash) : (window.location.pathname + window.location.search + hash);
+      var here = window.location.pathname + window.location.search + (window.location.hash || '');
+      if (nextHref !== here) {
+        window.location.replace(nextHref);
+        return;
+      }
       window.location.reload();
     },
     translate: function (root) { translateTree(root || document.body); }

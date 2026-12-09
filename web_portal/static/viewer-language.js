@@ -16,8 +16,11 @@ window.PhinsViewerLanguage = (() => {
   function choose(lang) {
     if (!valid(lang)) return;
     const url = new URL(location.href);
+    const hash = url.hash;
     url.searchParams.set('lang', lang);
-    history.replaceState(history.state, '', url);
+    // Hashes are English anchors on every language. Do not rename them.
+    url.hash = hash;
+    history.replaceState(history.state, '', url.pathname + url.search + hash);
     try { localStorage.setItem(key, lang); } catch (_) {}
   }
   const english = new WeakMap();

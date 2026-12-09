@@ -63,9 +63,9 @@
 /* Floating language toggle (injected by i18n.js on pages without a selector) */
 #phins-lang-toggle {
   position: fixed;
-  top: 14px;
-  right: 14px;
-  z-index: 2147483000;
+  bottom: 18px;
+  left: 18px;
+  z-index: 70;
   display: flex;
   gap: 4px;
   padding: 4px;
@@ -74,11 +74,6 @@
   border: 1px solid rgba(120, 165, 255, 0.35);
   backdrop-filter: blur(8px);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-}
-
-[dir="rtl"] #phins-lang-toggle {
-  right: auto;
-  left: 14px;
 }
 
 .phins-lang-btn {
@@ -121,4 +116,23 @@
 [dir="rtl"] .notification {
   right: auto;
   left: 20px;
+}
+
+/* Login captcha follows the chosen language even when a parent forces the other direction. */
+.captcha-box[dir="ltr"] {
+  direction: ltr;
+}
+.captcha-box[dir="rtl"] {
+  direction: rtl;
+}
+.captcha-box[dir="ltr"] .captcha-options {
+  direction: ltr;
+}
+.captcha-box[dir="rtl"] .captcha-options {
+  direction: rtl;
+}
+.captcha-box .captcha-input {
+  direction: ltr;
+  text-align: center;
+  unicode-bidi: isolate;
 }

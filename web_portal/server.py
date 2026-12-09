@@ -20138,6 +20138,129 @@ def _inject_ui_clarity_script(html_content: str) -> str:
     return f'{html_content}\n{inject_tag}\n'
 
 
+# Operational pages that follow the signed-in language. Sealed documents,
+# legal instruments, and the authored deck editions keep their own language
+# and are not passed through the string dictionary.
+_PLATFORM_I18N_PAGES = frozenset({
+    '/',
+    '/index.html',
+    '/login.html',
+    '/register.html',
+    '/forgot-password.html',
+    '/join.html',
+    '/apply.html',
+    '/apply-chat.html',
+    '/file-a-claim.html',
+    '/claims-chat.html',
+    '/dashboard.html',
+    '/admin.html',
+    '/admin-desk.html',
+    '/admin-agents.html',
+    '/admin-ai-report.html',
+    '/admin-foundations.html',
+    '/admin-media.html',
+    '/admin-supplier-dashboard.html',
+    '/accountant-dashboard.html',
+    '/actuary-dashboard.html',
+    '/underwriter-dashboard.html',
+    '/claims-adjuster-dashboard.html',
+    '/risk-dashboard.html',
+    '/risk-reports-dashboard.html',
+    '/regulator-dashboard.html',
+    '/foundation-dashboard.html',
+    '/nda-dashboard.html',
+    '/pitch-dashboard.html',
+    '/corporate-legal-dashboard.html',
+    '/supplier-dashboard.html',
+    '/supplier-portal.html',
+    '/supplier-login.html',
+    '/supplier-register.html',
+    '/agent-portal.html',
+    '/billing.html',
+    '/documents.html',
+    '/customer-management.html',
+    '/cashflow-integrity.html',
+    '/cyber-security.html',
+    '/settings.html',
+    '/savings-portfolio.html',
+    '/algo-trading.html',
+    '/trading-terminal.html',
+    '/assessment-center.html',
+    '/unified-workbench.html',
+    '/wallet-withdraw-chat.html',
+    '/delivery-tracking.html',
+    '/settlement-approval.html',
+    '/professional-inquiry.html',
+    '/professional-inquiry-chat.html',
+    '/customer-ai-report.html',
+    '/chat-process-review.html',
+    '/video-agents.html',
+    '/storyboard-editor.html',
+    '/mislaka-report.html',
+    '/track-application.html',
+    '/solutions.html',
+    '/client-portal.html',
+    '/admin-portal.html',
+})
+_PLATFORM_I18N_EXCLUDED_PREFIXES = ('/legal/', '/internal/', '/investor-docs/')
+_PLATFORM_I18N_EXCLUDED_FILES = frozenset({
+    'business-plan.html',
+    'business-plan.he.html',
+    'investor-deck.html',
+    'investor-deck.he.html',
+    'reinsurer-deck.html',
+    'reinsurer-deck.he.html',
+    'frishman-deck.html',
+    'frishman-deck.he.html',
+    'unicorn-investor-deck.html',
+    'unicorn-executive-summary.html',
+    'seed-investor-deck.html',
+    'capital-markets-pitch.html',
+    'nda.html',
+})
+
+
+def _platform_i18n_enabled(path: str) -> bool:
+    """True for product pages that should offer English and Hebrew."""
+    clean = str(path or '').split('?', 1)[0]
+    if not clean.endswith('.html') and clean not in ('/', ''):
+        return False
+    if any(clean.startswith(prefix) for prefix in _PLATFORM_I18N_EXCLUDED_PREFIXES):
+        return False
+    name = clean.rsplit('/', 1)[-1]
+    if name in _PLATFORM_I18N_EXCLUDED_FILES:
+        return False
+    if name.endswith('-dashboard.html'):
+        return True
+    return clean in _PLATFORM_I18N_PAGES
+
+
+def _inject_platform_i18n(path: str, html_content: str) -> str:
+    """Load the language engine in the head. Hashes and stored records stay put.
+
+    The script is not added to a page that opts out, or that already loads it.
+    Insertion is before ``</head>`` so it does not add a control to the body
+    markup a share filter counts.
+    """
+    if not html_content or not _platform_i18n_enabled(path):
+        return html_content
+    if 'data-phins-i18n="off"' in html_content or "data-phins-i18n='off'" in html_content:
+        return html_content
+    lowered = html_content.lower()
+    tags = []
+    if 'i18n-rtl.css' not in lowered:
+        tags.append('<link rel="stylesheet" href="/i18n-rtl.css">')
+    if 'i18n.js' not in lowered:
+        tags.append('<script src="/i18n.js"></script>')
+    if not tags:
+        return html_content
+    block = '  ' + '\n  '.join(tags) + '\n'
+    match = re.search(r'</head\s*>', html_content, flags=re.IGNORECASE)
+    if not match:
+        return html_content
+    return html_content[:match.start()] + block + html_content[match.start():]
+
+
 def _inject_link_preview_tags(handler, path: str, html_content: str) -> str:
     """Stamp a public Open Graph card onto served HTML. Never raises."""
     try:
@@ -44437,6 +44560,7 @@ For claims or questions, please contact:
                     with open(file_path, 'r', encoding='utf-8') as fh:
                         html_content = fh.read()
                     html_content = _inject_ui_clarity_script(html_content)
+                    html_content = _inject_platform_i18n(path, html_content)
                     html_content = self._filter_shared_business_plan(path, html_content)
                     html_content = self._filter_shared_legal_center(path, html_content)
                     html_content = self._filter_shared_deck(path, html_content, qs)
