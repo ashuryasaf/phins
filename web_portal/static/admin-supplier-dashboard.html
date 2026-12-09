@@ -796,8 +796,8 @@
           <button class="btn btn-outline" onclick="refreshSettlements()">Refresh</button>
         </div>
         <p class="muted-text" style="margin:0 0 16px;">
-          Ready for admin is cash the customer already approved — use Process Payout.
-          Awaiting customer is not admin-payable yet. Disputes stay in the queue below.
+          Ready for admin is cash stamped <code>pending_admin_payout</code> after customer approval and order completion — use Process Payout.
+          Bare customer approval alone is not payable. Awaiting customer is not admin-payable yet. Disputes stay in the queue below.
         </p>
 
         <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:16px; margin-bottom:24px;">
@@ -2005,7 +2005,7 @@
                 </td>
                 <td>${formatSupplierType(supplier.settlement_frequency) || 'Weekly'}</td>
                 <td>
-                  <button class="btn-sm btn-approve" onclick="processSettlement('${esc(supplierId)}')" ${readyAmount > 0 ? '' : 'disabled'} title="${readyAmount > 0 ? 'Release customer-approved payout' : 'Nothing ready — waiting on customer or dispute'}">Process Payout</button>
+                  <button class="btn-sm btn-approve" onclick="processSettlement('${esc(supplierId)}')" ${readyAmount > 0 ? '' : 'disabled'} title="${readyAmount > 0 ? 'Release pending_admin_payout cash' : 'Nothing ready — waiting on completion, customer, or dispute'}">Process Payout</button>
                 </td>
               </tr>
             `;

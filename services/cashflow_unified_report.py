@@ -316,10 +316,14 @@ def _effective_settlement_status(order: Mapping[str, Any]) -> str:
 
     A completed order with no settlement_status is treated as
     ``pending_admin_payout`` (legacy unpaid completed payout).
+    ``settled_at`` without a status still counts as settled so a lost stamp
+    cannot inflate ready-for-admin after a restart.
     """
     phase = _status(order, "settlement_status")
     if phase:
         return phase
+    if str(order.get("settled_at") or "").strip():
+        return "settled"
     if _status(order) == "completed":
         return "pending_admin_payout"
     return phase

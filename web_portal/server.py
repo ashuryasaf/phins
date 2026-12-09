@@ -54183,6 +54183,11 @@ For claims or questions, please contact:
                     _sync_recent_ledger_entries()
                     if supplier_id in SUPPLIERS:
                         _persist_supplier(supplier_id, SUPPLIERS[supplier_id])
+                    # Persist settled stamps so a restart cannot re-queue paid cash.
+                    for settled_order_id in (result.get('order_ids') or []):
+                        settled_order = SUPPLIER_ORDERS.get(settled_order_id)
+                        if settled_order:
+                            _persist_supplier_order(settled_order_id, settled_order)
                 
                 self._set_json_headers(200)
                 self.wfile.write(json.dumps(result, default=str).encode('utf-8'))

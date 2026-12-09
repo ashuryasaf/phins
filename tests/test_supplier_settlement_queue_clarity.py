@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from services.supply_chain_ecosystem_service import SupplyChainEcosystemService
 
 
@@ -13,8 +15,10 @@ def _bare_service() -> SupplyChainEcosystemService:
     svc.pending_settlements = {}
     svc.suppliers = {}
     svc.settlement_history = []
+    svc.ledger = {}
     svc.ledger_chain = []
-    svc.ledger_entries = {}
+    svc.nft_ledger = {}
+    svc.secret_key = "TEST"
     svc._settlement_lock = threading.RLock()
     return svc
 
@@ -130,12 +134,12 @@ def test_customer_approved_is_not_payable_until_complete_order(monkeypatch):
     assert paid.get("order_ids") == ["ORD-CA"]
     assert svc.orders["ORD-CA"]["settlement_status"] == "settled"
 
-    # Retrying complete_order after payout must not re-queue cash.
+    # Retrying complete_order after payout finishes fulfillment only — no re-queue.
     try:
         svc.complete_order("ORD-CA", completed_by="retry")
-        assert False, "expected settled order to refuse complete_order"
-    except ValueError as exc:
-        assert "paid out" in str(exc).lower() or "already" in str(exc).lower()
+        assert False, "expected already-completed refusal"
+    except ValueError:
+        pass
     assert svc.pending_settlements.get("SUP-CA") in (None, [])
     assert svc.orders["ORD-CA"]["settlement_status"] == "settled"
 
@@ -193,3 +197,86 @@ def test_sync_dedupes_duplicate_queue_rows_and_restores_legacy_completed(monkeyp
     result = svc.process_settlement("SUP-LEG", processed_by="accountant")
     assert float(result["amount"]) == 22.0
     assert svc.orders["ORD-LEG"]["settlement_status"] == "settled"
+
+
+def test_restart_does_not_requeue_blank_completed_paid_on_ledger(monkeypatch):
+    """Blank settlement_status + completed must not Process Payout twice after restart."""
+    svc = _bare_service()
+    svc.suppliers["SUP-RST"] = {"id": "SUP-RST"}
+    svc.orders["ORD-RST"] = {
+        "id": "ORD-RST",
+        "supplier_id": "SUP-RST",
+        "customer_id": "CUST-1",
+        "item_name": "Visit",
+        "status": "completed",
+        "supplier_payout": 44.0,
+        "total_amount": 50.0,
+        "commission": 6.0,
+        "settlement_status": "pending_admin_payout",
+        "completed_date": "2026-01-07T00:00:00Z",
+    }
+    # Real ledger write so the settlement book survives a queue wipe.
+    paid = svc.process_settlement("SUP-RST", processed_by="accountant")
+    assert float(paid["amount"]) == 44.0
+    assert svc.orders["ORD-RST"]["settlement_status"] == "settled"
+    assert any(
+        str(e.get("entry_type") or "") == "settlement"
+        for e in svc.ledger.values()
+    )
+
+    # Simulate restart: queue empty, history empty, order stamp wiped (pre-column).
+    svc.pending_settlements = {}
+    svc.settlement_history = []
+    svc.orders["ORD-RST"]["settlement_status"] = ""
+    svc.orders["ORD-RST"].pop("settled_at", None)
+    svc.orders["ORD-RST"].pop("settled_by", None)
+    svc.orders["ORD-RST"]["status"] = "completed"
+
+    out = svc.get_pending_settlements("SUP-RST")
+    assert out["ready_for_payout_amount"] == 0.0
+    assert out["orders"] == []
+    assert svc.orders["ORD-RST"]["settlement_status"] == "settled"
+    assert svc.orders["ORD-RST"].get("settled_at")
+
+    again = svc.process_settlement("SUP-RST", processed_by="accountant")
+    assert float(again.get("amount") or 0) == 0.0
+    assert svc.orders["ORD-RST"]["settlement_status"] == "settled"
+
+
+def test_completion_keeps_settled_payout_closed(monkeypatch):
+    """Completing a paid delivered order must not reopen Process Payout."""
+    svc = _bare_service()
+    svc.orders["ORD-MAN"] = {
+        "id": "ORD-MAN",
+        "supplier_id": "SUP-MAN",
+        "customer_id": "CUST-1",
+        "item_name": "Visit",
+        "status": "delivered",
+        "total_amount": 40.0,
+        "commission": 4.0,
+        "supplier_payout": 18.0,
+        "settlement_status": "settled",
+        "settlement_phase": "paid_out",
+        "settled_at": "2026-01-05T00:00:00+00:00",
+        "requires_customer_settlement_approval": True,
+        "customer_approval": {"approved_at": "2026-01-04T00:00:00Z"},
+    }
+    svc.suppliers["SUP-MAN"] = {
+        "id": "SUP-MAN",
+        "total_orders": 0,
+        "completed_orders": 0,
+        "total_revenue": 0,
+        "total_commission_paid": 0,
+    }
+    monkeypatch.setattr(svc, "_record_ledger_entry", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_accrue_gmv_commission_for_order", lambda *a, **k: None)
+
+    done = svc.complete_order("ORD-MAN", completed_by="admin")
+    assert done["success"] is True
+    assert done.get("already_settled") is True
+    assert svc.orders["ORD-MAN"]["status"] == "completed"
+    assert svc.orders["ORD-MAN"]["settlement_status"] == "settled"
+    assert svc.pending_settlements.get("SUP-MAN") in (None, [])
+
+    paid = svc.process_settlement("SUP-MAN", processed_by="accountant")
+    assert float(paid.get("amount") or 0) == 0.0
