@@ -27142,6 +27142,13 @@ For claims or questions, please contact:
             return
         
         parsed = urlparse.urlparse(self.path)
+        # "//host/page" is a scheme-relative request-target. urlparse reads
+        # the host as netloc and the remainder as the path, which would
+        # serve this site's document (including the login page) for it.
+        # An absolute-form target collapses the same way.
+        if self.path.startswith('//') or parsed.scheme or parsed.netloc:
+            self.send_error(400, 'Invalid path')
+            return
         path = parsed.path
         qs = urlparse.parse_qs(parsed.query)
 
