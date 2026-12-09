@@ -28,6 +28,8 @@
     failed: ['Could not complete the request. Reload to check the saved drafts.', 'הבקשה לא הושלמה. טענו מחדש לבדיקת הטיוטות השמורות.']
   };
   let he = PhinsViewerLanguage.read('en') === 'he';
+  // The portal language switch must not reload. An unsaved draft stays on the page.
+  window.PHINS_I18N_LIVE = true;
   function applyLanguage() {
     root.lang = he ? 'he' : 'en';
     root.dir = he ? 'rtl' : 'ltr';
@@ -164,11 +166,20 @@
     } catch (e) { failed(e); }
     finally { busy = false; if (token !== getToken()) { clear(); message = 'closed'; } render(); }
   }
-  $('language').onclick = () => {
-    he = !he;
-    PhinsViewerLanguage.choose(he ? 'he' : 'en');
+  document.addEventListener('phins:language', ev => {
+    he = !!(ev.detail && ev.detail.lang === 'he');
     applyLanguage();
     render(); // Keep the draft and revision, including unsaved edits.
+  });
+  $('language').onclick = () => {
+    const next = he ? 'en' : 'he';
+    PhinsViewerLanguage.choose(next);
+    if (window.PhinsI18n && PhinsI18n.applyLive) PhinsI18n.applyLive(next);
+    else {
+      he = next === 'he';
+      applyLanguage();
+      render();
+    }
   };
   window.addEventListener('storage', ev => {
     if (ev.key === 'phins_token' || ev.key === null) { clear(); message = 'closed'; render(); }

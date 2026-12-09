@@ -463,6 +463,36 @@
       gap: 8px;
       margin-top: 4px;
     }
+    /* English reads the choices left to right. Hebrew reads them right to left.
+       The numeric answer stays an isolated LTR run so digits are not reordered. */
+    .captcha-box[dir="ltr"] {
+      direction: ltr;
+    }
+    .captcha-box[dir="rtl"] {
+      direction: rtl;
+    }
+    .captcha-box[dir="ltr"] .captcha-header,
+    .captcha-box[dir="ltr"] .captcha-options,
+    .captcha-box[dir="ltr"] .captcha-question,
+    .captcha-box[dir="ltr"] .captcha-hint {
+      direction: ltr;
+    }
+    .captcha-box[dir="rtl"] .captcha-header,
+    .captcha-box[dir="rtl"] .captcha-options,
+    .captcha-box[dir="rtl"] .captcha-question,
+    .captcha-box[dir="rtl"] .captcha-hint {
+      direction: rtl;
+    }
+    .captcha-box[dir="ltr"] .captcha-question,
+    .captcha-box[dir="rtl"] .captcha-question {
+      unicode-bidi: plaintext;
+      text-align: center;
+    }
+    .captcha-box .captcha-input {
+      direction: ltr;
+      text-align: center;
+      unicode-bidi: isolate;
+    }
     .captcha-option {
       appearance: none;
       display: flex;

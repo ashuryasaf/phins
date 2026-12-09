@@ -897,7 +897,7 @@
         </a>
         <button class="mobile-menu-btn" onclick="toggleMobileMenu()">Menu</button>
         <div class="phins-utility">
-          <select id="language-selector" class="language-selector" onchange="changeLanguage(this.value)">
+          <select id="language-selector" class="language-selector" onchange="changeLanguage(this.value)" data-no-i18n>
             <option value="en">EN</option>
             <option value="es">ES</option>
             <option value="fr">FR</option>
@@ -7838,14 +7838,27 @@
       }
     }
 
-    // Language change functionality
+    // Language change. English and Hebrew reload the same page, including its
+    // English hash. Other codes are not a platform language and are not stored.
     function changeLanguage(lang) {
-      localStorage.setItem('phins_language', lang);
-      const notification = document.createElement('div');
-      notification.style.cssText = 'position:fixed;top:80px;right:20px;background:#28a745;color:#fff;padding:16px 24px;border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,0.2);z-index:1000;font-weight:600;';
-      notification.textContent = 'Language changed to ' + document.getElementById('language-selector').selectedOptions[0].text;
-      document.body.appendChild(notification);
-      setTimeout(() => notification.remove(), 3000);
+      const selector = document.getElementById('language-selector');
+      if (lang !== 'he' && lang !== 'en') {
+        const current = (window.PhinsI18n && window.PhinsI18n.lang) || 'en';
+        if (selector) selector.value = current;
+        return;
+      }
+      if (window.PhinsI18n) {
+        window.PhinsI18n.setLanguage(lang);
+        return;
+      }
+      try { localStorage.setItem('phins_language', lang); } catch (err) { /* private mode */ }
+      const path = window.location.pathname || '';
+      const hash = window.location.hash || '';
+      if (path.charAt(0) === '/' && path.charAt(1) !== '/' && path.indexOf('\\') < 0) {
+        window.location.replace(path + window.location.search + hash);
+      } else {
+        window.location.reload();
+      }
     }
     
     // Enhanced New Policy Button Handler

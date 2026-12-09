@@ -150,10 +150,26 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function captchaLanguage() {
     try {
+      var requested = new URLSearchParams(window.location.search).get('lang');
+      if (requested === 'he' || requested === 'en') return requested;
+      if (window.PhinsI18n && (window.PhinsI18n.lang === 'he' || window.PhinsI18n.lang === 'en')) {
+        return window.PhinsI18n.lang;
+      }
       return window.localStorage.getItem('phins_language') === 'he' ? 'he' : 'en';
     } catch (err) {
       return 'en';
     }
+  }
+
+  function applyCaptchaDirection() {
+    if (!captchaSection) return;
+    var rtl = captchaLanguage() === 'he';
+    var dir = rtl ? 'rtl' : 'ltr';
+    var lang = rtl ? 'he' : 'en';
+    captchaSection.setAttribute('dir', dir);
+    captchaSection.setAttribute('lang', lang);
+    if (captchaOptions) captchaOptions.setAttribute('dir', dir);
+    if (captchaQuestion) captchaQuestion.setAttribute('dir', dir);
   }
 
   function captchaOptionLabel(value) {
@@ -256,6 +272,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function renderCaptchaPrompt(prompt) {
     prompt = prompt || {};
+    applyCaptchaDirection();
     captchaQuestion.classList.remove('loading');
     captchaQuestion.textContent = prompt.question || '';
     captchaQuestion.title = prompt.title || '';
@@ -381,6 +398,7 @@ document.addEventListener('DOMContentLoaded', function () {
     captchaVerifiedToken = null;
     captchaAnswer.value = '';
     captchaId.value = '';
+    applyCaptchaDirection();
     captchaQuestion.textContent = 'Loading verification...';
     captchaQuestion.title = '';
     captchaQuestion.classList.add('loading');
@@ -435,9 +453,12 @@ document.addEventListener('DOMContentLoaded', function () {
       if (!buttons.length) return;
       var index = buttons.indexOf(document.activeElement);
       var next = -1;
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      var rtl = captchaSection && captchaSection.getAttribute('dir') === 'rtl';
+      var forward = e.key === 'ArrowDown' || (rtl ? e.key === 'ArrowLeft' : e.key === 'ArrowRight');
+      var back = e.key === 'ArrowUp' || (rtl ? e.key === 'ArrowRight' : e.key === 'ArrowLeft');
+      if (forward) {
         next = (index + 1 + buttons.length) % buttons.length;
-      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      } else if (back) {
         next = (index - 1 + buttons.length) % buttons.length;
       }
       if (next < 0) return;
