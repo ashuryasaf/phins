@@ -43,12 +43,18 @@
         .process-review .error { color: #9b2c2c; }
         .process-review code { font-family: "Space Grotesk", monospace; font-size: 0.82rem; color: #123f82; }
         .process-review .summary { white-space: pre-wrap; margin: 0 0 8px; }
+        .process-review .evidence details { padding: .6rem 0; border-top: 1px solid #d5deea; }
+        .process-review .evidence summary { cursor: pointer; color: #0e2f63; }
+        .process-review .evidence td { overflow-wrap: anywhere; white-space: pre-wrap; }
         .process-review .pill { display: inline-block; border-radius: 999px; padding: 2px 8px; font-size: 0.75rem; border: 1px solid #c9a04e; color: #0e2f63; background: #fff; margin: 0 4px 4px 0; }
         .process-review .pill.bad { border-color: #c97a7a; color: #9b2c2c; background: #fff5f5; }
         .process-review .pill.ok { border-color: #7bc4a0; color: #0f6b45; background: #f1fff7; }
         .process-review .detail-tools { display: none; }
         .process-review.show-detail .detail-tools { display: block; }
-        .process-review.show-detail #catalog { display: none; }
+        .process-review.show-detail #catalog, .process-review.show-detail #catalog-filters,
+        .process-review.show-detail #catalog-search { display: none; }
+        .process-review .pager { margin-top: 12px; }
+        .process-review .pager button:disabled { opacity: 0.5; cursor: default; }
         .process-review:not(.show-detail) #quick,
         .process-review:not(.show-detail) #full,
         .process-review:not(.show-detail) #ai { display: none; }
@@ -66,8 +72,9 @@
     </header>
     <main>
         <form class="row" id="lookup">
-            <input id="file-id" type="text" placeholder="CHAPP-… or CLCHAT-… or search" autocomplete="off" spellcheck="false">
-            <button type="submit">Open</button>
+            <input id="file-id" type="text" aria-label="Chat lookup or catalog search" placeholder="Chat, customer, policy, claim, or name" autocomplete="off" spellcheck="false">
+            <button type="submit" id="catalog-search">Search book</button>
+            <button type="submit">Open chat ID</button>
             <button type="button" id="btn-refresh">Refresh book</button>
             <button type="button" class="tab active detail-tools" id="tab-both">Both</button>
             <button type="button" class="tab detail-tools" id="tab-quick">Quick</button>
@@ -98,6 +105,7 @@
             <label><input type="checkbox" name="section" value="prior" checked> Prior files</label>
             <label><input type="checkbox" name="section" value="intention" checked> Intention</label>
             <label><input type="checkbox" name="section" value="revisions" checked> Answers</label>
+            <label><input type="checkbox" name="section" value="evidence" checked> Chat evidence</label>
             <label><input type="checkbox" name="section" value="contradictions" checked> Contradictions</label>
             <label><input type="checkbox" name="section" value="rejected" checked> Rejected edits</label>
             <label><input type="checkbox" name="section" value="ai" checked> AI report</label>
@@ -118,10 +126,13 @@
         const $ = (id) => document.getElementById(id);
         const token = localStorage.getItem('phins_token') || '';
         const QUICK = ["identity", "health", "billing", "coverage", "edits", "prior", "ai"];
-        const FULL = ["intention", "revisions", "contradictions", "rejected", "prior", "ai"];
+        const FULL = ["evidence", "intention", "revisions", "contradictions", "rejected", "prior", "ai"];
         let review = null;
         let mode = "both";
         let catalogItems = [];
+        let catalogPage = 1;
+        let catalogQuery = '';
+        let navigation = 0;
 
         function esc(value) {
             return String(value == null || value === '' ? '—' : value)
@@ -155,7 +166,7 @@
         function showCatalog() {
             $('shell').classList.remove('show-detail');
             $('back-catalog').hidden = true;
-            $('file-id').placeholder = 'CHAPP-… or CLCHAT-… or search';
+            $('file-id').value = catalogQuery;
             history.replaceState(null, '', location.pathname);
             loadCatalog();
         }
@@ -189,6 +200,7 @@
             if (quick.personal) cards.push('<section class="card"><h2>Identity</h2>' + lines([
                 ['Name', quick.personal.name], ['Email', quick.personal.email], ['Mobile', quick.personal.phone],
                 ['Date of birth', quick.personal.dob], ['Nationality', quick.personal.nationality],
+                ['Gender', quick.personal.gender], ['Occupation', quick.personal.occupation],
                 ['ID last 4', quick.personal.national_id_last4], ['City', quick.personal.city], ['Country', quick.personal.country]
             ]) + '</section>');
             if (quick.health) cards.push('<section class="card"><h2>Health</h2>' + lines([
@@ -196,6 +208,10 @@
                 ['Conditions', quick.health.medical_conditions], ['Surgery', quick.health.surgery_detail || quick.health.surgery],
                 ['Medications', quick.health.medications], ['Tobacco', quick.health.tobacco],
                 ['Daily function', quick.health.daily_function], ['Claim type', quick.health.claim_type],
+                ['Height (cm)', quick.health.height], ['Weight (kg)', quick.health.weight],
+                ['Family history', quick.health.family_history], ['Hazardous activities', quick.health.hazardous],
+                ['Incident date', quick.health.incident_date], ['Location', quick.health.incident_location],
+                ['Provider', quick.health.provider],
                 ['Disclosure', quick.health.disclosure]
             ]) + '</section>');
             if (quick.billing) {
@@ -227,6 +243,7 @@
             if (quick.prior) $('quick').innerHTML += priorTable(quick.prior.items || []);
             const full = review.full || {};
             const blocks = [];
+            if (full.evidence) blocks.push(renderEvidence(full.evidence));
             if (full.intention) blocks.push('<section class="card" style="margin-top:18px"><h2>Intention</h2>'
                 + table(['When', 'What', 'From', 'To'], full.intention.map((row) => [
                     row.edited_at, row.label, row.from, row.withdrawn ? 'withdrawn' : row.to
@@ -236,8 +253,8 @@
                     row.at, row.action, row.step_id, row.previous_display, row.current_display
                 ])) + '</section>');
             if (full.rejected_edits) blocks.push('<section class="card" style="margin-top:14px"><h2>Rejected edits</h2>'
-                + table(['When', 'Step', 'Reason'], full.rejected_edits.map((row) => [
-                    row.at, row.label || row.step_id, row.reason
+                + table(['When', 'Step', 'Attempt', 'Reason'], full.rejected_edits.map((row) => [
+                    row.at, row.label || row.step_id, row.display, row.reason
                 ])) + '</section>');
             if (full.prior || full.contradictions) blocks.push('<section class="card" style="margin-top:14px"><h2>Earlier files and contradictions</h2>'
                 + (full.prior ? priorTable(full.prior) : '')
@@ -248,6 +265,45 @@
             $('quick').hidden = !cards.length && !quick.prior;
             $('full').hidden = !blocks.length;
             renderAi(review.ai_report);
+        }
+
+        function renderEvidence(record) {
+            const groups = [];
+            function group(title, body) {
+                groups.push('<details><summary>' + esc(title) + '</summary>' + body + '</details>');
+            }
+            function fields(values) {
+                return Object.entries(values || {}).flatMap(([key, value]) => {
+                    if (value && typeof value === 'object' && !Array.isArray(value)) {
+                        return fields(value).map(([field, text]) => [key + ' · ' + field, text]);
+                    }
+                    return [[key.replace(/_/g, ' '), Array.isArray(value) ? value.join(', ') : value]];
+                });
+            }
+            for (const [key, title] of [
+                ['answers', 'Current answers'], ['assessment', 'Recorded underwriting assessment'],
+                ['quote', 'Recorded quote'], ['claim_processing', 'Assessment at filing (historical snapshot)'],
+                ['process', 'Verification and consent'], ['filing', 'Filing references'],
+                ['senior_referral', 'Senior referral'], ['underwriting_decision', 'Underwriting decision']
+            ]) {
+                if (record[key]) group(title, table(['Field', 'Recorded value'], fields(record[key])));
+            }
+            if (record.attachments) group('Attachments (' + record.attachments.length + ')',
+                '<p class="muted">Upload metadata, not a finding about the contents.</p>'
+                + (record.attachments.length ? record.attachments.map(item => table(['Field', 'Value'], fields(item))).join('') : 'None recorded.'));
+            if (record.journey) group('Journey (' + record.journey.length + ')',
+                table(['When', 'Stage', 'Actor', 'Recorded details'], record.journey.map(j => [
+                    j.ts || j.at, j.stage, j.actor,
+                    fields(j.details).map(([field, value]) => field + ': ' + value).join('\n')
+                ])));
+            if (record.transcript) group('Transcript (' + record.transcript.length + ')',
+                table(['Turn', 'When', 'Speaker', 'Kind / step', 'Message', 'Recorded details'], record.transcript.map(t =>
+                    [t.seq, t.ts || t.at, t.role, [t.kind, t.step].filter(Boolean).join(' · '),
+                     t.text_withheld ? 'Private text withheld' : (t.text || 'Text not recorded'),
+                     fields(t.details).map(([field, value]) => field + ': ' + value).join('\n')])));
+            return '<section class="card evidence" style="margin-top:14px"><h2>Chat evidence</h2>'
+                + (record.availability ? '<p class="muted">' + esc(record.availability) + '</p>' : '')
+                + groups.join('') + '</section>';
         }
 
         function renderAi(report) {
@@ -298,13 +354,13 @@
 
         function catalogPath() {
             const params = new URLSearchParams();
+            params.set('page', String(catalogPage));
             params.set('page_size', '100');
             const kind = $('kind-filter').value;
             if (kind && kind !== 'all') params.set('kind', kind);
             const flag = $('flag-filter').value;
             if (flag) params.set('filter', flag);
-            const q = $('file-id').value.trim();
-            if (q && !/^(CHAPP|CLCHAT|PRO)-/i.test(q)) params.set('q', q);
+            if (catalogQuery) params.set('q', catalogQuery);
             return '/api/chat-process-review/list?' + params.toString();
         }
 
@@ -338,15 +394,18 @@
 
         function renderCatalog(payload) {
             catalogItems = payload.items || [];
+            catalogPage = payload.page;
+            const lastPage = Math.max(1, Math.ceil(payload.total / payload.page_size));
             const health = payload.health || {};
             const report = payload.report || {};
             const body = catalogItems.length ? catalogItems.map((row, index) => {
                 const links = [];
-                if (row.reviewable) links.push('Open review');
+                if (row.withheld) links.push('Withheld');
+                else if (row.reviewable) links.push('Open review');
                 else if (row.report_url) links.push('Risk report');
                 else if (row.desk_url) links.push('Desk');
                 else links.push('Trace');
-                return '<tr class="clickable" data-index="' + index + '">'
+                return '<tr class="' + (row.withheld ? '' : 'clickable') + '" data-index="' + index + '">'
                     + '<td><strong>' + esc(row.application_id) + '</strong><br><span class="muted">' + esc(row.kind) + ' · ' + esc(row.source) + '</span><br>' + flagPills(row) + '</td>'
                     + '<td>' + esc(row.customer_name) + '<br><span class="muted">' + esc(row.customer_email || row.customer_id) + '</span></td>'
                     + '<td>' + esc(row.status) + '<br><span class="muted">edits ' + esc(row.edit_count) + ' · revs ' + esc(row.revision_count) + '</span></td>'
@@ -354,6 +413,7 @@
                     + esc(row.withheld ? 'withheld' : (row.integrity_ok === true ? 'intact' : (row.integrity_ok === false ? 'failed' : 'n/a')))
                     + '</span>'
                     + (row.linked_underwriting_id ? '<br><span class="muted">' + esc(row.linked_underwriting_id) + '</span>' : '')
+                    + (row.linked_policy_id ? '<br><span class="muted">' + esc(row.linked_policy_id) + '</span>' : '')
                     + (row.linked_claim_id ? '<br><span class="muted">' + esc(row.linked_claim_id) + '</span>' : '')
                     + '</td>'
                     + '<td>' + esc(row.updated_at || row.created_at) + '<br><span class="muted">' + esc(links[0]) + '</span></td>'
@@ -365,12 +425,20 @@
                 + healthTiles(health, report)
                 + '<div style="overflow-x:auto"><table><thead><tr>'
                 + '<th>Chat</th><th>Person</th><th>Status</th><th>Integrity / links</th><th>Updated</th>'
-                + '</tr></thead><tbody>' + body + '</tbody></table></div></section>';
+                + '</tr></thead><tbody>' + body + '</tbody></table></div>'
+                + '<nav class="row pager" aria-label="Process book pages">'
+                + '<button type="button" id="catalog-prev"' + (catalogPage <= 1 ? ' disabled' : '') + '>Previous</button>'
+                + '<span role="status">Page ' + esc(catalogPage) + ' of ' + esc(lastPage) + '</span>'
+                + '<button type="button" id="catalog-next"' + (catalogPage >= lastPage ? ' disabled' : '') + '>Next</button></nav></section>';
+            $('catalog-prev').addEventListener('click', () => { catalogPage--; loadCatalog(); });
+            $('catalog-next').addEventListener('click', () => { catalogPage++; loadCatalog(); });
             $('catalog').querySelectorAll('tr.clickable').forEach((tr) => {
                 tr.addEventListener('click', () => openCatalogRow(Number(tr.getAttribute('data-index'))));
             });
+            const start = (catalogPage - 1) * payload.page_size + 1;
+            const range = catalogItems.length ? start + '–' + (start + catalogItems.length - 1) : '0';
             $('status-line').textContent = 'Signed in as ' + (payload.viewer_role || 'staff')
-                + '. ' + (catalogItems.length) + ' of ' + (payload.total || 0) + ' shown. Read only.';
+                + '. Showing ' + range + ' of ' + payload.total + '. Read only.';
         }
 
         function openCatalogRow(index) {
@@ -393,6 +461,7 @@
         }
 
         async function loadCatalog() {
+            const request = ++navigation;
             $('status-line').textContent = 'Loading process book…';
             $('catalog').innerHTML = '<p class="muted">Loading…</p>';
             try {
@@ -400,17 +469,26 @@
                     headers: token ? { 'Authorization': 'Bearer ' + token } : {}
                 });
                 const data = await response.json().catch(() => ({}));
+                if (request !== navigation) return;
                 if (response.status === 401) {
                     window.location.href = '/login.html';
                     return;
                 }
                 if (!response.ok) {
+                    $('status-line').textContent = 'Process book unavailable.';
                     $('catalog').innerHTML = '<section class="card"><p class="error">'
                         + esc(data.error || 'Could not load the process book') + '</p></section>';
                     return;
                 }
+                const lastPage = Math.max(1, Math.ceil(data.total / data.page_size));
+                if (catalogPage > lastPage) {
+                    catalogPage = lastPage;
+                    return loadCatalog();
+                }
                 renderCatalog(data);
             } catch (err) {
+                if (request !== navigation) return;
+                $('status-line').textContent = 'Process book unavailable.';
                 $('catalog').innerHTML = '<section class="card"><p class="error">'
                     + esc(err.message || 'Network error') + '</p></section>';
             }
@@ -423,14 +501,16 @@
                 return;
             }
             if (!/^(CHAPP|CLCHAT)-/.test(fileId)) {
-                loadCatalog();
+                searchCatalog();
                 return;
             }
+            const request = ++navigation;
             $('status-line').textContent = 'Loading ' + fileId + '…';
             const response = await fetch(reviewPath(fileId), {
                 headers: token ? { 'Authorization': 'Bearer ' + token } : {}
             });
             const data = await response.json().catch(() => ({}));
+            if (request !== navigation) return;
             if (response.status === 401) {
                 window.location.href = '/login.html';
                 return;
@@ -456,11 +536,18 @@
             render();
         }
 
+        function searchCatalog() {
+            catalogQuery = $('file-id').value.trim();
+            catalogPage = 1;
+            showCatalog();
+        }
+
         $('lookup').addEventListener('submit', (event) => {
             event.preventDefault();
             const value = $('file-id').value.trim();
-            if (/^(CHAPP|CLCHAT)-/i.test(value)) load(value);
-            else loadCatalog();
+            if (event.submitter === $('catalog-search') && !$('shell').classList.contains('show-detail')) searchCatalog();
+            else if (/^(CHAPP|CLCHAT)-/i.test(value)) load(value);
+            else searchCatalog();
         });
         $('btn-refresh').addEventListener('click', () => {
             if ($('shell').classList.contains('show-detail') && $('file-id').value.trim()) {
@@ -477,8 +564,8 @@
             $('ai').innerHTML = '';
             showCatalog();
         });
-        $('kind-filter').addEventListener('change', loadCatalog);
-        $('flag-filter').addEventListener('change', loadCatalog);
+        $('kind-filter').addEventListener('change', searchCatalog);
+        $('flag-filter').addEventListener('change', searchCatalog);
         $('tab-both').addEventListener('click', () => {
             setMode('both');
             setSections(sectionBoxes().map((box) => box.value));

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from datetime import datetime
 import json
 
@@ -149,9 +149,7 @@ class PlatformLedgerRepository(BaseRepository[PlatformLedgerEntry]):
                            limit: int = 2000) -> List[PlatformLedgerEntry]:
         """Newest rows for one or more event types. Read-only; never inserts.
 
-        Used by the chat process-review catalog to discover sealed chats
-        without already knowing each ``entity_id``. Caps the scan so a large
-        ledger cannot unbounded-query the database.
+        For callers requesting a bounded recent window.
         """
         wanted = [str(item).strip() for item in (event_types or []) if str(item or "").strip()]
         if not wanted:
@@ -167,6 +165,15 @@ class PlatformLedgerRepository(BaseRepository[PlatformLedgerEntry]):
             )
         except Exception:
             return []
+
+    def iter_by_event_types(self, event_types: List[str]) -> Iterator[PlatformLedgerEntry]:
+        """Stream a complete filtered roster in one read, newest first."""
+        yield from (
+            self.session.query(PlatformLedgerEntry)
+            .filter(PlatformLedgerEntry.event_type.in_(event_types))
+            .order_by(PlatformLedgerEntry.sequence_no.desc(), PlatformLedgerEntry.id.asc())
+            .yield_per(128)
+        )
 
     def record_event(self, **kwargs: Any) -> Optional[PlatformLedgerEntry]:
         payload = kwargs.get("payload")

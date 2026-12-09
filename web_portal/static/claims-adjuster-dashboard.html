@@ -518,6 +518,7 @@
     </style>
   <link rel="stylesheet" href="/phins-theme.css">
   <script src="/agent-jobs.js"></script>
+  <script src="/claims-probability-report.js"></script>
   <script src="/phins-document.js"></script>
   <link rel="stylesheet" href="/phins-surface.css">
 </head>
@@ -790,6 +791,7 @@
             return {
                 id: claimId,
                 claim_id: claimId,
+                claims_chat_id: String(claim?.claims_chat_id || '').trim(),
                 policy_id: String(claim?.policy_id || '').trim(),
                 customer_id: String(claim?.customer_id || '').trim(),
                 customer_name: String(claim?.customer_name || '').trim(),
@@ -820,6 +822,7 @@
             window.location.href = `/risk-assessment-viewer.html?customer_id=${encodeURIComponent(customerId)}`;
         }
         
+        let claimsLoadError = '';
         async function loadClaims() {
             try {
                 const response = await fetch('/api/claims', {
@@ -831,7 +834,9 @@
                         window.location.href = '/login.html';
                         return;
                     }
-                    throw new Error('Failed to load claims');
+                    throw new Error(response.status === 429
+                        ? 'Too many requests. The claims list will refresh automatically.'
+                        : 'Unable to load the claims list. Please refresh the page.');
                 }
                 
                 const data = await response.json();
@@ -844,16 +849,21 @@
                 allClaims = claimsList
                     .filter(claim => claim && typeof claim === 'object')
                     .map(claim => sanitizeClaimForUI(claim));
+                claimsLoadError = '';
                 filterClaims();
                 updateStats(allClaims);
             } catch (error) {
                 console.error('Error loading claims:', error);
-                document.getElementById('claims-list').innerHTML = 
-                    '<div class="empty-state"><div class="empty-state-icon"></div><p>Error loading claims. Please refresh the page.</p></div>';
+                claimsLoadError = error.message || 'Unable to load the claims list.';
+                filterClaims();
             }
         }
         
         function filterClaims() {
+            if (claimsLoadError) {
+                document.getElementById('claims-list').textContent = claimsLoadError;
+                return;
+            }
             const statusFilter = document.getElementById('status-filter').value.toLowerCase();
             const priorityFilter = document.getElementById('priority-filter').value;
             const searchTerm = document.getElementById('search-input').value.toLowerCase();
@@ -1194,8 +1204,10 @@
         // Store current report data for download
         let currentProbabilityReport = null;
         let currentReportClaim = null;
+        let reportRequest = 0;
         
         async function openProbabilityReport(claimId) {
+            const request = ++reportRequest;
             document.getElementById('probability-modal').style.display = 'block';
             document.getElementById('probability-content').innerHTML = '<div class="loading-spinner"><div class="spinner"></div></div><p style="text-align: center; margin-top: 16px;"> AI Claims Bot analyzing claim...</p>';
             document.getElementById('download-report-btn').style.display = 'none';
@@ -1204,9 +1216,9 @@
             currentReportClaim = null;
             
             const claim = allClaims.find(c => String(c.id || c.claim_id || '') === String(claimId));
-            if (claim) {
-                document.getElementById('prob-claim-info').textContent = `Claim #${claimId} | ${claim.customer_name || claim.customer_id || 'Customer'} | $${formatNumber(claim.claimed_amount || 0)}`;
-            }
+            document.getElementById('prob-claim-info').textContent = claim
+                ? `Claim #${claimId} | ${formatCustomerLabel(claim)} | $${formatNumber(claim.claimed_amount || 0)}`
+                : `Claim #${claimId}`;
             
             try {
                 const response = await phinsAwaitJob(await fetch('/api/claims/probability-report', {
@@ -1215,25 +1227,18 @@
                         'Authorization': `Bearer ${token}`,
                         'Content-Type': 'application/json'
                     },
-                    body: JSON.stringify({ id: claimId })
+                    body: claimAssessmentRequest(claimId)
                 }), { token });
                 
-                if (!response.ok) {
-                    throw new Error('Failed to generate probability report');
-                }
-                
-                const data = await response.json();
-                if (data.success && data.report) {
-                    currentProbabilityReport = data.report;
-                    currentReportClaim = claim;
-                    renderProbabilityReport(data.report, claim);
-                    // Show download buttons
-                    document.getElementById('download-report-btn').style.display = 'inline-flex';
-                    document.getElementById('download-json-btn').style.display = 'inline-flex';
-                } else {
-                    throw new Error(data.error || 'Unknown error');
-                }
+                const report = await readClaimProbabilityReport(response, claimId);
+                if (request !== reportRequest) return;
+                renderProbabilityReport(report, claim);
+                currentProbabilityReport = report;
+                currentReportClaim = claim;
+                document.getElementById('download-report-btn').style.display = 'inline-flex';
+                document.getElementById('download-json-btn').style.display = 'inline-flex';
             } catch (error) {
+                if (request !== reportRequest) return;
                 console.error('Error generating probability report:', error);
                 document.getElementById('probability-content').innerHTML = `
                     <div class="empty-state">
@@ -1246,6 +1251,7 @@
         }
         
         function renderProbabilityReport(report, claim) {
+            const labels = claimProbabilityLabels(report);
             const authProb = report.authenticity_probability || 0;
             const fraudProb = report.fraud_probability || 0;
             const riskLevel = report.risk_level || 'medium';
@@ -1268,18 +1274,18 @@
             const ai = report.ai_analysis || {};
             const hidden = report.hidden_conditions || {};
             const fraud = report.fraud_indicators || {};
-            const timeline = report.timeline_analysis || {};
+            const timeline = claimTimelineLabels(report.timeline_analysis || {});
             
             let html = `
                 <!-- Main Scores -->
                 <div class="prob-score-grid">
                     <div class="prob-score-card ${authClass}">
-                        <div class="prob-score-value">${(authProb * 100).toFixed(1)}%</div>
+                        <div class="prob-score-value">${labels.authentic}</div>
                         <div class="prob-score-label">Authenticity Probability</div>
                         <div style="font-size: 0.8rem; margin-top: 8px;">Claim appears ${authProb >= 0.7 ? 'LEGITIMATE' : (authProb >= 0.5 ? 'UNCERTAIN' : 'SUSPICIOUS')}</div>
                     </div>
                     <div class="prob-score-card ${fraudProb > 0.5 ? 'danger' : (fraudProb > 0.3 ? 'warning' : '')}">
-                        <div class="prob-score-value">${(fraudProb * 100).toFixed(1)}%</div>
+                        <div class="prob-score-value">${labels.fraud}</div>
                         <div class="prob-score-label">Fraud Probability</div>
                         <div style="font-size: 0.8rem; margin-top: 8px;">Risk Level: ${riskLevel.toUpperCase()}</div>
                     </div>
@@ -1314,16 +1320,14 @@
                     <h4>Policy Timeline Analysis</h4>
                     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px;">
                         <div>
-                            <strong>Days Since Policy:</strong> ${safeNumber(timeline.days_since_policy, 0)}
+                            <strong>Days Since Policy:</strong> ${timeline.days}
                         </div>
                         <div>
-                            <strong>Years Since Policy:</strong> ${safeNumber(timeline.years_since_policy, 0).toFixed(2)}
+                            <strong>Years Since Policy:</strong> ${timeline.years}
                         </div>
                         <div>
                             <strong>Within Contestability:</strong> 
-                            <span style="color: ${timeline.within_contestability ? '#f59e0b' : '#10b981'};">
-                                ${timeline.within_contestability ? 'YES (< 2 years)' : 'NO (> 2 years)'}
-                            </span>
+                            ${timeline.contestability}
                         </div>
                     </div>
                 </div>
@@ -1410,6 +1414,7 @@
         }
         
         function renderScoreBar(label, score) {
+            if (!Number.isFinite(score)) return `<div>${label}: Not assessed</div>`;
             const pct = ((score || 0) * 100).toFixed(0);
             let color = '#10b981';
             if (score < 0.5) color = '#ef4444';
@@ -1429,6 +1434,7 @@
         }
         
         function closeProbabilityModal() {
+            ++reportRequest;
             document.getElementById('probability-modal').style.display = 'none';
             currentProbabilityReport = null;
             currentReportClaim = null;
@@ -1443,13 +1449,14 @@
             
             const report = currentProbabilityReport;
             const claim = currentReportClaim || {};
+            const labels = claimProbabilityLabels(report);
             const authProb = report.authenticity_probability || 0;
             const fraudProb = report.fraud_probability || 0;
             const scores = report.component_scores || {};
             const ai = report.ai_analysis || {};
             const hidden = report.hidden_conditions || {};
             const fraud = report.fraud_indicators || {};
-            const timeline = report.timeline_analysis || {};
+            const timeline = claimTimelineLabels(report.timeline_analysis || {});
             
             // Determine colors
             let authColor = '#10b981';
@@ -1486,11 +1493,11 @@
             <!-- Main Scores -->
             <div class="score-grid">
                 <div class="score-card ${authProb >= 0.7 ? 'green' : (authProb >= 0.5 ? 'yellow' : 'red')}">
-                    <div class="score-value">${(authProb * 100).toFixed(1)}%</div>
+                    <div class="score-value">${labels.authentic}</div>
                     <div class="score-label">Authenticity Probability</div>
                 </div>
                 <div class="score-card ${fraudProb > 0.5 ? 'red' : (fraudProb > 0.3 ? 'yellow' : 'neutral')}">
-                    <div class="score-value">${(fraudProb * 100).toFixed(1)}%</div>
+                    <div class="score-value">${labels.fraud}</div>
                     <div class="score-label">Fraud Probability</div>
                 </div>
                 <div class="score-card neutral">
@@ -1512,7 +1519,7 @@
                     ${Object.entries(scores).map(([key, value]) => `
                         <div class="component">
                             <div class="component-label">${key.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase())}</div>
-                            <div class="component-value" style="color: ${value >= 0.7 ? '#10b981' : (value >= 0.5 ? '#f59e0b' : '#ef4444')};">${(value * 100).toFixed(0)}%</div>
+                            <div class="component-value">${Number.isFinite(value) ? (value * 100).toFixed(0) + '%' : 'Not assessed'}</div>
                             <div class="bar"><div class="bar-fill" style="width: ${value * 100}%; background: ${value >= 0.7 ? '#10b981' : (value >= 0.5 ? '#f59e0b' : '#ef4444')};"></div></div>
                         </div>
                     `).join('')}
@@ -1523,9 +1530,9 @@
             <div class="section">
                 <h3>Policy Timeline Analysis</h3>
                 <div class="component-grid">
-                    <div class="component"><div class="component-label">Days Since Policy</div><div class="component-value">${timeline.days_since_policy || 0}</div></div>
-                    <div class="component"><div class="component-label">Years Since Policy</div><div class="component-value">${(timeline.years_since_policy || 0).toFixed(2)}</div></div>
-                    <div class="component"><div class="component-label">Within Contestability</div><div class="component-value" style="color: ${timeline.within_contestability ? '#f59e0b' : '#10b981'};">${timeline.within_contestability ? 'YES' : 'NO'}</div></div>
+                    <div class="component"><div class="component-label">Days Since Policy</div><div class="component-value">${timeline.days}</div></div>
+                    <div class="component"><div class="component-label">Years Since Policy</div><div class="component-value">${timeline.years}</div></div>
+                    <div class="component"><div class="component-label">Within Contestability</div><div class="component-value">${timeline.contestability}</div></div>
                     <div class="component"><div class="component-label">Confidence Level</div><div class="component-value">${((report.confidence_level || 0.75) * 100).toFixed(0)}%</div></div>
                 </div>
             </div>
@@ -1952,6 +1959,9 @@
             document.getElementById('high-risk-count').textContent = highRiskClaims.length;
             document.getElementById('fraud-flag-count').textContent = fraudFlaggedClaims.length;
             document.getElementById('sum-at-risk').textContent = '$' + sumAtRisk.toLocaleString();
+            for (const id of ['high-risk-count', 'fraud-flag-count', 'sum-at-risk']) {
+                document.getElementById(id).removeAttribute('title');
+            }
             
             // Sort by risk score descending
             riskAnalyses.sort((a, b) => b.analysis.score - a.analysis.score);
@@ -2175,14 +2185,13 @@
                 return;
             }
             
-            // Quick calculation without full analysis
-            const highRisk = claimsForSummary.filter(c => Number(c.claimed_amount || 0) > 50000).length;
-            const totalAmount = claimsForSummary.reduce((sum, c) => sum + Number(c.claimed_amount || 0), 0);
-            
+            // These figures belong to the aggregate risk analysis. A percentage
+            // of the face amounts is neither an assessment nor a cash reserve.
             document.getElementById('total-claims-count').textContent = claimsForSummary.length;
-            document.getElementById('high-risk-count').textContent = highRisk;
-            document.getElementById('fraud-flag-count').textContent = '-';
-            document.getElementById('sum-at-risk').textContent = '$' + Math.round(totalAmount * 0.3).toLocaleString();
+            for (const id of ['high-risk-count', 'fraud-flag-count', 'sum-at-risk']) {
+                document.getElementById(id).textContent = '—';
+                document.getElementById(id).title = 'Run the aggregate risk report to calculate this figure.';
+            }
         }
         
         // Initial load

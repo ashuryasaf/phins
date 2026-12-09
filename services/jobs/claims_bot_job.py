@@ -15,9 +15,17 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 from services.agent_job_queue import AgentJobQueue
+from services.agent_helpers import safe_int
+from services.underwriting_integrity_service import (
+    claim_assessment_inputs, claim_declared_conditions, recorded_claim_coverage,
+)
 
 JOB_TYPE = 'claims_probability_report'
 SUBJECT_TYPE = 'claim'
+
+
+class ClaimNotFound(KeyError):
+    """The selected claim is no longer available to the job."""
 
 
 def generate_probability_report(context, claim_id: str) -> Optional[Dict[str, Any]]:
@@ -26,7 +34,7 @@ def generate_probability_report(context, claim_id: str) -> Optional[Dict[str, An
     not exist (the route has already checked, the worker re-checks)."""
     claim = context.claims.get(claim_id)
     if not claim:
-        raise KeyError(f'Claim {claim_id} not found')
+        raise ClaimNotFound('Claim not found')
 
     try:
         from services.claims_bot_service import init_claims_bot_service
@@ -42,27 +50,23 @@ def generate_probability_report(context, claim_id: str) -> Optional[Dict[str, An
 
     if not claims_bot:
         # Fallback: Generate a basic probability report without the full service
-        customer_id = claim.get('customer_id', '')
+        _, policy, uw_data = claim_assessment_inputs(
+            claim, context.customers, context.policies, context.underwriting_apps)
+        customer_id = claim.get('customer_id') or policy.get('customer_id', '')
         policy_id = claim.get('policy_id', '')
         claimed_amount = float(claim.get('claimed_amount', 0) or 0)
 
-        uw_data = None
-        for _uw_id, uw in context.underwriting_apps.items():
-            if uw.get('customer_id') == customer_id or uw.get('policy_id') == policy_id:
-                uw_data = uw
-                break
-
-        policy = context.policies.get(policy_id, {})
-        coverage = float(policy.get('coverage_amount', 500000) or 500000)
-        amount_ratio = claimed_amount / coverage if coverage > 0 else 0
+        coverage = recorded_claim_coverage(policy)
+        amount_ratio = claimed_amount / coverage if coverage is not None else None
 
         auth_score = 0.75
-        if amount_ratio > 0.9:
+        if amount_ratio is not None and amount_ratio > 0.9:
             auth_score -= 0.2
-        elif amount_ratio > 0.7:
+        elif amount_ratio is not None and amount_ratio > 0.7:
             auth_score -= 0.1
         if uw_data:
-            if uw_data.get('medical_conditions'):
+            declared, _ = claim_declared_conditions(uw_data)
+            if declared:
                 auth_score += 0.05
             if uw_data.get('identity_verified'):
                 auth_score += 0.05
@@ -82,7 +86,7 @@ def generate_probability_report(context, claim_id: str) -> Optional[Dict[str, An
                 'document_authenticity': 0.85,
                 'medical_consistency': 0.80,
                 'timing_legitimacy': 0.75,
-                'amount_reasonability': 1 - (amount_ratio * 0.5),
+                'amount_reasonability': 1 - (amount_ratio * 0.5) if amount_ratio is not None else None,
                 'customer_history': 0.85,
                 'underwriting_alignment': 0.80 if uw_data else 0.50,
             },
@@ -95,9 +99,10 @@ def generate_probability_report(context, claim_id: str) -> Optional[Dict[str, An
             'explanation': f"Basic assessment completed. Authenticity probability: {auth_score:.1%}",
             'ai_analysis': {
                 'summary': f"This claim has been assessed with {auth_score:.1%} authenticity probability.",
-                'key_findings': [f"Claim amount ratio: {amount_ratio:.1%} of coverage"],
+                'key_findings': [f"Claim amount ratio: {amount_ratio:.1%} of coverage" if amount_ratio is not None
+                                 else "Amount-to-coverage ratio not assessed: no verified coverage amount."],
                 'red_flags': [] if auth_score >= 0.7 else ['Amount ratio high'],
-                'green_flags': ['Documentation provided'] if claim.get('files_count', 0) > 0 else [],
+                'green_flags': ['Documentation provided'] if safe_int(claim.get('files_count')) > 0 else [],
             },
         }
 
@@ -109,23 +114,31 @@ def response_body(report: Dict[str, Any]) -> Dict[str, Any]:
     return {'success': True, 'report': report}
 
 
-def idempotency_key(claim: Dict[str, Any], submitted_by: str) -> str:
+def idempotency_key(claim: Dict[str, Any], submitted_by: str, request_id: Optional[str] = None) -> str:
     # Content-addressed on the claim record: an identical re-request by the
     # same principal returns the existing job; once the claim changes (new
     # files, status, amount) a fresh report is produced.
-    digest = hashlib.sha256(json.dumps(claim, sort_keys=True, default=str).encode('utf-8')).hexdigest()
-    return f"{digest}:{JOB_TYPE}:{submitted_by}"
+    # Version the inputs so a dead-letter row from the pre-legacy-reader bot
+    # cannot permanently shadow the corrected assessment after deployment.
+    inputs = [2, claim, submitted_by]
+    if request_id:
+        # A new explicit assessment may see new underwriting or document facts
+        # even when the claim itself did not change. Retries reuse their request.
+        inputs.append(request_id)
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode('utf-8')).hexdigest()
+    return f"{digest}:{JOB_TYPE}"
 
 
 def enqueue_probability_report(queue: AgentJobQueue, *, claim_id: str, claim: Dict[str, Any],
-                               submitted_by: str, priority: int = 100) -> Dict[str, Any]:
+                               submitted_by: str, priority: int = 100,
+                               request_id: Optional[str] = None) -> Dict[str, Any]:
     return queue.enqueue(
         job_type=JOB_TYPE,
         subject_type=SUBJECT_TYPE,
         subject_id=claim_id,
         submitted_by=submitted_by,
         priority=priority,
-        idempotency_key=idempotency_key(claim, submitted_by),
+        idempotency_key=idempotency_key(claim, submitted_by, request_id),
         input_params={'claim_id': claim_id},
     )
 
@@ -170,12 +183,17 @@ def make_handler(context):
     def _handle(job: Dict[str, Any]) -> Dict[str, Any]:
         params = job.get('input_params') or {}
         claim_id = str(params.get('claim_id') or job.get('subject_id') or '')
-        report = generate_probability_report(context, claim_id)
-        if report is None:
-            raise RuntimeError('Failed to generate probability report')
-        sanitize = context.sanitize_claim_report or sanitize_claim_probability_report
-        report = sanitize(report)
-        return response_body(report)
+        try:
+            report = generate_probability_report(context, claim_id)
+            if report is None:
+                raise ValueError('No report')
+            sanitize = context.sanitize_claim_report or sanitize_claim_probability_report
+            return response_body(sanitize(report))
+        except ClaimNotFound:
+            raise
+        except Exception as exc:
+            # The queue persists and serves exception messages in its poll API.
+            raise RuntimeError(f'Claim assessment could not be completed ({type(exc).__name__})') from exc
     return _handle
 
 

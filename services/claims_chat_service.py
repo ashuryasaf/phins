@@ -955,7 +955,7 @@ class ClaimsChatService:
             ok, cleaned = step["validate"](value, session)
             events: List[Dict[str, Any]] = []
             user_entry = self._transcript_add(
-                session, "user", self._display(step["id"], value if not ok else cleaned),
+                session, "user", self._display(step["id"], cleaned) if ok else "Invalid input withheld",
                 kind="answer", meta={"step": step["id"]})
             events.append(self._ledger_message(session, user_entry))
             if not ok:
@@ -1045,7 +1045,7 @@ class ClaimsChatService:
             events: List[Dict[str, Any]] = []
             if not ok:
                 remember_rejection(
-                    session, step_id=step_id, display=safe_display(step_id, value),
+                    session, step_id=step_id, display="Invalid input withheld",
                     reason=str(cleaned), at=_utc_now_iso(),
                 )
                 bot_entry = self._transcript_add(
@@ -1062,7 +1062,7 @@ class ClaimsChatService:
                         "application_id": session["id"],
                         "step_id": step_id,
                         "category": category_for(step_id),
-                        "display": safe_display(step_id, value),
+                        "display": "Invalid input withheld",
                         "reason": str(cleaned)[:240],
                     },
                 })
@@ -1161,7 +1161,7 @@ class ClaimsChatService:
             return response
 
     def process_review(self, application_id: str) -> Dict[str, Any]:
-        from services.chat_answer_revisions import build_review, load_books, subject_from_claim
+        from services.chat_answer_revisions import build_review, collect_review_evidence, load_books, subject_from_claim
 
         with self._lock:
             session = self._get(application_id)
@@ -1190,6 +1190,8 @@ class ClaimsChatService:
                 subject=subject_from_claim(session),
                 revisions=session.get("revisions") or [],
                 rejected_edits=session.get("rejected_edits") or [],
+                evidence=collect_review_evidence(session, "claim"),
+                filed_seal=session.get("process_seal"),
                 books=load_books(),
                 peers=peers,
                 exclude_ids=[item for item in exclude if item],
@@ -1687,18 +1689,16 @@ class ClaimsChatService:
             if isinstance(sig, dict):
                 sig.pop("id_number", None)
                 sig.pop("signature_data", None)
-            from services.chat_answer_revisions import build_seal
+            from services.chat_answer_revisions import build_seal, edit_counts
 
-            seal = build_seal(session, kind="claim")
-            session["process_seal"] = seal
             session["submission"] = {
                 "claim_id": claim_id,
                 "customer_id": session.get("customer_id"),
                 "policy_id": (session.get("facts") or {}).get("policy_id"),
                 "payload_checksum": session.get("payload_checksum"),
                 "document_sha256": session.get("document_sha256"),
-                "revision_head": seal.get("revision_head"),
-                "edit_count": seal.get("edit_count"),
+                "revision_head": session.get("revision_head"),
+                "edit_count": edit_counts(session.get("revisions") or [])["total"],
                 "submitted_at": _utc_now_iso(),
             }
             first = str((session.get("contact") or {}).get("name") or "").split(" ")[0]
@@ -1714,24 +1714,19 @@ class ClaimsChatService:
                     "claim_id": claim_id,
                     "payload_checksum": session.get("payload_checksum"),
                     "document_sha256": session.get("document_sha256"),
-                    "revision_head": seal.get("revision_head"),
-                    "edit_count": seal.get("edit_count"),
+                    "revision_head": session["submission"]["revision_head"],
+                    "edit_count": session["submission"]["edit_count"],
                 }),
                 self._ledger_message(session, message),
-                {
-                    "event_type": "claims_chat.process_sealed",
-                    "entity_type": "claims_chat",
-                    "entity_id": session["id"],
-                    "customer_id": session.get("customer_id"),
-                    "actor": "claimant",
-                    "entry_id": f"SEAL-{session['id']}",
-                    "payload": {
-                        "application_id": session["id"],
-                        "claim_id": claim_id,
-                        "seal": seal,
-                    },
-                },
             ]
+            seal = build_seal(session, kind="claim")
+            session["process_seal"] = seal
+            events.append({
+                "event_type": "claims_chat.process_sealed", "entity_type": "claims_chat",
+                "entity_id": session["id"], "customer_id": session.get("customer_id"),
+                "actor": "claimant", "entry_id": f"SEAL-{session['id']}",
+                "payload": {"application_id": session["id"], "claim_id": claim_id, "seal": seal},
+            })
             return {"ok": True, "messages": [message], "submission": session["submission"],
                     "ledger_events": events}
 

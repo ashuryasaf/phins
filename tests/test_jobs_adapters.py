@@ -9,6 +9,8 @@ memory and, for one adapter, on SQLite to prove the row round-trip.
 
 import base64
 import copy
+import hashlib
+import json
 import os
 from datetime import datetime
 from typing import Any, Dict, Iterable
@@ -201,8 +203,13 @@ def test_claims_report_idempotency_tracks_claim_content(queue):
     ctx = _context()
     register_all(queue, ctx)
     claim = ctx.claims['CLM-A3-1']
+    old_digest = hashlib.sha256(json.dumps(claim, sort_keys=True, default=str).encode()).hexdigest()
+    legacy = queue.enqueue(job_type=claims_bot_job.JOB_TYPE, subject_type='claim', subject_id=claim['id'],
+                           submitted_by='adjuster', idempotency_key=f"{old_digest}:{claims_bot_job.JOB_TYPE}:adjuster")
+    queue._update_job(legacy['id'], {'status': 'dead_letter'})
     first = claims_bot_job.enqueue_probability_report(queue, claim_id='CLM-A3-1', claim=claim,
                                                       submitted_by='adjuster')
+    assert first['id'] != legacy['id'] and first['status'] == 'pending'
     dup = claims_bot_job.enqueue_probability_report(queue, claim_id='CLM-A3-1', claim=claim,
                                                     submitted_by='adjuster')
     assert first['id'] == dup['id']

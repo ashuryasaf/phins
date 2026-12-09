@@ -66,7 +66,9 @@ def _store(table: _FakeTable, *, enabled=True, ttl=1000.0, full_resync=1000.0, *
 # --------------------------------------------------------------------------
 # RefreshCoalescer
 # --------------------------------------------------------------------------
-def test_coalescer_gates_by_ttl_and_force():
+def test_coalescer_gates_by_ttl_and_force(monkeypatch):
+    # A worker may boot before the machine's monotonic clock reaches one TTL.
+    monkeypatch.setattr(hs.time, "monotonic", lambda: 0.0)
     c = RefreshCoalescer(ttl=1000.0)
     assert c.due() is True            # never refreshed
     c.mark()

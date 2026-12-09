@@ -134,11 +134,26 @@ def test_health_reports_agent_jobs_block(async_on):
 def test_claims_report_202_then_completed_with_parity(async_on, monkeypatch):
     _seed_claim()
     _seed_session('tok-adj', 'claims_adjuster', username='adjuster-1')
+    claim_id = 'CLM-ASYNC-1'
+    portal.CLAIMS[claim_id] = {
+        **portal.CLAIMS[claim_id], 'status': 'pending', 'claimed_amount': 32000,
+        'type': 'disability', 'description': 'Follow-up care for diabetes.',
+    }
+    portal.UNDERWRITING_APPLICATIONS['UW-ASYNC'] = {
+        'id': 'UW-ASYNC', 'customer_id': 'CUST-ASYNC-1', 'policy_id': 'POL-ASYNC-1',
+        'medical_conditions': ['diabetes'], 'disability_percentage': None,
+    }
+    def source_records():
+        return json.dumps([portal.CLAIMS[claim_id], portal.UNDERWRITING_APPLICATIONS['UW-ASYNC']],
+                          sort_keys=True, default=str)
+    before = source_records()
 
     # Synchronous body for the same claim, captured with the flag off.
     monkeypatch.delenv('PHINS_AGENT_ASYNC')
-    _, sync_body = _call('POST', '/api/claims/probability-report', {'claim_id': 'CLM-ASYNC-1'},
-                         token='tok-adj')
+    status, sync_body = _call('POST', '/api/claims/probability-report', {'id': claim_id},
+                              token='tok-adj')
+    assert status == 200 and sync_body['success'], sync_body
+    assert sync_body['report']['hidden_conditions']['detected'] == 0
     monkeypatch.setenv('PHINS_AGENT_ASYNC', '1')
 
     status, body = _call('POST', '/api/claims/probability-report', {'claim_id': 'CLM-ASYNC-1'},
@@ -161,19 +176,69 @@ def test_claims_report_202_then_completed_with_parity(async_on, monkeypatch):
     assert job['result']['success'] is True
     assert job['result']['report']['claim_id'] == 'CLM-ASYNC-1'
     assert _stable(job['result']) == _stable(sync_body)
+    assert source_records() == before
 
 
 def test_claims_report_validation_still_precedes_enqueue(async_on):
     _seed_claim()
     _seed_session('tok-adj', 'claims_adjuster')
     assert _call('POST', '/api/claims/probability-report', {}, token='tok-adj')[0] == 400
+    assert _call('POST', '/api/claims/probability-report', {'id': []}, token='tok-adj')[0] == 400
     assert _call('POST', '/api/claims/probability-report', {'claim_id': 'CLM-NOPE'},
                  token='tok-adj')[0] == 404
     # A customer may only queue a report for their own claim.
     _seed_session('tok-other', 'customer', customer_id='CUST-OTHER')
     assert _call('POST', '/api/claims/probability-report', {'claim_id': 'CLM-ASYNC-1'},
                  token='tok-other')[0] == 404
+    # A conflict in the books is not proof of ownership for either customer.
+    portal.CLAIMS['CLM-ASYNC-1'] = {**portal.CLAIMS['CLM-ASYNC-1'], 'customer_id': 'CUST-OTHER'}
+    _seed_session('tok-owner', 'customer', customer_id='CUST-ASYNC-1')
+    for token in ('tok-other', 'tok-owner'):
+        assert _call('POST', '/api/claims/probability-report', {'id': 'CLM-ASYNC-1'}, token=token)[0] == 404
     assert portal.get_agent_job_queue().queue_stats() == {}
+
+
+def test_report_errors_do_not_publish_source_values(monkeypatch):
+    from services.jobs import claims_bot_job
+
+    _seed_claim()
+    _seed_session('tok-adj', 'claims_adjuster')
+    with patch.object(claims_bot_job, 'generate_probability_report', return_value=None):
+        status, response = _call('POST', '/api/claims/probability-report', {'id': 'CLM-ASYNC-1'}, token='tok-adj')
+        assert status == 503 and 'retry' in response['error']
+    with patch.object(claims_bot_job, 'generate_probability_report', side_effect=ValueError("private source value")):
+        status, response = _call('POST', '/api/claims/probability-report', {'id': 'CLM-ASYNC-1'}, token='tok-adj')
+        assert status == 500 and 'private source value' not in response['error']
+        monkeypatch.setenv('PHINS_AGENT_ASYNC', '1')
+        status, job = _call('POST', '/api/claims/probability-report', {'id': 'CLM-ASYNC-1'}, token='tok-adj')
+        assert status == 202
+        assert _drain()['failed'] == 1
+        _, polled = _call('GET', job['poll_url'], token='tok-adj')
+        assert polled['error_message'] and 'private source value' not in polled['error_message']
+
+
+def test_fresh_assessment_uses_new_underwriting_without_rewriting_claim(async_on):
+    _seed_claim()
+    cid = 'CLM-ASYNC-1'
+    _seed_session('tok-adj', 'claims_adjuster')
+    url = '/api/claims/probability-report'
+    def submit(request_id):
+        return _call('POST', url, {'id': cid, 'request_id': request_id}, token='tok-adj')
+    assert submit(['invalid'])[0] == 400
+    status, first = submit('first-review')
+    assert status == 202
+    assert _drain()['completed'] == 1
+    assert submit('first-review')[1]['job_id'] == first['job_id']
+    first_report = _call('GET', first['poll_url'], token='tok-adj')[1]['result']['report']
+    portal.UNDERWRITING_APPLICATIONS['UW-FRESH'] = {
+        'id': 'UW-FRESH', 'policy_id': 'POL-ASYNC-1', 'customer_id': 'CUST-ASYNC-1',
+        'medical_conditions': ['diabetes'],
+    }
+    status, second = submit('second-review')
+    assert status == 202 and first['job_id'] != second['job_id']
+    assert _drain()['completed'] == 1
+    second_report = _call('GET', second['poll_url'], token='tok-adj')[1]['result']['report']
+    assert first_report['component_scores']['underwriting_alignment'] != second_report['component_scores']['underwriting_alignment']
 
 
 # ── GET /api/jobs/{id}: scope ─────────────────────────────────────────────────

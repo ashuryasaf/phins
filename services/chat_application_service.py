@@ -893,8 +893,13 @@ class ChatPolicyApplicationService:
         return entry
 
     def _ledger_for_message(self, session: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]:
+        from services.chat_answer_revisions import review_turn
+
+        turn = review_turn(entry)
+        # Do not log the applicant's bearer, including the printed pause note.
         safe_meta = {k: v for k, v in (entry.get("meta") or {}).items()
-                     if k not in ("data_b64", "card_number", "cvv")}
+                     if k in ("step", "media_id", "size", "sha256", "mime_type", "edit", "policy_id",
+                              "underwriting_id", "decision", "assessment", "quote")}
         return {
             "event_type": "chat.message",
             "entity_type": "policy_application",
@@ -907,7 +912,8 @@ class ChatPolicyApplicationService:
                 "seq": entry["seq"],
                 "role": entry["role"],
                 "kind": entry["kind"],
-                "text": str(entry.get("text") or "")[:500],
+                "text": (turn.get("text") or "")[:500],
+                "text_withheld": bool(turn.get("text_withheld")),
                 "meta": safe_meta,
                 "ts": entry["ts"],
             },
@@ -1415,7 +1421,7 @@ class ChatPolicyApplicationService:
             events: List[Dict[str, Any]] = []
             user_entry = self._transcript_add(
                 session, "user",
-                self._display_value(step["id"], value),
+                self._display_value(step["id"], cleaned) if ok else "Invalid input withheld",
                 kind="answer", meta={"step": step["id"]})
             events.append(self._ledger_for_message(session, user_entry))
 
@@ -2296,7 +2302,7 @@ class ChatPolicyApplicationService:
             if not ok:
                 err_text = tr_validation(session, str(cleaned))
                 remember_rejection(
-                    session, step_id=step_id, display=safe_display(step_id, value),
+                    session, step_id=step_id, display="Invalid input withheld",
                     reason=err_text, at=_utc_now_iso(),
                 )
                 bot_entry = self._transcript_add(
@@ -2312,7 +2318,7 @@ class ChatPolicyApplicationService:
                         "application_id": session["id"],
                         "step_id": step_id,
                         "category": category_for(step_id),
-                        "display": safe_display(step_id, value),
+                        "display": "Invalid input withheld",
                         "reason": err_text[:240],
                     },
                 })
@@ -2445,7 +2451,7 @@ class ChatPolicyApplicationService:
             return response
 
     def process_review(self, application_id: str) -> Dict[str, Any]:
-        from services.chat_answer_revisions import build_review, load_books, subject_from_policy
+        from services.chat_answer_revisions import build_review, collect_review_evidence, load_books, subject_from_policy
 
         with self._lock:
             session = self._get(application_id)
@@ -2476,6 +2482,8 @@ class ChatPolicyApplicationService:
                 subject=subject_from_policy(session),
                 revisions=session.get("revisions") or [],
                 rejected_edits=session.get("rejected_edits") or [],
+                evidence=collect_review_evidence(session, "policy_application"),
+                filed_seal=session.get("process_seal"),
                 books=load_books(),
                 peers=peers,
                 exclude_ids=[item for item in exclude if item],
@@ -2982,39 +2990,23 @@ class ChatPolicyApplicationService:
                     sig["national_id_last4"] = last4
             session["answers"]["signature_data"] = None
             session["answers"].pop("id_number", None)
-            from services.chat_answer_revisions import build_seal
+            from services.chat_answer_revisions import build_seal, edit_counts
 
-            seal = build_seal(session, kind="policy_application")
-            session["process_seal"] = seal
             session["submission"] = {
                 "policy_id": policy_id,
                 "underwriting_id": underwriting_id,
                 "customer_id": customer_id,
                 "payload_checksum": checksum,
-                "revision_head": seal.get("revision_head"),
-                "edit_count": seal.get("edit_count"),
+                "revision_head": session.get("revision_head"),
+                "edit_count": edit_counts(session.get("revisions") or [])["total"],
                 "submitted_at": _utc_now_iso(),
             }
             events = [self._journey_add(
                 session, "submitted", actor="applicant",
                 meta={"policy_id": policy_id, "underwriting_id": underwriting_id,
                       "customer_id": customer_id, "payload_checksum": checksum,
-                      "revision_head": seal.get("revision_head"),
-                      "edit_count": seal.get("edit_count")})]
-            events.append({
-                "event_type": "chat.process_sealed",
-                "entity_type": "policy_application",
-                "entity_id": session["id"],
-                "customer_id": customer_id or session["contact"].get("email"),
-                "actor": "applicant",
-                "entry_id": f"SEAL-{session['id']}",
-                "payload": {
-                    "application_id": session["id"],
-                    "policy_id": policy_id,
-                    "underwriting_id": underwriting_id,
-                    "seal": seal,
-                },
-            })
+                      "revision_head": session["submission"]["revision_head"],
+                      "edit_count": session["submission"]["edit_count"]})]
             first_name = (session["contact"].get("name") or "").split(" ")[0]
             name_part = f", {first_name}" if first_name else ""
             bot_entry = self._transcript_add(
@@ -3033,6 +3025,15 @@ class ChatPolicyApplicationService:
                 kind="submitted",
                 meta={"policy_id": policy_id, "underwriting_id": underwriting_id})
             events.append(self._ledger_for_message(session, bot_entry))
+            seal = build_seal(session, kind="policy_application")
+            session["process_seal"] = seal
+            events.append({
+                "event_type": "chat.process_sealed", "entity_type": "policy_application",
+                "entity_id": session["id"], "customer_id": customer_id or session["contact"].get("email"),
+                "actor": "applicant", "entry_id": f"SEAL-{session['id']}",
+                "payload": {"application_id": session["id"], "policy_id": policy_id,
+                            "underwriting_id": underwriting_id, "seal": seal},
+            })
             return {"ok": True, "messages": [bot_entry],
                     "submission": session["submission"], "ledger_events": events}
 

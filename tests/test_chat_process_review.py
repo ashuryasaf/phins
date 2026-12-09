@@ -541,6 +541,15 @@ def test_health_billing_and_identity_edits_reach_the_staff_review():
     assert _PAN not in review_blob
     assert _NATIONAL_ID not in review_blob
     assert "cvv" not in review_blob
+    assert resume not in review_blob and _SIG_PNG not in review_blob
+    evidence = review["full"]["evidence"]
+    assert evidence["answers"]["height"] == 168
+    assert evidence["answers"]["auto_pay"] == "yes"
+    assert evidence["assessment"]["engine_version"] == session["assessment"]["engine_version"]
+    assert evidence["quote"]["annual"] == quoted["quote"]["annual"]
+    assert evidence["process"]["consent_version"] == session["answers"]["consent_version"]
+    assert any(t["kind"] == "resume_code" and t["text_withheld"] for t in evidence["transcript"])
+    assert all(t["ts"] for t in evidence["transcript"])
     intention = {row["step_id"]: row for row in review["full"]["intention"]}
     assert intention["name"]["from"] == "Nora Quill"
     assert intention["medical_conditions"]["from"] == "yes"
@@ -565,6 +574,9 @@ def test_health_billing_and_identity_edits_reach_the_staff_review():
     assert "UW-PRIOR-EMAIL" not in seal_blob
     assert _PAN not in seal_blob
     assert _NATIONAL_ID not in seal_blob
+    assert resume not in seal_blob and _SIG_PNG not in seal_blob
+    assert seal["evidence"]["transcript"][-1]["kind"] == "submitted"
+    assert seal["evidence"]["filing"]["underwriting_id"] == uw_id
 
     seal_copy = json.dumps(seal, sort_keys=True, default=str)
     revisions_copy = json.dumps(_session(app_id)["revisions"], sort_keys=True, default=str)
@@ -594,6 +606,8 @@ def test_health_billing_and_identity_edits_reach_the_staff_review():
     narrowed_blob = json.dumps(narrowed)
     assert _PAN not in narrowed_blob
     assert _NATIONAL_ID not in narrowed_blob
+    assert "Card ending" not in narrowed_blob
+    assert "card last4" not in narrowed_blob and "4444" not in report["summary_text"]
     assert json.dumps(seal, sort_keys=True, default=str) == seal_copy
     assert json.dumps(_session(app_id)["revisions"], sort_keys=True, default=str) == revisions_copy
     assert len(portal.TRANSACTION_LEDGER) == ledger_n
@@ -966,6 +980,283 @@ def test_prior_section_stays_on_the_requested_view():
     assert mixed["full"]["prior"] == []
 
 
+def test_legacy_review_uses_only_recorded_verified_same_chat_events(monkeypatch):
+    from services.chat_answer_revisions import serve_process_review
+    from services.platform_event_ledger_service import compute_entry_hash
+    from services import document_processing_service as documents
+    from web_portal import server as portal
+
+    chat_id = "CLCHAT-HISTORY"
+    seal = {"kind": "claim", "application_id": chat_id, "subject": {}, "revisions": []}
+    def event(n, event_type, **row):
+        body = {"id": f"HISTORY-{n}", "sequence_no": n, "event_type": event_type,
+                "entity_type": "claims_chat", "entity_id": chat_id, "application_id": chat_id,
+                "previous_hash": "", **row}
+        body["entry_hash"] = compute_entry_hash(body)
+        return body
+
+    good = event(2, "claims_chat.message", seq=1, role="user", kind="answer")
+    media = event(3, "claims_chat.journey", stage="media_attached", media_id="CHMEDIA-123",
+                  kind="document", sha256="d" * 64, size=34, data_b64="do-not-return")
+    other = event(4, "claims_chat.message", seq=2, role="bot", kind="text",
+                  entity_id="CLCHAT-OTHER", text="other person's text")
+    tampered = event(5, "claims_chat.message", seq=3, role="bot", kind="text", text="valid")
+    tampered["text"] = "post-hash tampering"
+    rows = [event(1, "claims_chat.process_sealed", seal=seal), good, media, other, tampered]
+    class Archive:
+        def list_documents(self, **params):
+            assert params["entity_type"] == "claims_chat" and params["entity_id"] == chat_id
+            safe = {"entity_id": chat_id, "entity_type": "claims_chat", "file_name": "invoice.txt",
+                    "id": "DOC-ARCHIVED", "sha256_checksum": "d" * 64, "file_size": 34,
+                    "mime_type": "text/plain", "extracted_text": "do-not-return"}
+            return {"items": [dict(safe, entity_id="CLCHAT-OTHER"), dict(safe, file_size=345), safe]}
+    monkeypatch.setattr(portal, "USE_DATABASE", False)
+    monkeypatch.setattr(documents, "_default_service", Archive())
+    original = json.dumps(rows, sort_keys=True)
+    _, review = serve_process_review({"ok": False}, chat_id, "claims_chat.process_sealed",
+                                      memory_entries=rows, db_entries=[])
+    record = review["full"]["evidence"]
+    assert record["transcript"] == [{"seq": 1, "role": "user", "kind": "answer"}]
+    assert record["attachments"] == [{"id": "CHMEDIA-123", "kind": "document", "sha256": "d" * 64, "size": 34,
+                                      "name": "invoice.txt", "persistent_doc_id": "DOC-ARCHIVED",
+                                      "mime_type": "text/plain", "metadata_source": "linked_document_catalog"}]
+    assert "failed verification" in record["availability"]
+    assert "answers" not in record and "claim_processing" not in record
+    assert all(v not in json.dumps(review) for v in ("other person's text", "post-hash tampering", "do-not-return"))
+    assert original == json.dumps(rows, sort_keys=True)
+
+
+def test_process_evidence_seal_withholds_modified_and_cross_linked_snapshots():
+    from services.chat_answer_revisions import build_seal, serve_process_review
+
+    session = {"id": "CLCHAT-SEAL", "status": "submitted", "answers": {"accident_narrative": "Original"},
+               "media": [{"name": "a.pdf", "storage_path": "/private", "data_b64": "not-evidence"}]}
+    good = build_seal(session, kind="claim")
+    for changed in ("evidence", "delete_digest", "wrong_chat", "integrity_flag"):
+        seal = json.loads(json.dumps(good))
+        if changed == "evidence":
+            seal["evidence"]["attachments"][0]["name"] = "not the same file"
+        elif changed == "delete_digest":
+            del seal["seal_sha256"]
+        elif changed == "wrong_chat":
+            seal = build_seal({**session, "id": "CLCHAT-OTHER"}, kind="claim")
+        else:
+            seal["integrity_ok"] = False
+        _, review = serve_process_review({"ok": False}, session["id"], "claims_chat.process_sealed",
+                                         db_entries=[{"event_type": "claims_chat.process_sealed",
+                                                      "entity_id": session["id"], "payload": {"seal": seal}}],
+                                         memory_entries=[])
+        assert review["withheld"] is True and "full" not in review and "quick" not in review
+        assert not review["ai_report"]["evidence"] and review["application_id"] == session["id"]
+
+
+def test_filed_session_uses_sealed_evidence_and_checks_the_ledger_copy():
+    from services.chat_answer_revisions import build_review, build_seal, serve_process_review
+
+    aid = "CLCHAT-FILED"
+    session = {"id": aid, "status": "submitted", "answers": {"accident_narrative": "Filed account"}}
+    seal = build_seal(session, kind="claim")
+    live = build_review(kind="claim", application_id=aid, status="submitted", revisions=[],
+                        subject={}, evidence={"answers": {"accident_narrative": "Changed cache"}},
+                        filed_seal=seal)
+    def read(anchor):
+        return serve_process_review(live, aid, "claims_chat.process_sealed", memory_entries=[{
+            "entity_id": aid, "event_type": "claims_chat.process_sealed", "seal": anchor,
+        }], db_entries=[])[1]
+    assert read(seal)["full"]["evidence"]["answers"]["accident_narrative"] == "Filed account"
+    other = build_seal({**session, "answers": {}}, kind="claim")
+    assert read(other)["withheld"] is True
+
+
+def test_review_contradictions_are_person_scoped_and_do_not_infer_missing_answers():
+    from services.chat_answer_revisions import build_review
+
+    subject = {"customer_id": "CUST-SAME", "email": "same@example.invalid",
+               "health": {"tobacco": "no", "medications": None}}
+    books = {"applications": {"UW-1": {"id": "UW-1", "tobacco": "yes", "customer_id": "CUST-OTHER",
+                                       "customer_email": subject["email"]}},
+             "claims": {"CLM-1": {"id": "CLM-1", "customer_id": "CUST-SAME",
+                                  "description": "On medication."}}}
+    def read():
+        return build_review(kind="policy_application", application_id="CHAPP-1", status="in_progress",
+                            subject=subject, books=books, revisions=[])["full"]["contradictions"]
+    assert read() == []
+    books["applications"]["UW-1"]["customer_id"] = "CUST-SAME"
+    assert [row["previous_application_id"] for row in read()] == ["UW-1"]
+
+
+def test_legacy_policy_detail_reads_verified_sql_events_without_writing(monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import Session
+
+    import database.manager as manager
+    import web_portal
+    from database.models import Document, PlatformLedgerEntry
+    from services import chat_answer_revisions as review
+    from services.platform_event_ledger_service import PlatformEventLedgerService, compute_entry_hash
+
+    engine = create_engine("sqlite://")
+    PlatformLedgerEntry.__table__.create(engine)
+    Document.__table__.create(engine)
+    monkeypatch.setattr(manager, "get_db_session", lambda **_: Session(engine))
+    monkeypatch.setattr(web_portal, "server", SimpleNamespace(USE_DATABASE=True, database_enabled=True),
+                        raising=False)
+    monkeypatch.setattr(review, "load_books", lambda: {})
+    ledger = PlatformEventLedgerService({}, use_database=True)
+    chat_id = "CHAPP-HISTORY"
+
+    def append(event_type, entity_id=chat_id, **payload):
+        return ledger.append_event(event_type=event_type, entity_type="policy_application",
+                                   entity_id=entity_id, customer_id="CUST-SHARED",
+                                   payload={"application_id": entity_id, **payload})
+
+    bot = append("chat.message", seq=1, role="bot", kind="question",
+                 text="Which city?", meta={"step": "city", "password": "META-SECRET"})
+    append("chat.message", seq=2, role="user", kind="answer", meta={"step": "city"},
+           text="my recovery phrase is sunset forest")
+    append("chat.message", seq=3, role="bot", kind="paused", text="Use PHINS-CHAT-ABCD")
+    append("chat.message", seq=4, role="bot", kind="quote", text="Your quote",
+           meta={"quote": {"monthly": 42.5, "credential": "QUOTE-SECRET"}})
+    append("journey.assessed", stage="assessed",
+           meta={"risk_category": "low", "recommendation": "approve_standard", "otp": "OTP-SECRET"})
+    conflicted = append("chat.message", seq=5, role="bot", kind="text", text="conflicted copy")
+    append("chat.message", entity_id="CHAPP-OTHER", seq=6, role="bot", kind="text", text="foreign chat")
+    append("journey.media_attached", stage="media_attached",
+           meta={"media_id": "CHMEDIA-123", "size": 20, "kind": "image", "sha256": "a" * 64})
+    revisions = []
+    review.append_revision(revisions, step_id="city", action="set", at="2026-01-01",
+                           current="Haifa", current_display="Haifa")
+    seal = append("chat.process_sealed", seal={
+        "application_id": chat_id, "kind": "policy_application", "subject": {"city": "Haifa"},
+        "revisions": revisions, "revision_head": revisions[-1]["checksum"],
+    })
+    # A good copy duplicated across stores contributes once. A disagreement
+    # about the same ID withholds it in both stores.
+    memory = [bot, {**conflicted, "text": "corrupt memory copy"}]
+    original = json.dumps(memory, sort_keys=True)
+    with manager.DatabaseManager() as db:
+        db_bot = db.platform_ledger.get_by_id(bot["id"]).to_dict()
+        db_seal = db.platform_ledger.get_by_id(seal["id"]).to_dict()
+    extra = {**db_bot, "id": "wrong-envelope-id"}
+    wrong_kind = {**bot, "id": "wrong-kind", "entity_type": "claims_chat"}
+    wrong_kind["entry_hash"] = compute_entry_hash(wrong_kind, wrong_kind["previous_hash"])
+    sql = []
+    event.listen(engine, "before_cursor_execute", lambda conn, cur, stmt, *args: sql.append(stmt))
+    try:
+        _, shown = review.serve_process_review({"ok": False}, chat_id, "chat.process_sealed",
+                                               {"sections": "evidence,revisions"}, memory_entries=memory)
+        details = shown["full"]["evidence"]
+        assert details["source"] == "verified_linked_ledger_events"
+        assert "not part of the original process seal" in details["availability"]
+        assert "failed verification" in details["availability"]
+        assert [t["seq"] for t in details["transcript"]] == [1, 2, 3, 4]
+        assert details["transcript"][0]["text"] == "Which city?"
+        assert all(t["text_withheld"] and "text" not in t for t in details["transcript"][1:3])
+        assert details["quote"] == {"monthly": 42.5}
+        assert details["assessment"] == {"risk_category": "low", "recommendation_type": "approve_standard"}
+        assert details["attachments"][0]["sha256"] == "a" * 64
+        assert not any(v in json.dumps(shown) for v in ("META-SECRET", "sunset forest", "PHINS-CHAT-",
+                                                        "QUOTE-SECRET", "OTP-SECRET", "conflicted copy", "foreign chat"))
+        for bad in (extra, wrong_kind, {**db_bot, "sequence_no": 123}, {**db_bot, "entry_hash": None},
+                    {**db_bot, "previous_hash": "different"}, {**db_bot, "payload": "{bad json"}):
+            _, partial = review.serve_process_review(
+                {"ok": False}, chat_id, "chat.process_sealed", {"sections": "evidence,revisions"},
+                memory_entries=[seal], db_entries=[bad],
+            )
+            assert "transcript" not in partial["full"]["evidence"]
+            assert partial["full"]["revisions"] == revisions
+        for bad_seal in ({**db_seal, "entity_type": "claims_chat"}, {**db_seal, "id": "wrong-header"},
+                         {**db_seal, "payload": {**db_seal["payload"], "entry_hash": None}}):
+            _, withheld = review.serve_process_review(
+                {"ok": False}, chat_id, "chat.process_sealed", {"sections": "evidence,revisions"},
+                memory_entries=[bot], db_entries=[bad_seal],
+            )
+            assert withheld["withheld"] and "full" not in withheld
+        assert original == json.dumps(memory, sort_keys=True)
+        assert sql and all(statement.lstrip().startswith("SELECT") for statement in sql)
+    finally:
+        engine.dispose()
+
+
+def test_full_review_assesses_complete_narrative_and_projects_only_safe_fields():
+    from services.chat_answer_revisions import build_seal, present_process_review, review_from_seal
+
+    narrative = "Clinical observation. " * 50 + "Follow-up requested."
+    private = "synthetic-private-value"
+    session = {
+        "id": "CLCHAT-SAFE", "status": "submitted",
+        "resume_code": private, "otp": {"code": private},
+        "answers": {"accident_narrative": narrative, "unsafe_future_field": private,
+                    "profile": {"phone": "555-0101", "password": private}},
+        "processing": {"record_html": private, "pipeline": {"risk_level": "low", "token": private}},
+        "media": [{"name": "scan-123456782.pdf", "kind": "image", "sha256": "d" * 64,
+                   "data_b64": private, "storage_path": private}],
+        "journey": [{"stage": "verified", "at": "test", "meta": {"verification_id": private}}],
+        "transcript": [
+            {"seq": 1, "kind": "paused", "role": "bot", "text": private},
+            {"seq": 2, "kind": "answer", "role": "user", "text": private, "meta": {"step": "signature"}},
+            {"seq": 3, "kind": "answer", "role": "user", "text": narrative, "meta": {"step": "accident_narrative"}},
+        ],
+    }
+    seal = build_seal(session, kind="claim")
+    shown = present_process_review(review_from_seal(seal))
+    for data in (seal, shown):
+        blob = json.dumps(data)
+        assert private not in blob and "123456782" not in blob
+        assert "unsafe_future_field" not in blob
+    assert shown["full"]["evidence"]["answers"]["accident_narrative"] == narrative
+    assert shown["ai_report"]["mode"] == "deterministic"
+    lines = shown["ai_report"]["evidence"]
+    assert any(line["value"] == narrative for line in lines)
+    assert any(line["label"] == "claim_processing · Risk Level" and line["value"] == "low" for line in lines)
+    assert shown["full"]["evidence"]["transcript"][0]["text_withheld"]
+    assert shown["full"]["evidence"]["transcript"][1]["text_withheld"]
+
+
+def test_staff_page_renders_sealed_evidence_as_text_and_honors_view(monkeypatch):
+    import shutil
+    from services.chat_answer_revisions import build_seal
+    from web_portal import server as portal
+
+    pw = pytest.importorskip("playwright.sync_api")
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    if not chrome:
+        pytest.skip("Chrome/Chromium not installed")
+    token = _login("claims_adjuster", "claims123")
+    chat_id = "CLCHAT-EVIDENCEVIEW"
+    text = "The <em>clinic</em> recorded the incident."
+    private = "private-resume-material"
+    seal = build_seal({
+        "id": chat_id, "status": "submitted", "answers": {"accident_narrative": text},
+        "transcript": [{"seq": 1, "role": "bot", "kind": "resume_code", "text": private},
+                       {"seq": 2, "role": "user", "kind": "answer", "text": text}],
+        "media": [{"name": "Clinic.pdf", "size": 768, "kind": "document", "sha256": "a" * 64}],
+    }, kind="claim")
+    monkeypatch.setitem(portal.TRANSACTION_LEDGER, "SEAL-PAGE-FIXTURE", {
+        "entity_id": chat_id, "event_type": "claims_chat.process_sealed", "seal": seal})
+    with pw.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=chrome)
+        try:
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.continue_()
+                       if route.request.url.startswith(_base() + "/") else route.abort())
+            page.add_init_script(f"localStorage.setItem('phins_token', {json.dumps(token)})")
+            page.goto(f"{_base()}/chat-process-review.html?id={chat_id}&view=full&sections=evidence")
+            panel = page.locator("#full .evidence")
+            panel.get_by_text("Transcript (2)", exact=True).click()
+            pw.expect(panel.get_by_text(text, exact=True).last).to_be_visible()
+            pw.expect(panel.get_by_text("Private text withheld", exact=True)).to_be_visible()
+            panel.get_by_text("Attachments (1)", exact=True).click()
+            pw.expect(panel.get_by_text("Clinic.pdf", exact=True)).to_be_visible()
+            assert panel.locator("em").count() == 0 and private not in page.content()
+            page.get_by_role("button", name="Quick", exact=True).click()
+            pw.expect(panel).to_have_count(0)
+        finally:
+            browser.close()
+
+
 def test_database_seal_is_read_without_writing_memory():
     from services.chat_answer_revisions import append_revision, build_seal, serve_process_review
 
@@ -1159,6 +1450,14 @@ def test_filed_claim_review_reads_the_seal_and_does_not_write():
     review_blob = json.dumps(review)
     assert _NATIONAL_ID not in review_blob
     assert "national_id_hash" not in review["quick"]["personal"]
+    assert all(secret not in review_blob for secret in (resume, evidence, _SIG_PNG, otp["verification_id"]))
+    detail = review["full"]["evidence"]
+    assert detail["answers"]["accident_narrative"].endswith("injured my wrist.")
+    assert detail["attachments"][0]["sha256"] == hashlib.sha256(b"clinic invoice dana levi wrist").hexdigest()
+    assert detail["attachments"][0]["name"] == "invoice.txt"
+    assert detail["claim_processing"]["claim_id"] == claim_id
+    assert detail["journey"][-1]["stage"] == detail["transcript"][-1]["kind"] == "submitted"
+    assert "storage_path" not in json.dumps(detail)
 
     seals = _ledger(app_id, "claims_chat.process_sealed")
     assert seals
@@ -1192,6 +1491,7 @@ def test_filed_claim_review_reads_the_seal_and_does_not_write():
     assert recovered["source"] == "ledger"
     assert recovered["quick"]["personal"]["name"] == "Dana Levi"
     assert recovered["quick"]["billing"]["claimed_amount"] == 2500
+    assert recovered["full"]["evidence"] == detail
     assert json.dumps(seal, sort_keys=True, default=str) == seal_copy
 
     seal["revisions"][-1]["checksum"] = "c" * 64
@@ -1349,7 +1649,153 @@ def test_process_review_catalog_lists_live_sealed_and_pointers():
     assert broken_row["withheld"] is True
     assert broken_row["integrity_ok"] is False
     assert broken_row["revision_head"] is None
+    assert broken_row["customer_email"] is None
+    assert broken_row["reviewable"] is False
     assert catalog["health"]["withheld"] >= 1
+    broken_seal["subject"]["customer_id"] = "TESTSIM-SUSPENDED"
+    assert not build_process_review_catalog(
+        memory_entries=[{"event_type": "chat.process_sealed", "entity_id": "CHAPP-BROKEN-SEAL",
+                         "seal": broken_seal}], db_entries=[], include_inquiries=False,
+        q="CHAPP-BROKEN-SEAL",
+    )["items"]
+
+
+def test_catalog_discovers_older_durable_seals_and_only_searches_visible_ids(monkeypatch):
+    """Scan past the old 2,000-row window without copying or repairing a seal."""
+    from datetime import datetime
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import Session
+    from database import manager
+    from database.models import PlatformLedgerEntry
+    from database.repositories.platform_ledger_repository import PlatformLedgerRepository
+    from services.chat_answer_revisions import build_process_review_catalog, serve_process_review_catalog
+    from services.platform_event_ledger_service import compute_entry_hash
+    import web_portal.server as portal
+
+    engine = create_engine("sqlite://")
+    PlatformLedgerEntry.__table__.create(engine)
+    entries = []
+    for i in range(2003):
+        chat = f"CHAPP-ARCHIVE-{i:04}"
+        seal = {"application_id": chat, "kind": "policy_application", "revisions": [],
+                "subject": {"email": f"archive{i}@example.invalid"}}
+        if i == 1:
+            seal["integrity_ok"] = False
+        row = dict(id=f"ARCHIVE-{i}", sequence_no=i + 1, event_type="chat.process_sealed",
+                   entity_id=chat, previous_hash=entries[-1]["entry_hash"] if entries else "")
+        payload = {**row, "underwriting_id": f"UW-ARCHIVE-{i}", "policy_id": f"POL-ARCHIVE-{i}", "seal": seal}
+        payload["entry_hash"] = compute_entry_hash(payload, row["previous_hash"])
+        entries.append({**row, "entry_hash": payload["entry_hash"], "payload": json.dumps(payload),
+                        "timestamp": datetime(2026, 1, 10), "created_date": datetime(2026, 1, 10)})
+    with engine.begin() as conn:
+        conn.execute(PlatformLedgerEntry.__table__.insert(), entries)
+    sql = []
+    event.listen(engine, "before_cursor_execute", lambda conn, cur, stmt, *args: sql.append(stmt))
+    with Session(engine) as session:
+        db_manager = manager.DatabaseManager
+        monkeypatch.setattr(manager, "DatabaseManager", lambda: db_manager(session=session))
+        monkeypatch.setattr(portal, "USE_DATABASE", True)
+        monkeypatch.setattr(portal, "database_enabled", True)
+        monkeypatch.setattr(portal, "UNDERWRITING_APPLICATIONS", {})
+        monkeypatch.setattr(portal, "CLAIMS", {})
+        ledger_before = dict(portal.TRANSACTION_LEDGER)
+
+        def search(q, **kwargs):
+            return build_process_review_catalog(q=q, include_inquiries=False, **kwargs)
+
+        book = search("chapp-archive-", page_size=100)
+        assert book["total"] == book["health"]["total"] == 2003
+        row, = search("pol-archive-0")["items"]
+        assert (row["application_id"], row["source"], row["linked_underwriting_id"]) == (
+            "CHAPP-ARCHIVE-0000", "database", "UW-ARCHIVE-0",
+        )
+        broken, = search("CHAPP-ARCHIVE-0001", filter_flag="withheld")["items"]
+        assert not broken["reviewable"] and not broken["linked_policy_id"]
+        assert "archive1@example.invalid" not in json.dumps(broken)
+        assert search("archive1@example.invalid")["total"] == 0
+        assert ledger_before == portal.TRANSACTION_LEDGER
+
+        def interrupted(repo, event_types):
+            yield session.get(PlatformLedgerEntry, "ARCHIVE-0")
+            raise RuntimeError("interrupted stream")
+
+        monkeypatch.setattr(PlatformLedgerRepository, "iter_by_event_types", interrupted)
+        status, error = serve_process_review_catalog({"role": "admin"}, {"inquiries": "0"})
+        assert status == 503 and "error" in error and "total" not in error
+    assert sql and all(stmt.lstrip().upper().startswith("SELECT") for stmt in sql)
+
+
+def test_catalog_filed_live_claim_and_linked_ids(monkeypatch):
+    from services.claims_chat_service import get_claims_chat_service
+
+    adjuster = _login("claims_adjuster", "claims123")
+    chat_id = "CLCHAT-CATALOG-FILED"
+    session = {"id": chat_id, "status": "submitted", "claim_id": "CLM-CATALOG-FILED",
+               "submission": {"policy_id": "POL-CATALOG-FILED"}}
+    before = json.dumps(session, sort_keys=True)
+    monkeypatch.setitem(get_claims_chat_service()._sessions, chat_id, session)
+    for q in (chat_id, "clm-catalog-filed", "pol-catalog-filed"):
+        status, result = _get(f"/api/chat-process-review/list?kind=claims&q={q}", adjuster)
+        assert status == 200, result
+        row, = result["items"]
+        assert row["application_id"] == chat_id and row["source"] == "claims_chat"
+    assert json.dumps(session, sort_keys=True) == before
+
+
+def test_catalog_browser_pages_searches_filters_and_returns_to_same_page(monkeypatch):
+    import shutil
+    from services.claims_chat_service import get_claims_chat_service
+
+    pw = pytest.importorskip("playwright.sync_api")
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    if not chrome:
+        pytest.skip("Chrome/Chromium not installed")
+    adjuster = _login("claims_adjuster", "claims123")
+    chats = {}
+    for i in range(101):
+        chat_id = f"CLCHAT-NAV{i:03}"
+        chats[chat_id] = {"id": chat_id, "status": "submitted", "claim_id": f"CLM-NAV-{i}",
+                          "submission": {"policy_id": f"POL-NAV-{i}"},
+                          "updated_at": "2026-01-10", "contact": {}, "revisions": []}
+    monkeypatch.setattr(get_claims_chat_service(), "_sessions", chats)
+    with pw.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(executable_path=chrome)
+        try:
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.continue_()
+                       if route.request.url.startswith(_base() + "/") else route.abort())
+            page.add_init_script(f"localStorage.setItem('phins_token', {json.dumps(adjuster)})")
+            page.goto(_base() + "/chat-process-review.html")
+            lookup = page.locator("#file-id")
+            lookup.fill("clchat-nav")
+            lookup.press("Enter")
+            pager = page.get_by_role("navigation", name="Process book pages")
+            pw.expect(pager).to_contain_text("Page 1 of 2")
+            pw.expect(page.locator("#catalog tbody tr")).to_have_count(100)
+            pw.expect(page.locator("#catalog-prev")).to_be_disabled()
+            pager.get_by_text("Next", exact=True).click()
+            pw.expect(pager).to_contain_text("Page 2 of 2")
+            pw.expect(page.locator("#catalog-next")).to_be_disabled()
+            pager.get_by_text("Previous", exact=True).click()
+            pw.expect(pager).to_contain_text("Page 1 of 2")
+            pager.get_by_text("Next", exact=True).click()
+            page.locator("#catalog tr", has_text="CLCHAT-NAV000").click()
+            pw.expect(page.locator("#status-line")).to_contain_text("Answer chain intact")
+            page.get_by_text("All chats", exact=True).click()
+            pw.expect(pager).to_contain_text("Page 2 of 2")
+            pw.expect(lookup).to_have_value("clchat-nav")
+            page.locator("#flag-filter").select_option("reviewable")
+            pw.expect(pager).to_contain_text("Page 1 of 2")
+            lookup.fill("pol-nav-100")
+            page.get_by_text("Search book", exact=True).click()
+            pw.expect(pager).to_contain_text("Page 1 of 1")
+            pw.expect(page.locator("#catalog tbody tr")).to_have_count(1)
+            pw.expect(page.locator("#catalog tbody tr")).to_contain_text("CLCHAT-NAV100")
+            lookup.fill("PRO-no-such-inquiry")
+            lookup.press("Enter")
+            pw.expect(page.locator("#catalog")).to_contain_text("No chats match")
+        finally:
+            browser.close()
 
 
 def test_chat_process_review_page_loads_catalog_endpoint():

@@ -361,8 +361,8 @@ def _run_claims_bot(claim_id: str) -> Dict[str, Any]:
             "advisory_only": True,
         }
     except Exception as exc:
-        logger.warning("Claims bot pipeline failed for %s: %s", claim_id, exc)
-        return {"status": "unavailable", "error": str(exc)[:200]}
+        logger.warning("Claims bot pipeline unavailable (%s)", type(exc).__name__)
+        return {"status": "unavailable"}
 
 
 def _stamp_processing_file(claim: Dict[str, Any], record_html: str, record_sha: str) -> None:

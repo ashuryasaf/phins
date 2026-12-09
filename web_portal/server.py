@@ -60869,12 +60869,22 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps({'error': 'Claims report access denied'}).encode('utf-8'))
                 return
             try:
-                data = json.loads(body)
-                claim_id = data.get('id') or data.get('claim_id')
-                
-                if not claim_id:
+                try:
+                    data = json.loads(body)
+                except (TypeError, ValueError):
+                    data = None
+                claim_id = (data.get('id') or data.get('claim_id')) if isinstance(data, dict) else None
+                if not isinstance(claim_id, str) or not claim_id.strip():
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'Claim ID is required'}).encode('utf-8'))
+                    return
+                claim_id = claim_id.strip()
+                request_id = data.get('request_id')
+                from re import fullmatch
+                if request_id is not None and (not isinstance(request_id, str)
+                                               or not fullmatch(r'[A-Za-z0-9_-]{1,64}', request_id)):
+                    self._set_json_headers(400)
+                    self.wfile.write(b'{"error":"Invalid assessment request ID"}')
                     return
                 
                 claim = CLAIMS.get(claim_id)
@@ -60888,9 +60898,8 @@ For claims or questions, please contact:
                     claim_customer_id = str(claim.get('customer_id') or '').strip()
                     claim_policy_id = str(claim.get('policy_id') or '').strip()
                     policy_customer_id = str((POLICIES.get(claim_policy_id) or {}).get('customer_id') or '').strip()
-                    if not session_customer_id or (
-                        claim_customer_id != session_customer_id and policy_customer_id != session_customer_id
-                    ):
+                    owners = {claim_customer_id, policy_customer_id} - {''}
+                    if not session_customer_id or owners != {session_customer_id}:
                         self._set_json_headers(404)
                         self.wfile.write(json.dumps({'error': f'Claim {claim_id} not found'}).encode('utf-8'))
                         return
@@ -60913,6 +60922,7 @@ For claims or questions, please contact:
                         claim_id=claim_id,
                         claim=claim,
                         submitted_by=str(report_actor),
+                        request_id=request_id,
                     )
                     self._set_json_headers(202)
                     self.wfile.write(json.dumps(queued_response(job)).encode('utf-8'))
@@ -60920,22 +60930,21 @@ For claims or questions, please contact:
 
                 report = claims_bot_job.generate_probability_report(get_agent_job_context(), claim_id)
                 if not report:
-                    self._set_json_headers(500)
-                    self.wfile.write(json.dumps({'error': 'Failed to generate probability report'}).encode('utf-8'))
+                    self._set_json_headers(503)
+                    self.wfile.write(b'{"error":"Claims Bot did not return an assessment. Refresh the claim and retry."}')
                     return
                 
                 report = sanitize_claim_probability_report(report)
+                response_body = json.dumps(claims_bot_job.response_body(report)).encode('utf-8')
                 self._set_json_headers()
-                self.wfile.write(json.dumps({
-                    'success': True,
-                    'report': report
-                }).encode('utf-8'))
+                self.wfile.write(response_body)
                 
             except Exception as e:
-                import traceback
-                traceback.print_exc()
+                # Exceptions from the database or assessment can contain raw
+                # evidence and SQL parameters. They do not belong in the client.
+                print(f"[CLAIMS API] Probability report failed ({type(e).__name__})")
                 self._set_json_headers(500)
-                self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
+                self.wfile.write(b'{"error":"Claim assessment could not be completed"}')
             return
         
         # ========== INDIVIDUAL CLAIM ACTIONS ==========

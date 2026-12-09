@@ -133,6 +133,162 @@ _INTEGRITY_ERROR = "Answer history failed its integrity check."
 _MAX_DISPLAY = 240
 _MAX_REJECTED = 50
 
+# These are staff evidence fields, not a serialization of a chat session. In
+# particular, never copy transcript meta, the OTP object, raw uploads, signed
+# HTML, account credentials, or the pre-verification customer lookup.
+_MEDIA_FIELDS = ("id", "kind", "name", "mime_type", "size", "sha256", "duration_seconds",
+                 "uploaded_at", "persistent_doc_id", "persistence_status")
+_ASSESSMENT_FIELDS = (
+    "base_risk age_risk medical_risk lifestyle_risk claims_risk overall_risk risk_category "
+    "recommendation_type premium_adjustment confidence exclusions monitoring conditions_of_approval "
+    "total_loading engine_version bmi age conditions_considered adl_level adl_level_source adl_pricing_level"
+).split()
+_QUOTE_FIELDS = (
+    "annual monthly quarterly coverage_amount coverage_years quoted_at pricing_source product_id "
+    "integrity_hash tables_version config_version savings_formula savings_rate_used savings_premium_annual "
+    "risk_premium_annual mortality_premium_annual disability_premium_annual expense_loading_annual "
+    "profit_margin_annual adl_level adl_clinical_level adl_level_source adl_legacy_corrected adl_loading "
+    "health_loading underwriting_loading disability_excluded adl_declined adl_coverage_cap eligible decline_reason "
+    "demographic_mortality_factor demographic_disability_factor smoking_status_used gender_used ethnicity_used "
+    "life_sum_used disability_sum_used adl_mortality_multiplier adl_disability_multiplier benefit_pct_used"
+).split()
+_PIPELINE_FIELDS = ("status", "fraud_probability", "authenticity_probability", "risk_level",
+                    "recommendation", "advisory_only")
+_JOURNEY_FIELDS = (
+    "channel role language step_id category mode contradiction_count edited referrer_type referrer_id "
+    "risk_category recommendation confidence adl_level engine_version monthly annual product_id "
+    "tables_version config_version pricing_source integrity_hash media_id kind size sha256 "
+    "policy_id claim_id underwriting_id decision monthly_premium premium_adjustment_pct reason"
+).split()
+_SECRET_TEXT = re.compile(
+    r"(?i)\bPHINS-(?:CHAT|CLAIM)-[A-F0-9]{6,}\b|data:[^,\s]*;base64,[A-Za-z0-9+/=\s]+"
+    r"|\bBearer\s+\S+"
+    r"|(?:\b(?:otp(?:[_ ]code)?|cvv|cvc|password|passcode|(?:access|resume)[_ ](?:token|code)|"
+    r"national[_ ]?id|id_number|passport(?: number)?)\b['\"]?(?:\s*[:=]\s*|\s+is\s+)['\"]?)[^\s,;}'\"]+"
+    r"|\b(?:otp|security code|one.time code|cvv|cvc)\s+\d{3,8}\b"
+    r"|(?<!\w)(?:\d[ -]?){12,18}\d(?!\w)"
+    r"|(?<!\w)(?:\d{9}|\d{3}-\d{2}-\d{4})(?!\w)"
+)
+
+
+def _review_text(text: str) -> str:
+    if text.lstrip().startswith(("{", "[{")):
+        return "[structured input withheld]"
+    if re.search(r"(?i)(?:recovery phrase|seed phrase|private key|api[_ ]key|(?:access[_ ])?token)"
+                 r"['\"]?(?:\s*[:=]\s*|\s+is\s+)\S|-----BEGIN [^-]*PRIVATE KEY-----", text):
+        return "[private text withheld]"
+    # Do not mistake a generated chat/file reference or an evidence hash for
+    # a free-text ID/card number. These exact shapes contain no user payload.
+    if re.fullmatch(r"(?:CHAPP|CLCHAT|POL|UW|CLM)-\d{14}-[A-F0-9]{6}|[a-f0-9]{64}", text):
+        return text
+    return _SECRET_TEXT.sub("[redacted]", text)
+
+
+def _safe_fields(source: Any, keys: Iterable[str]) -> Dict[str, Any]:
+    """Pick only declared scalar fields and scalar lists; never stringify a dict."""
+    out = {}
+    if not isinstance(source, Mapping):
+        return out
+    for key in keys:
+        value = source.get(key)
+        if isinstance(value, str):
+            out[key] = _review_text(value)
+        elif isinstance(value, (bool, float, int)):
+            out[key] = value
+        elif isinstance(value, list):
+            out[key] = [_review_text(v) if isinstance(v, str) else v for v in value
+                        if isinstance(v, (str, bool, float, int))]
+    return out
+
+
+def review_turn(entry: Mapping[str, Any]) -> Dict[str, Any]:
+    """Preserve the order and type even for turns whose text must not be shown."""
+    row = _safe_fields(entry, ("seq", "role", "kind", "ts", "at"))
+    meta = entry.get("meta") if isinstance(entry.get("meta"), Mapping) else {}
+    row.update(_safe_fields(meta, ("step",)))
+    kind, step = row.get("kind"), row.get("step")
+    text = entry.get("text")
+    private = (kind in ("resume_code", "paused", "otp_challenge")
+               or (row.get("role") == "user" and step in ("payment_card", "signature", "claimant"))
+               or (step == "prior_disclosure" and kind == "question")
+               or "resume_code" in meta)
+    if private:
+        row["text_withheld"] = True
+    elif isinstance(text, str):
+        row["text"] = _review_text(text)
+    if not private:
+        detail = _safe_fields(meta, ("media_id", "size", "sha256", "mime_type", "edit", "unchanged",
+                                     "withdrawn", "edited_at", "category", "policy_id", "claim_id",
+                                     "underwriting_id", "decision", "monthly_premium", "premium_adjustment_pct"))
+        if row.get("role") == "bot" and kind in ("assessment", "quote"):
+            detail.update(_safe_fields(meta.get(kind), _ASSESSMENT_FIELDS if kind == "assessment" else _QUOTE_FIELDS))
+        if detail:
+            row["details"] = detail
+    return row
+
+
+def collect_review_evidence(session: Mapping[str, Any], kind: str) -> Dict[str, Any]:
+    """Snapshot only what was recorded for THIS chat. No reads of linked books."""
+    answers = session.get("answers") or {}
+    steps = CLAIM_CATEGORIES if kind == "claim" else POLICY_CATEGORIES
+    current = _safe_fields(answers, (step for step in steps
+                           if step not in ("signature", "payment_card", "profile", "claimant")))
+    for step, keys in (
+        ("signature", ("name", "method", "image_sha256", "nationality", "national_id_last4")),
+        ("payment_card", ("card_last4", "cardholder_name", "expiry_month", "expiry_year")),
+        ("profile", ("name", "email", "phone", "edited")),
+        ("claimant", ("customer_id",)),
+    ):
+        if step in steps and isinstance(answers.get(step), Mapping):
+            if step == "signature":
+                # The review needs only the public pointer; do not open the vault.
+                sig = answers[step]
+                safe = {**sig, "national_id_last4": _last4(
+                    sig.get("national_id_last4") or sig.get("id_last4") or sig.get("id_number"))}
+            else:
+                safe = redact_answer(step, answers[step])
+            current[step] = _safe_fields(safe, keys)
+    record = {
+        "answers": current,
+        "process": {
+            **_safe_fields(session, ("channel", "language", "created_at", "updated_at", "verified_via",
+                           "email_verified", "phone_verified", "signature_at", "senior_underwriting_id")),
+            **_safe_fields(answers, ("consent_accepted_at", "consent_version", "prior_disclosure_at",
+                                     "disclosure_mode", "contradiction_codes")),
+            **_safe_fields(session.get("facts"), ("questionnaire_version", "payment_destination")),
+        },
+        "attachments": [_safe_fields(item, _MEDIA_FIELDS) for item in session.get("media") or []
+                        if isinstance(item, Mapping)],
+        "transcript": [review_turn(row) for row in session.get("transcript") or []
+                       if isinstance(row, Mapping)],
+        "journey": [{**_safe_fields(row, ("stage", "actor", "ts", "at")),
+                     "details": _safe_fields(row.get("meta"), _JOURNEY_FIELDS)} for row in session.get("journey") or []
+                    if isinstance(row, Mapping)],
+    }
+    if kind == "claim":
+        processing = session.get("processing") or {}
+        record["claim_processing"] = {
+            **_safe_fields(processing, ("claim_id", "notification_status", "identity_outcome", "record_sha256")),
+            **_safe_fields(session, ("payload_checksum", "document_sha256")),
+            **_safe_fields(processing.get("pipeline"), _PIPELINE_FIELDS),
+        }
+    else:
+        record["assessment"] = _safe_fields(session.get("assessment"), _ASSESSMENT_FIELDS)
+        record["quote"] = _safe_fields(session.get("quote"), _QUOTE_FIELDS)
+        components = (session.get("quote") or {}).get("components")
+        if isinstance(components, Mapping):
+            from dataclasses import fields
+            from services.pricing_kernel import PremiumComponents
+            record["quote"]["components"] = _safe_fields(components, (f.name for f in fields(PremiumComponents)))
+        record["underwriting_decision"] = _safe_fields(session.get("uw_decision"), (
+            "decision", "policy_id", "underwriting_id", "monthly_premium", "premium_adjustment_pct",
+            "reason", "decided_at"))
+    record["filing"] = _safe_fields(session.get("submission"), (
+        "policy_id", "underwriting_id", "claim_id", "submitted_at", "payload_checksum", "document_sha256"))
+    if session.get("senior_referral"):
+        record["senior_referral"] = _safe_fields(session["senior_referral"], ("underwriting_id", "queued_at"))
+    return record
+
 
 def category_for(step_id: str) -> str:
     return POLICY_CATEGORIES.get(step_id) or CLAIM_CATEGORIES.get(step_id) or "other"
@@ -194,7 +350,7 @@ def redact_answer(step_id: str, value: Any) -> Any:
     """Value safe to digest and, where noted, to show. No PAN, CVV, or full ID."""
     if step_id == "payment_card" and isinstance(value, dict):
         return {
-            "card_last4": value.get("card_last4") or _last4(value.get("card_number")),
+            "card_last4": _last4(value.get("card_last4") or value.get("card_number")),
             "cardholder_name": value.get("cardholder_name") or "",
             "expiry_month": value.get("expiry_month") or "",
             "expiry_year": value.get("expiry_year") or "",
@@ -238,8 +394,12 @@ def redact_answer(step_id: str, value: Any) -> Any:
 
 
 def safe_display(step_id: str, value: Any) -> str:
+    if step_id in ("payment_card", "signature", "profile", "claimant") and not isinstance(value, dict):
+        return "Private input withheld"
+    if step_id == "claimant":
+        return str(value.get("customer_id") or "Claimant lookup")
     if step_id == "payment_card" and isinstance(value, dict):
-        last4 = value.get("card_last4") or _last4(value.get("card_number"))
+        last4 = _last4(value.get("card_last4") or value.get("card_number"))
         return f"Card ending {last4}" if last4 else "Card on file"
     if step_id == "signature" and isinstance(value, dict):
         pointer = identity_pointer(
@@ -288,8 +448,8 @@ def append_revision(
         "category": category_for(step_id),
         "action": action,
         "at": at,
-        "previous_display": _clip(previous_display) if action != "set" else None,
-        "current_display": None if action == "withdrawn" else _clip(current_display),
+        "previous_display": _clip(_review_text(previous_display)) if action != "set" and previous_display else None,
+        "current_display": _clip(_review_text(current_display)) if action != "withdrawn" and current_display else None,
         "previous_digest": digest(redact_answer(step_id, previous)) if action != "set" else None,
         "current_digest": None if action == "withdrawn" else digest(redact_answer(step_id, current)),
         "changed": action != "set",
@@ -310,7 +470,7 @@ def verify_revisions(revisions: Sequence[Mapping[str, Any]]) -> Tuple[bool, str]
             return False, _INTEGRITY_ERROR
         if str(rev.get("checksum") or "") != digest(body):
             return False, _INTEGRITY_ERROR
-        if int(rev.get("seq") or 0) != index + 1:
+        if str(rev.get("seq")) != str(index + 1):
             return False, _INTEGRITY_ERROR
         prev = str(rev["checksum"])
     return True, ""
@@ -422,7 +582,7 @@ def remember_rejection(session: Dict[str, Any], *, step_id: str, display: str,
         "step_id": step_id,
         "label": label_for(step_id),
         "category": category_for(step_id),
-        "display": _clip(display),
+        "display": _clip(_review_text(display)),
         "reason": _clip(reason),
         "at": at,
     }
@@ -596,6 +756,8 @@ def _health_block(answers: Mapping[str, Any]) -> Dict[str, Any]:
         conditions = "none declared"
     narrative = answers.get("accident_narrative") or ""
     return {
+        "height": answers.get("height"),
+        "weight": answers.get("weight"),
         "tobacco": answers.get("tobacco"),
         "medical_conditions": answers.get("medical_conditions"),
         "main_problems": _clip(str(conditions)) if conditions else None,
@@ -620,7 +782,7 @@ def _billing_block(answers: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         "billing_frequency": answers.get("billing_frequency"),
         "auto_pay": answers.get("auto_pay"),
-        "card_last4": card.get("card_last4") or _last4(card.get("card_number")) or None,
+        "card_last4": _last4(card.get("card_last4") or card.get("card_number")) or None,
         "cardholder_name": card.get("cardholder_name") or None,
         "expiry_month": card.get("expiry_month") or None,
         "expiry_year": card.get("expiry_year") or None,
@@ -710,7 +872,8 @@ def build_seal(session: Mapping[str, Any], *, kind: str) -> Dict[str, Any]:
     ok, reason = verify_revisions(revisions)
     subject = subject_from_claim(session) if kind == "claim" else subject_from_policy(session)
     counts = edit_counts(revisions)
-    return {
+    seal = {
+        "version": 2,
         "kind": kind,
         "application_id": session.get("id"),
         "status": session.get("status"),
@@ -720,14 +883,17 @@ def build_seal(session: Mapping[str, Any], *, kind: str) -> Dict[str, Any]:
         "counts": {k: counts[k] for k in list(_CATEGORIES) + ["total", "last_edited_at"]},
         "integrity_ok": ok,
         "integrity_reason": reason,
-        "subject": subject,
+        "subject": _plain(subject),
         "revisions": revisions,
         "rejected_edits": list(session.get("rejected_edits") or []),
+        "evidence": collect_review_evidence(session, kind),
     }
+    seal["seal_sha256"] = digest(seal)
+    return seal
 
 
 def _contradictions(subject: Mapping[str, Any], applications: Mapping[str, Any],
-                    claims: Mapping[str, Any]) -> List[Dict[str, Any]]:
+                    claims: Mapping[str, Any], exclude_ids: Iterable[str]) -> List[Dict[str, Any]]:
     health = dict(subject.get("health") or {})
     answers = {
         "tobacco": health.get("tobacco"),
@@ -745,8 +911,22 @@ def _contradictions(subject: Mapping[str, Any], applications: Mapping[str, Any],
         )
     except Exception:
         return []
-    found = detect_statement_contradictions(answers, list((applications or {}).values()))
-    found.extend(detect_claim_statement_contradictions(answers, list((claims or {}).values())))
+    excluded = set(exclude_ids)
+    def same_person(records):
+        for key, row in records.items():
+            if not isinstance(row, Mapping) or key in excluded or row.get("id") in excluded:
+                continue
+            if row.get("chat_application_id") in excluded or row.get("claims_chat_id") in excluded:
+                continue
+            if subject.get("customer_id") and row.get("customer_id"):
+                if subject["customer_id"] == row["customer_id"]:
+                    yield row
+            elif subject.get("email") and _norm_email(subject["email"]) == _record_email(row):
+                yield row
+    found = detect_statement_contradictions(answers, list(same_person(applications)))
+    # Missing answers are not "no medical conditions" on a claim intake.
+    found.extend(row for row in detect_claim_statement_contradictions(answers, list(same_person(claims)))
+                 if answers.get("tobacco" if row["field"] == "smoking_status" else row["field"]))
     return found
 
 
@@ -758,11 +938,27 @@ def build_review(
     subject: Mapping[str, Any],
     revisions: Sequence[Mapping[str, Any]],
     rejected_edits: Sequence[Mapping[str, Any]] = (),
+    evidence: Optional[Mapping[str, Any]] = None,
+    filed_seal: Optional[Mapping[str, Any]] = None,
     books: Optional[Mapping[str, Any]] = None,
     peers: Sequence[Mapping[str, Any]] = (),
     exclude_ids: Iterable[str] = (),
 ) -> Dict[str, Any]:
     ok, reason = verify_revisions(revisions)
+    if ok and filed_seal is not None:
+        ok, reason, seal_head, _ = _verify_seal_integrity(filed_seal)
+        if (filed_seal.get("application_id") != application_id or filed_seal.get("kind", kind) != kind
+                or seal_head != (revisions[-1]["checksum"] if revisions else None)):
+            ok, reason = False, _INTEGRITY_ERROR
+        if ok and filed_seal.get("version") == 2:
+            # A filed chat can remain in the session cache. Its mutable answer,
+            # transcript and file dictionaries are no longer the filing record.
+            subject = filed_seal["subject"]
+            evidence = filed_seal["evidence"]
+            rejected_edits = filed_seal.get("rejected_edits") or ()
+    if not ok:
+        return {"ok": True, "kind": kind, "application_id": application_id, "status": status,
+                "integrity": {"ok": False, "reason": reason, "revision_count": len(revisions)}}
     counts = edit_counts(revisions)
     books = books or {}
     matches = match_prior(
@@ -779,7 +975,7 @@ def build_review(
     )
     trigger_set = sorted({flag for item in matches for flag in item.get("triggered_by") or []})
     contradictions = _contradictions(
-        subject, books.get("applications") or {}, books.get("claims") or {},
+        subject, books.get("applications") or {}, books.get("claims") or {}, exclude_ids,
     )
     personal = {
         "name": subject.get("name"),
@@ -815,9 +1011,13 @@ def build_review(
         },
     }
     full = {
+        "evidence": evidence if evidence is not None else {"availability": "Not captured in this seal"},
         "revisions": [dict(rev) for rev in revisions],
         "intention": intention_shifts(revisions),
-        "rejected_edits": [dict(row) for row in rejected_edits],
+        "rejected_edits": [
+            {**_safe_fields(row, ("step_id", "label", "category", "at", "reason")),
+             "display": "Invalid input withheld"} for row in rejected_edits if isinstance(row, Mapping)
+        ],
         "contradictions": contradictions,
         "prior": matches,
         "integrity": {
@@ -832,6 +1032,7 @@ def build_review(
         "kind": kind,
         "application_id": application_id,
         "status": status,
+        "_filing_digest": filed_seal.get("seal_sha256") if filed_seal else None,
         "secret": True,
         "quick": quick,
         "full": full,
@@ -841,6 +1042,11 @@ def build_review(
 
 def review_from_seal(seal: Mapping[str, Any], books: Optional[Mapping[str, Any]] = None,
                       peers: Sequence[Mapping[str, Any]] = ()) -> Dict[str, Any]:
+    ok, reason, _, count = _verify_seal_integrity(seal)
+    if not ok:
+        return {"ok": True, "application_id": seal.get("application_id"), "kind": seal.get("kind"),
+                "status": "withheld", "source": "ledger",
+                "integrity": {"ok": False, "reason": reason, "revision_count": count}}
     subject = seal.get("subject") or {}
     review = build_review(
         kind=str(seal.get("kind") or "policy_application"),
@@ -849,6 +1055,7 @@ def review_from_seal(seal: Mapping[str, Any], books: Optional[Mapping[str, Any]]
         subject=subject,
         revisions=list(seal.get("revisions") or []),
         rejected_edits=list(seal.get("rejected_edits") or []),
+        evidence=seal.get("evidence"),
         books=books,
         peers=peers,
         exclude_ids=[str(seal.get("application_id") or "")],
@@ -890,9 +1097,7 @@ def latest_seal(entries: Iterable[Mapping[str, Any]], application_id: str,
         }
         if wanted not in linked:
             continue
-        seal = payload.get("seal") if isinstance(payload.get("seal"), dict) else entry.get("seal")
-        if not isinstance(seal, dict):
-            continue
+        seal = _seal_payload(entry)
         seq = _sequence_no(entry)
         if seq is None and payload:
             seq = _sequence_no(payload)
@@ -945,10 +1150,10 @@ def load_books() -> Dict[str, Dict[str, Any]]:
 
 REVIEW_VIEWS = ("quick", "full", "both")
 QUICK_REVIEW_SECTIONS = ("identity", "health", "billing", "coverage", "edits", "prior")
-FULL_REVIEW_SECTIONS = ("intention", "revisions", "contradictions", "rejected", "prior")
+FULL_REVIEW_SECTIONS = ("evidence", "intention", "revisions", "contradictions", "rejected", "prior")
 ALL_REVIEW_SECTIONS = (
     "identity", "health", "billing", "coverage", "edits", "prior",
-    "intention", "revisions", "contradictions", "rejected", "ai",
+    "evidence", "intention", "revisions", "contradictions", "rejected", "ai",
 )
 _QUICK_FIELDS = {
     "identity": "personal",
@@ -959,6 +1164,7 @@ _QUICK_FIELDS = {
     "prior": "prior",
 }
 _FULL_FIELDS = {
+    "evidence": "evidence",
     "intention": "intention",
     "revisions": "revisions",
     "contradictions": "contradictions",
@@ -967,6 +1173,8 @@ _FULL_FIELDS = {
 }
 _HIDDEN_REVIEW_KEYS = frozenset({
     "card_number", "cvv", "id_number", "national_id", "signature_data", "data_b64",
+    "password", "passcode", "otp", "otp_code", "resume_code", "verification_id", "token",
+    "access_token", "authorization", "storage_path", "record_html", "document_html",
 })
 _NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _LONG_DIGITS = re.compile(r"\d{13,}")
@@ -1025,13 +1233,14 @@ def parse_review_controls(query: Optional[Mapping[str, Any]]) -> Tuple[Optional[
 def _plain(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {
-            str(key): _plain(item)
+            str(key): (_last4(item) or None if str(key) in ("card_last4", "national_id_last4", "id_last4")
+                       else _plain(item))
             for key, item in value.items()
-            if str(key) not in _HIDDEN_REVIEW_KEYS
+            if str(key).lower() not in _HIDDEN_REVIEW_KEYS
         }
     if isinstance(value, list):
         return [_plain(item) for item in value]
-    return value
+    return _review_text(value) if isinstance(value, str) else value
 
 
 def _project_review(review: Mapping[str, Any], sections: Sequence[str],
@@ -1100,9 +1309,7 @@ def _add_evidence(lines: List[Dict[str, str]], label: str, value: Any) -> None:
         text = str(value).strip()
     if not text:
         return
-    if len(re.sub(r"\D", "", text)) >= 13:
-        return
-    lines.append({"label": label, "value": text[:500]})
+    lines.append({"label": label, "value": _review_text(text)})
 
 
 def sealed_evidence(review: Mapping[str, Any]) -> List[Dict[str, str]]:
@@ -1150,12 +1357,49 @@ def sealed_evidence(review: Mapping[str, Any]) -> List[Dict[str, str]]:
                 lines, f"intention {label}",
                 f"from {row.get('from') or 'empty'} to {row.get('to') or 'empty'}",
             )
-    return lines[:40]
+    evidence = full.get("evidence") or {}
+    # Use the recorded output, not a fresh score. Free text and file contents
+    # are not prompts: attachment analysis cannot be inferred from an upload.
+    for group in ("answers", "assessment", "quote", "claim_processing", "underwriting_decision", "process",
+                  "filing", "senior_referral"):
+        for key, value in (evidence.get(group) or {}).items():
+            if isinstance(value, Mapping) or key.endswith(("sha256", "hash")):
+                continue
+            _add_evidence(lines, f"{group} · {label_for(key)}", value)
+    if "attachments" in evidence:
+        _add_evidence(lines, "recorded uploads", len(evidence["attachments"]))
+        for upload in evidence["attachments"]:
+            for key in ("kind", "name", "mime_type", "size", "duration_seconds", "persistence_status"):
+                _add_evidence(lines, f"attachment {key}", upload.get(key))
+    if "transcript" in evidence:
+        _add_evidence(lines, "recorded chat turns", len(evidence["transcript"]))
+        for turn in evidence["transcript"]:
+            if turn.get("text") and not turn.get("text_withheld"):
+                label = f"turn {turn.get('seq', '?')} · {turn.get('role', '')} · {turn.get('kind', '')}"
+                _add_evidence(lines, label, turn["text"])
+    for item in full.get("contradictions") or ():
+        _add_evidence(lines, f"prior contradiction · {item.get('label')}",
+                      f"{item.get('current')} versus {item.get('previous')}")
+    for item in full.get("rejected_edits") or ():
+        _add_evidence(lines, f"rejected edit · {item.get('label')}", item.get("reason"))
+    for item in full.get("revisions") or ():
+        _add_evidence(lines, f"revision {item.get('seq')} · {item.get('step_id')} · {item.get('action')}",
+                      item.get("current_display") or item.get("previous_display"))
+    if evidence.get("availability"):
+        _add_evidence(lines, "record coverage", evidence["availability"])
+    return lines
 
 
 def _deterministic_explanation(evidence: Sequence[Mapping[str, str]], ask_received: bool) -> str:
     if evidence:
-        body = " ".join(f"{item['label']}: {item['value']}." for item in evidence)
+        # The complete evidence list is available to staff and to requested
+        # narration. Keep the default note legible even for a long transcript.
+        highlights = {"kind", "status", "answer chain", "edit total", "recorded uploads",
+                      "recorded chat turns", "record coverage", "assessment · Risk Category",
+                      "claim_processing · Recommendation", "claimed amount", "main problems", "what happened"}
+        labels = {"claim_processing · Recommendation": "Recommendation at filing"}
+        body = " ".join(f"{labels.get(item['label'], item['label'])}: {item['value']}." for item in evidence
+                        if item["label"] in highlights)
     else:
         body = "No sealed facts were available for this review."
     focus = ""
@@ -1330,8 +1574,12 @@ def present_process_review(review: Mapping[str, Any], *, view: str = "both",
         return shown
     shown.update(_project_review(review, selected, integrity, view_name))
     if "ai" in selected:
+        # A scoped response must not bring hidden sections back via the note.
+        context = dict(shown)
+        if selected == ["ai"]:
+            context.update(_project_review(review, _sections_for_view(view_name), integrity, view_name))
         shown["ai_report"] = explain_sealed_review(
-            review, ask=ask, narrate=narrate, provider=provider,
+            context, ask=ask, narrate=narrate, provider=provider,
         )
     return shown
 
@@ -1376,6 +1624,196 @@ def database_seal_entries(application_id: str, event_type: str) -> List[Dict[str
         return []
 
 
+def _past_chat_events(application_id: str, kind: str) -> List[Dict[str, Any]]:
+    try:
+        from web_portal import server as portal
+        if not (portal.USE_DATABASE and portal.database_enabled):
+            return []
+        from database.manager import DatabaseManager
+        entity_type = "claims_chat" if kind == "claim" else "policy_application"
+        with DatabaseManager() as db:
+            rows = db.platform_ledger.get_by_entity(entity_type, application_id, limit=None)
+            copied = [row.to_dict() for row in rows]
+            db.rollback()
+            return copied
+    except Exception as exc:
+        logger.warning("Process review chat event read failed: %s", type(exc).__name__)
+        return []
+
+
+def _verified_chat_event(
+    row: Mapping[str, Any], app_id: str, entity_type: str,
+) -> Optional[Mapping[str, Any]]:
+    """Verify the original append_event body, not the SQL index columns."""
+    from services.platform_event_ledger_service import compute_entry_hash
+
+    event = row.get("payload", row)
+    if (not isinstance(event, Mapping) or event.get("application_id") != app_id
+            or event.get("entity_id") != app_id or event.get("entity_type") != entity_type
+            or not isinstance(event.get("entry_hash"), str) or not event["entry_hash"]
+            or type(event.get("sequence_no")) is not int or event["sequence_no"] < 1
+            or not isinstance(event.get("previous_hash"), str)):
+        return None
+    for key in ("id", "event_type", "entity_type", "entity_id", "sequence_no", "entry_hash"):
+        if row.get(key) != event.get(key):
+            return None
+    if (row.get("previous_hash") or "") != event["previous_hash"]:
+        return None
+    if (entity_type == "policy_application" and event["event_type"].startswith("journey.")
+            and event.get("stage") not in (None, event["event_type"].partition(".")[2])):
+        return None
+    try:
+        computed = compute_entry_hash(dict(event), event["previous_hash"])
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if computed != event["entry_hash"]:
+        return None
+    return event
+
+
+def _add_ledger_evidence(review: Dict[str, Any], seal: Mapping[str, Any],
+                         entries: Iterable[Mapping[str, Any]]) -> None:
+    """Augment a verified seal from actual same-chat events, never reconstruct words."""
+    app_id = review["application_id"]
+    claim = review["kind"] == "claim"
+    entity_type = "claims_chat" if claim else "policy_application"
+    message_event = "claims_chat.message" if claim else "chat.message"
+    legacy = "evidence" not in seal
+    evidence = dict(review["full"]["evidence"])
+    turns = list(evidence.get("transcript") or [])
+    journey = list(evidence.get("journey") or [])
+    media = []
+    verified = {}
+    refused = set()
+    incomplete = False
+    seen_results = {}
+    extra_turns = []
+    extra_journey = []
+    for row in entries:
+        if not isinstance(row, Mapping) or row.get("entity_id") != app_id:
+            continue
+        event_type = row.get("event_type")
+        if not isinstance(event_type, str):
+            continue
+        is_journey = event_type == "claims_chat.journey" if claim else event_type.startswith("journey.")
+        if event_type != message_event and not is_journey:
+            continue
+        if not legacy:
+            body = row.get("payload", row)
+            if (not isinstance(body, Mapping) or (body.get("kind") != "uw_decision"
+                    and body.get("stage") not in ("uw_approved", "uw_rejected"))):
+                continue
+        event_id = row.get("id")
+        if not isinstance(event_id, str) or not event_id:
+            incomplete = True
+            continue
+        event = _verified_chat_event(row, app_id, entity_type)
+        if (event is None or (event_id in verified
+                              and verified[event_id]["entry_hash"] != event["entry_hash"])):
+            # A broken or conflicting copy in either book withholds that ID,
+            # independently of which copy was encountered first.
+            refused.add(event_id)
+        else:
+            verified[event_id] = event
+    if incomplete or refused:
+        evidence["availability"] = "One or more supplementary ledger events failed verification and were withheld."
+    for event_id, event in verified.items():
+        if event_id in refused:
+            continue
+        seq = event["sequence_no"]
+        event_type = event["event_type"]
+        meta = event.get("meta") if isinstance(event.get("meta"), Mapping) else {}
+        group, result = None, None
+        if event_type == message_event:
+            turn = review_turn(event)
+            # Older policy messages may contain rejected, unvalidated input
+            # even on a known step. Claims often recorded no words at all.
+            # Some bot templates echoed the name, signature or an open reason.
+            reflected = (turn.get("kind") in ("resumed", "submitted", "uw_decision")
+                         or (turn.get("kind") in ("question", "ack", "validation_error")
+                             and turn.get("step") in (None, "email", "prior_disclosure", "signature")))
+            if event.get("text_withheld") or ("text" in turn and (
+                    turn.get("role") != "bot" or (legacy and reflected))):
+                turn.pop("text", None)
+                turn["text_withheld"] = True
+            if "at" not in turn and "ts" not in turn:
+                turn.update(_safe_fields({"at": event.get("timestamp")}, ("at",)))
+            extra_turns.append((seq, turn))
+            if turn.get("role") == "bot" and event.get("kind") in ("assessment", "quote"):
+                group = event["kind"]
+                result = meta.get(group)
+        else:
+            stage = event.get("stage") or (event_type.partition(".")[2] if not claim else None)
+            extra_journey.append((seq, _safe_fields({
+                "at": event.get("ts") or event.get("timestamp"), "stage": stage, "actor": event.get("actor")
+            }, ("at", "stage", "actor"))))
+            if legacy and stage == "media_attached":
+                source = event if claim else meta
+                media.append((seq, _safe_fields({**source, "id": source.get("media_id")},
+                                               ("id", "kind", "size", "sha256"))))
+            if not claim and stage in ("assessed", "reassessed"):
+                group, result = "assessment", {**meta, "recommendation_type": meta.get("recommendation")}
+            elif not claim and stage in ("quoted", "requoted"):
+                group, result = "quote", meta
+        if legacy and group and seq >= seen_results.get(group, -1):
+            values = _safe_fields(result, _ASSESSMENT_FIELDS if group == "assessment" else _QUOTE_FIELDS)
+            if values:
+                evidence[group] = values
+                seen_results[group] = seq
+    if extra_turns:
+        evidence["transcript"] = turns + [t for _, t in sorted(extra_turns, key=lambda x: x[0])]
+    if extra_journey:
+        evidence["journey"] = journey + [j for _, j in sorted(extra_journey, key=lambda x: x[0])]
+    if media:
+        evidence["attachments"] = [m for _, m in sorted(media, key=lambda x: x[0])]
+    if legacy and (extra_turns or extra_journey):
+        evidence["source"] = "verified_linked_ledger_events"
+        coverage = "Verified linked ledger evidence, not part of the original process seal."
+        if incomplete or refused:
+            coverage += " " + evidence["availability"]
+        evidence["availability"] = coverage + " Missing or private chat text is not reconstructed."
+    review["full"]["evidence"] = evidence
+
+
+def _legacy_upload_metadata(evidence: Dict[str, Any], app_id: str, kind: str) -> None:
+    """Resolve legacy upload events only against exact chat AND fingerprint.
+
+    Never open bytes, OCR, an identity document, or another customer's book.
+    A stored file with different bytes cannot fill in an old upload record.
+    """
+    manifest = evidence.get("attachments") or []
+    if not manifest:
+        return
+    lane = "claims_chat" if kind == "claim" else "chat_application"
+    try:
+        from web_portal import server as portal
+        if portal.USE_DATABASE and portal.database_enabled:
+            from database.manager import DatabaseManager
+            with DatabaseManager() as db:
+                docs = [r.to_dict() for r in db.documents.get_by_entity(lane, app_id)]
+                db.rollback()
+        else:
+            from services import document_processing_service as documents
+            service = documents._default_service  # no first-use directory creation on a read
+            if service is None:
+                return
+            docs = service.list_documents(entity_type=lane, entity_id=app_id,
+                                          page_size=len(manifest))["items"]
+    except Exception as exc:
+        logger.warning("Process review archive metadata read failed: %s", type(exc).__name__)
+        return
+    for item in manifest:
+        matches = [d for d in docs if d.get("entity_type") == lane and d.get("entity_id") == app_id
+                   and d.get("sha256_checksum") and d["sha256_checksum"] == item.get("sha256")
+                   and d.get("file_size") == item.get("size")]
+        if len(matches) == 1:
+            doc = matches[0]
+            item.update(_safe_fields({"name": doc.get("original_file_name") or doc.get("file_name"),
+                                      "persistent_doc_id": doc.get("id"), "mime_type": doc.get("mime_type"),
+                                      "metadata_source": "linked_document_catalog"},
+                                     ("name", "persistent_doc_id", "mime_type", "metadata_source")))
+
+
 def serve_process_review(session_review: Mapping[str, Any], application_id: str,
                          event_type: str, query: Optional[Mapping[str, Any]] = None, *,
                          provider: Any = None,
@@ -1392,9 +1830,9 @@ def serve_process_review(session_review: Mapping[str, Any], application_id: str,
     if error:
         return 400, error
     assert controls is not None
-    if session_review.get("ok"):
-        review: Mapping[str, Any] = session_review
-    else:
+    review = dict(session_review)
+    session_digest = review.pop("_filing_digest", None)
+    if not session_review.get("ok") or session_review.get("status") == "submitted":
         memory = list(memory_entries) if memory_entries is not None else memory_ledger_entries()
         seal = latest_seal(memory, application_id, event_type)
         if seal is None:
@@ -1402,11 +1840,26 @@ def serve_process_review(session_review: Mapping[str, Any], application_id: str,
                 application_id, event_type,
             )
             seal = latest_seal(rows, application_id, event_type)
-        if seal is None:
+        if seal is None and not session_review.get("ok"):
             return int(session_review.get("status_code") or 404), {
                 "error": session_review.get("error") or "Application not found",
             }
-        review = review_from_seal(seal, load_books())
+        if seal is not None:
+            kind = "claim" if event_type == "claims_chat.process_sealed" else "policy_application"
+            if (seal.get("application_id") != application_id or seal.get("kind", kind) != kind
+                    or (session_digest and seal.get("seal_sha256") != session_digest)):
+                review = {"application_id": application_id, "kind": kind, "source": "ledger",
+                          "status": "withheld", "integrity": {"ok": False, "reason": _INTEGRITY_ERROR}}
+            else:
+                archived = not session_review.get("ok")
+                if archived or not _verify_seal_integrity(seal)[0]:
+                    review = review_from_seal(seal if "kind" in seal else {**seal, "kind": kind}, load_books())
+                if review["integrity"]["ok"] and ((archived and "evidence" not in seal)
+                                                   or ("evidence" in seal and kind == "policy_application")):
+                    database_events = db_entries if db_entries is not None else _past_chat_events(application_id, kind)
+                    _add_ledger_evidence(review, seal, [*memory, *database_events])
+                    if "evidence" not in seal:
+                        _legacy_upload_metadata(review["full"]["evidence"], application_id, kind)
     shown = present_process_review(
         review,
         view=controls["view"],
@@ -1425,7 +1878,10 @@ def serve_process_review(session_review: Mapping[str, Any], application_id: str,
 PROCESS_SEAL_EVENT_TYPES = ("chat.process_sealed", "claims_chat.process_sealed")
 _CATALOG_PAGE_DEFAULT = 50
 _CATALOG_PAGE_MAX = 200
-_DB_SEAL_SCAN_LIMIT = 2000
+
+
+class _CatalogUnavailable(RuntimeError):
+    pass
 
 
 def _is_suspended(customer_id: Any) -> bool:
@@ -1444,10 +1900,40 @@ def _is_suspended(customer_id: Any) -> bool:
     return False
 
 
-def _seal_payload(entry: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+def _seal_payload(entry: Mapping[str, Any]) -> Dict[str, Any]:
     payload = entry.get("payload") if isinstance(entry.get("payload"), Mapping) else {}
     seal = payload.get("seal") if isinstance(payload.get("seal"), dict) else entry.get("seal")
-    return seal if isinstance(seal, dict) else None
+    app_id = entry.get("entity_id") or entry.get("application_id") or payload.get("application_id")
+    kind = "claim" if entry.get("event_type") == "claims_chat.process_sealed" else "policy_application"
+    invalid = {"application_id": app_id, "kind": kind, "integrity_ok": False}
+    entity_type = "claims_chat" if kind == "claim" else "policy_application"
+    if any(row.get("entity_type") and row["entity_type"] != entity_type for row in (entry, payload)):
+        return invalid
+    if not isinstance(seal, dict) or any(
+        linked and linked != app_id for linked in (
+            payload.get("entity_id"), entry.get("application_id"), payload.get("application_id"),
+            seal.get("application_id"),
+        )
+    ):
+        return invalid
+    # Current DB payloads contain the entire original hash input. Historical
+    # DB rows with only the event-specific payload cannot replay that hash; the
+    # seal's own revision chain (and v2 digest, when present) still must verify.
+    canonical_db = any(key in payload for key in ("id", "entry_hash", "sequence_no", "previous_hash"))
+    if canonical_db and (not entry.get("entry_hash") or not payload.get("id") or any(
+        payload.get(key) != entry.get(key) for key in ("id", "sequence_no", "event_type", "entry_hash")
+    ) or (payload.get("previous_hash") or "") != (entry.get("previous_hash") or "")):
+        return invalid
+    if entry.get("entry_hash") and (canonical_db or not isinstance(entry.get("payload"), Mapping)):
+        from services.platform_event_ledger_service import compute_entry_hash
+        event = payload if canonical_db else entry
+        try:
+            computed = compute_entry_hash(dict(event), event.get("previous_hash") or "")
+        except (TypeError, ValueError, RecursionError):
+            return invalid
+        if computed != entry["entry_hash"]:
+            return invalid
+    return seal
 
 
 def _entry_application_id(entry: Mapping[str, Any], seal: Mapping[str, Any]) -> str:
@@ -1464,38 +1950,35 @@ def _entry_application_id(entry: Mapping[str, Any], seal: Mapping[str, Any]) -> 
     return ""
 
 
-def database_process_seal_entries(limit: int = _DB_SEAL_SCAN_LIMIT) -> List[Dict[str, Any]]:
-    """All recent process-seal ledger rows. Does not copy them into memory."""
+def database_process_seal_entries() -> Iterable[Dict[str, Any]]:
+    """Stream process seals without hydrating the memory ledger or limiting the roster."""
     try:
         try:
             from web_portal import server as portal
         except ImportError:
             import server as portal  # type: ignore
     except Exception:
-        return []
+        return
     if not (getattr(portal, "USE_DATABASE", False) and getattr(portal, "database_enabled", False)):
-        return []
+        return
     try:
         from database.manager import DatabaseManager
 
         with DatabaseManager() as db:
-            rows = db.platform_ledger.get_by_event_types(
-                list(PROCESS_SEAL_EVENT_TYPES), limit=limit,
-            )
-            copied = [row.to_dict() for row in rows or [] if row is not None]
+            for row in db.platform_ledger.iter_by_event_types(list(PROCESS_SEAL_EVENT_TYPES)):
+                yield row.to_dict()
             db.rollback()
-            return copied
     except Exception as exc:
         logger.warning("Process review seal catalog DB scan failed: %s", type(exc).__name__)
-        return []
+        raise _CatalogUnavailable("Could not read the process seal catalog") from exc
 
 
-def _latest_seals_by_id(
-    entries: Sequence[Mapping[str, Any]], *, source: str,
+def _latest_seal_summaries(
+    entries: Iterable[Mapping[str, Any]], *, source: str,
 ) -> Dict[str, Dict[str, Any]]:
-    """One newest seal per application id. Entries are not modified."""
+    """Keep only the newest summary per chat, not every seal's full answer history."""
     found: Dict[str, Dict[str, Any]] = {}
-    for pos, entry in enumerate(entries or []):
+    for entry in entries:
         if not isinstance(entry, Mapping):
             continue
         event_type = str(entry.get("event_type") or entry.get("type") or "")
@@ -1517,43 +2000,49 @@ def _latest_seals_by_id(
             or seal.get("sealed_at")
             or ""
         )
-        prior = found.get(app_id)
-        if prior is None:
-            newer = True
-        else:
-            prior_seq = prior.get("_seq")
-            if seq is None and prior_seq is None:
-                newer = pos >= int(prior.get("_pos") or -1)
-            elif seq is None:
-                newer = False
-            elif prior_seq is None or seq > prior_seq:
-                newer = True
-            elif seq == prior_seq:
-                newer = pos >= int(prior.get("_pos") or -1)
-            else:
-                newer = False
-        if not newer:
+        # Higher sequence wins. For equal (or missing) sequences the last
+        # matching entry wins, the same tie-break used by detail lookup.
+        prior_seq = found.get(app_id, {}).get("_seq")
+        if prior_seq is not None and (seq is None or seq < prior_seq):
             continue
-        found[app_id] = {
+        row = _summary_from_seal({
             "application_id": app_id,
             "seal": seal,
             "event_type": event_type,
             "source": source,
             "timestamp": stamp,
-            "_seq": seq,
-            "_pos": pos,
-        }
+        })
+        for field in ("policy_id", "underwriting_id", "claim_id"):
+            row["linked_" + field] = payload.get(field) or entry.get(field)
+        subject = seal.get("subject")
+        # A broken row may not expose its subject, even to the search filter.
+        # Keep only the exclusion decision for the later cross-book merge.
+        row["_suspended"] = (
+            _is_suspended(entry.get("customer_id") or payload.get("customer_id"))
+            or isinstance(subject, Mapping) and _is_suspended(subject.get("customer_id"))
+        )
+        row["_seq"] = seq
+        found[app_id] = row
     return found
 
 
 def _verify_seal_integrity(seal: Mapping[str, Any]) -> Tuple[bool, str, Optional[str], int]:
-    revisions = list(seal.get("revisions") or [])
+    revisions = seal.get("revisions") or []
+    if not isinstance(revisions, (list, tuple)):
+        return False, _INTEGRITY_ERROR, None, 0
     ok, reason = verify_revisions(revisions)
+    head = revisions[-1].get("checksum") if ok and revisions else None
+    if ("revision_head" in seal and head != seal["revision_head"]
+            or "revision_count" in seal and len(revisions) != seal["revision_count"]):
+        ok, reason = False, _INTEGRITY_ERROR
+    if any(key in seal for key in ("version", "evidence", "seal_sha256")):
+        if (seal.get("version") != 2 or not isinstance(seal.get("evidence"), Mapping)
+                or seal.get("seal_sha256") != digest({k: v for k, v in seal.items() if k != "seal_sha256"})):
+            ok, reason = False, _INTEGRITY_ERROR
     # Prefer live verification over a stale integrity_ok flag; never repair.
     if seal.get("integrity_ok") is False and ok:
         ok = False
-        reason = str(seal.get("integrity_reason") or reason or _INTEGRITY_ERROR)
-    head = revisions[-1]["checksum"] if revisions else seal.get("revision_head")
+        reason = _INTEGRITY_ERROR
     return ok, reason, head if isinstance(head, str) else None, len(revisions)
 
 
@@ -1594,7 +2083,7 @@ def _summary_from_seal(bundle: Mapping[str, Any]) -> Dict[str, Any]:
     event_type = str(bundle.get("event_type") or "")
     kind = "claim" if event_type == "claims_chat.process_sealed" or seal.get("kind") == "claim" else "policy_application"
     ok, reason, head, revision_count = _verify_seal_integrity(seal)
-    subject = seal.get("subject") if isinstance(seal.get("subject"), Mapping) else {}
+    subject = seal.get("subject") if ok and isinstance(seal.get("subject"), Mapping) else {}
     counts = seal.get("counts") if isinstance(seal.get("counts"), Mapping) else {}
     flags = []
     if not ok:
@@ -1609,7 +2098,7 @@ def _summary_from_seal(bundle: Mapping[str, Any]) -> Dict[str, Any]:
         integrity_ok=ok,
         withheld=not ok,
         revision_count=revision_count,
-        edit_count=int(seal.get("edit_count") or counts.get("total") or 0),
+        edit_count=int(seal.get("edit_count") or counts.get("total") or 0) if ok else 0,
         revision_head=None if not ok else head,
         customer_id=subject.get("customer_id"),
         customer_name=subject.get("name"),
@@ -1626,17 +2115,9 @@ def _summary_from_seal(bundle: Mapping[str, Any]) -> Dict[str, Any]:
 def _summary_from_live(session_row: Mapping[str, Any], *, kind: str,
                        source: str) -> Dict[str, Any]:
     app_id = str(session_row.get("application_id") or session_row.get("id") or "")
-    revisions = list(session_row.get("revisions") or [])
-    if revisions:
-        ok, reason = verify_revisions(revisions)
-        head = revisions[-1].get("checksum")
-        revision_count = len(revisions)
-        edit_count = edit_counts(revisions).get("total") or 0
-    else:
-        ok, reason = True, ""
-        head = session_row.get("revision_head")
-        revision_count = 0
-        edit_count = 0
+    chain = {key: session_row[key] for key in ("revisions", "revision_head") if key in session_row}
+    ok, reason, head, revision_count = _verify_seal_integrity(chain)
+    edit_count = edit_counts(chain.get("revisions") or [])["total"] if ok else 0
     flags = ["live_session"]
     if not ok:
         flags.append("withheld")
@@ -1658,10 +2139,11 @@ def _summary_from_live(session_row: Mapping[str, Any], *, kind: str,
         customer_id=session_row.get("customer_id"),
         customer_name=session_row.get("customer_name") or (session_row.get("contact") or {}).get("name"),
         customer_email=session_row.get("customer_email") or (session_row.get("contact") or {}).get("email"),
-        linked_underwriting_id=session_row.get("senior_underwriting_id") or (
+        linked_underwriting_id=(session_row.get("senior_referral") or {}).get("underwriting_id") or (
             (session_row.get("submission") or {}).get("underwriting_id")
         ),
-        linked_policy_id=(session_row.get("submission") or {}).get("policy_id") or session_row.get("policy_id"),
+        linked_policy_id=((session_row.get("submission") or {}).get("policy_id")
+                          or session_row.get("policy_id") or (session_row.get("facts") or {}).get("policy_id")),
         linked_claim_id=session_row.get("claim_id") or (session_row.get("submission") or {}).get("claim_id"),
         created_at=session_row.get("created_at") or session_row.get("created_date"),
         updated_at=session_row.get("updated_at") or session_row.get("created_at") or session_row.get("created_date"),
@@ -1671,16 +2153,17 @@ def _summary_from_live(session_row: Mapping[str, Any], *, kind: str,
     )
 
 
-def _attach_book_links(row: Dict[str, Any], books: Mapping[str, Any]) -> None:
-    app_id = str(row.get("application_id") or "")
-    if not app_id:
-        return
+def _attach_book_links(rows: Mapping[str, Dict[str, Any]], books: Mapping[str, Any]) -> None:
+    """Join the catalog against each pointer book once, before filtering and paging."""
     applications = books.get("applications") or {}
     claims = books.get("claims") or {}
     for uw_id, app in list(applications.items()):
         if not isinstance(app, dict):
             continue
-        if str(app.get("chat_application_id") or "") != app_id and str(uw_id) != app_id:
+        row = rows.get(str(app.get("chat_application_id") or "")) or rows.get(str(uw_id))
+        if row and _is_suspended(app.get("customer_id")):
+            row["_suspended"] = True
+        if not row or row.get("has_report") or row.get("withheld"):
             continue
         row["linked_underwriting_id"] = row.get("linked_underwriting_id") or uw_id
         row["linked_policy_id"] = row.get("linked_policy_id") or app.get("policy_id")
@@ -1692,16 +2175,18 @@ def _attach_book_links(row: Dict[str, Any], books: Mapping[str, Any]) -> None:
             row["customer_email"] = app.get("customer_email")
         if not row.get("customer_id"):
             row["customer_id"] = app.get("customer_id")
-        break
     for claim_id, claim in list(claims.items()):
         if not isinstance(claim, dict):
             continue
-        if str(claim.get("claims_chat_id") or "") != app_id:
+        row = rows.get(str(claim.get("claims_chat_id") or ""))
+        if row and _is_suspended(claim.get("customer_id")):
+            row["_suspended"] = True
+        if not row or row.get("withheld"):
             continue
         row["linked_claim_id"] = row.get("linked_claim_id") or claim_id
+        row["linked_policy_id"] = row.get("linked_policy_id") or claim.get("policy_id")
         if not row.get("customer_id"):
             row["customer_id"] = claim.get("customer_id")
-        break
 
 
 def _pointer_rows(books: Mapping[str, Any], known: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -1882,103 +2367,69 @@ def build_process_review_catalog(
     """
     page = max(1, int(page or 1))
     page_size = max(1, min(int(page_size or _CATALOG_PAGE_DEFAULT), _CATALOG_PAGE_MAX))
-    books = load_books()
+    # The catalog needs just the two pointer books. DatabaseDict.items()
+    # snapshots the book in bulk; dict(store) would re-read every id.
+    try:
+        from web_portal import server as portal
+    except ImportError:
+        import server as portal  # type: ignore
+    books = {
+        "applications": dict(portal.UNDERWRITING_APPLICATIONS.items()),
+        "claims": dict(portal.CLAIMS.items()),
+    }
     merged: Dict[str, Dict[str, Any]] = {}
 
-    # 1) Live apply + claims sessions
-    try:
-        from services.chat_application_service import get_chat_application_service
-        funnel = get_chat_application_service().funnel_snapshot()
-        for item in funnel.get("sessions") or []:
-            if not isinstance(item, dict):
-                continue
-            if _is_suspended(item.get("customer_id")):
-                continue
-            app_id = str(item.get("application_id") or "")
-            if not app_id:
-                continue
-            # Need revisions for integrity — pull from live session when present.
-            live = dict(item)
-            try:
-                session = get_chat_application_service()._sessions.get(app_id)
-                if isinstance(session, dict):
-                    live["revisions"] = session.get("revisions") or []
-                    live["contact"] = session.get("contact") or {}
-                    live["submission"] = session.get("submission") or {}
-                    live["revision_head"] = session.get("revision_head")
-            except Exception:
-                pass
-            row = _summary_from_live(live, kind="policy_application", source="session")
-            _attach_book_links(row, books)
-            merged[app_id] = row
-    except Exception as exc:
-        logger.warning("Process review apply catalog failed: %s", type(exc).__name__)
-
-    try:
-        from services.claims_chat_service import get_claims_chat_service
-        for item in get_claims_chat_service().intake_catalog():
-            if not isinstance(item, dict):
-                continue
-            if _is_suspended(item.get("customer_id")):
-                continue
-            app_id = str(item.get("application_id") or "")
-            if not app_id or app_id in merged:
-                continue
-            live = dict(item)
-            try:
-                session = get_claims_chat_service()._sessions.get(app_id)
-                if isinstance(session, dict):
-                    live["revisions"] = session.get("revisions") or []
-                    live["contact"] = session.get("contact") or {}
-                    live["submission"] = session.get("submission") or {}
-                    live["revision_head"] = session.get("revision_head")
-                    live["claim_id"] = session.get("claim_id") or live.get("claim_id")
-            except Exception:
-                pass
-            row = _summary_from_live(live, kind="claim", source="claims_chat")
-            _attach_book_links(row, books)
-            merged[app_id] = row
-    except Exception as exc:
-        logger.warning("Process review claims catalog failed: %s", type(exc).__name__)
+    # 1) Read only list fields under the session lock. Intake catalogs omit
+    # filed chats by design; the review roster includes them.
+    from services.chat_application_service import get_chat_application_service
+    from services.claims_chat_service import get_claims_chat_service
+    for service, live_kind, source in (
+        (get_chat_application_service(), "policy_application", "session"),
+        (get_claims_chat_service(), "claim", "claims_chat"),
+    ):
+        with service._lock:
+            for session in service._sessions.values():
+                row = _summary_from_live(session, kind=live_kind, source=source)
+                if row["application_id"]:
+                    merged.setdefault(row["application_id"], row)
 
     # 2) Seals from memory ledger, then database (DB fills gaps only)
     memory = list(memory_entries) if memory_entries is not None else memory_ledger_entries()
-    seal_map = _latest_seals_by_id(memory, source="ledger")
-    db_rows = list(db_entries) if db_entries is not None else database_process_seal_entries()
-    for app_id, bundle in _latest_seals_by_id(db_rows, source="database").items():
-        seal_map.setdefault(app_id, bundle)
+    seal_map = _latest_seal_summaries(memory, source="ledger")
+    db_rows = db_entries if db_entries is not None else database_process_seal_entries()
+    for app_id, summary in _latest_seal_summaries(db_rows, source="database").items():
+        seal_map.setdefault(app_id, summary)
 
-    for app_id, bundle in seal_map.items():
+    for app_id, summary in seal_map.items():
         if app_id in merged:
             # Enrich live row with seal metadata; do not drop the live view.
             live = merged[app_id]
             live["sealed"] = True
-            summary = _summary_from_seal(bundle)
-            if summary.get("withheld"):
-                live["withheld"] = True
-                live["integrity_ok"] = False
-                live["flags"] = sorted(set((live.get("flags") or []) + ["withheld"]))
-                live["integrity_reason"] = summary.get("integrity_reason")
-                live["revision_head"] = None
-            else:
-                live["integrity_ok"] = True if live.get("integrity_ok") is not False else False
-            live["source"] = live.get("source") or summary.get("source")
-            _attach_book_links(live, books)
-            continue
-        if _is_suspended((bundle.get("seal") or {}).get("subject", {}).get("customer_id")
-                         if isinstance((bundle.get("seal") or {}).get("subject"), Mapping) else None):
-            continue
-        row = _summary_from_seal(bundle)
-        if _is_suspended(row.get("customer_id")):
-            continue
-        _attach_book_links(row, books)
-        merged[app_id] = row
+            live["withheld"] |= summary["withheld"]
+            live["_suspended"] = summary["_suspended"]
+            for field in ("linked_policy_id", "linked_underwriting_id", "linked_claim_id", "customer_id"):
+                live[field] = live[field] or summary[field]
+        else:
+            merged[app_id] = summary
+    _attach_book_links(merged, books)
 
     # 3) Pointers without seal/session
     for row in _pointer_rows(books, merged):
         merged[str(row["application_id"])] = row
 
-    items = list(merged.values())
+    items = []
+    for row in merged.values():
+        if row.get("_suspended") or _is_suspended(row.get("customer_id")):
+            continue
+        if row.get("withheld"):
+            # Keep the trace and the warning, not personal or linked-record
+            # metadata (including indirect matches through the search filter).
+            row = _row_base(
+                application_id=row["application_id"], kind=row["kind"], source=row["source"],
+                sealed=row["sealed"], status="withheld", withheld=True, integrity_ok=False,
+                integrity_reason=_INTEGRITY_ERROR, flags=["withheld"], updated_at=row["updated_at"],
+            )
+        items.append(row)
     if include_inquiries:
         items.extend(_inquiry_rows())
 
@@ -2020,6 +2471,7 @@ def build_process_review_catalog(
                 str(item.get("customer_name") or ""),
                 str(item.get("customer_email") or ""),
                 str(item.get("customer_id") or ""),
+                str(item.get("linked_policy_id") or ""),
                 str(item.get("linked_underwriting_id") or ""),
                 str(item.get("linked_claim_id") or ""),
                 str(item.get("status") or ""),
@@ -2030,7 +2482,8 @@ def build_process_review_catalog(
 
     filtered = [item for item in items if _match(item)]
     filtered.sort(
-        key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""),
+        key=lambda item: (str(item.get("updated_at") or item.get("created_at") or ""),
+                          str(item.get("application_id") or "")),
         reverse=True,
     )
     total = len(filtered)
@@ -2094,14 +2547,17 @@ def serve_process_review_catalog(session: Optional[Mapping[str, Any]],
     except (TypeError, ValueError):
         return 400, {"error": "page_size must be an integer"}
     include_inquiries = str(_qp("inquiries", "1") or "1").lower() not in ("0", "false", "no")
-    catalog = build_process_review_catalog(
-        page=page,
-        page_size=page_size,
-        kind=_qp("kind"),
-        q=_qp("q"),
-        filter_flag=_qp("filter"),
-        include_inquiries=include_inquiries,
-    )
+    try:
+        catalog = build_process_review_catalog(
+            page=page,
+            page_size=page_size,
+            kind=_qp("kind"),
+            q=_qp("q"),
+            filter_flag=_qp("filter"),
+            include_inquiries=include_inquiries,
+        )
+    except _CatalogUnavailable as exc:
+        return 503, {"error": str(exc)}
     catalog["viewer_role"] = role
     catalog["secret"] = True
     return 200, catalog

@@ -83,7 +83,7 @@ class RefreshCoalescer:
 
     def __init__(self, ttl: Optional[float] = None):
         self._ttl = DEFAULT_TTL if ttl is None else float(ttl)
-        self._last = 0.0
+        self._last: Optional[float] = None
         self._lock = threading.Lock()
 
     @property
@@ -92,13 +92,13 @@ class RefreshCoalescer:
 
     @property
     def last_refresh(self) -> float:
-        return self._last
+        return self._last if self._last is not None else 0.0
 
     def due(self, force: bool = False) -> bool:
         if force:
             return True
         with self._lock:
-            return (time.monotonic() - self._last) >= self._ttl
+            return self._last is None or (time.monotonic() - self._last) >= self._ttl
 
     def mark(self) -> None:
         with self._lock:
@@ -106,7 +106,7 @@ class RefreshCoalescer:
 
     def reset(self) -> None:
         with self._lock:
-            self._last = 0.0
+            self._last = None
 
 
 # --------------------------------------------------------------------------

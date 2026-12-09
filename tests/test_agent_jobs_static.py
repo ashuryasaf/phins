@@ -25,21 +25,21 @@ MIGRATED_ROUTES = (
 )
 
 
-def _pages_calling(route: str):
-    for page in STATIC.glob("*.html"):
-        if f"fetch('{route}'" in page.read_text(encoding="utf-8"):
-            yield page
-
-
 def test_every_dashboard_caller_of_a_migrated_route_awaits_the_job():
+    pages = {p: p.read_text(encoding="utf-8") for p in STATIC.glob("*.html")}
+    sources = {**pages, **{p: p.read_text(encoding="utf-8") for p in STATIC.glob("*.js")}}
     seen = 0
     for route in MIGRATED_ROUTES:
-        for page in _pages_calling(route):
-            html = page.read_text(encoding="utf-8")
-            assert '<script src="/agent-jobs.js"></script>' in html, page.name
-            bare = re.findall(rf"(?<!phinsAwaitJob\()await fetch\('{re.escape(route)}'", html)
-            assert not bare, f"{page.name}: fetch('{route}') not wrapped in phinsAwaitJob"
-            seen += html.count(f"phinsAwaitJob(await fetch('{route}'")
+        for path, code in sources.items():
+            if f"fetch('{route}'" not in code:
+                continue
+            owners = [path] if path in pages else [p for p, html in pages.items() if f'src="/{path.name}"' in html]
+            assert owners, path.name
+            for page in owners:
+                assert '<script src="/agent-jobs.js"></script>' in pages[page], page.name
+            bare = re.findall(rf"(?<!phinsAwaitJob\()await fetch\('{re.escape(route)}'", code)
+            assert not bare, f"{path.name}: fetch('{route}') not wrapped in phinsAwaitJob"
+            seen += code.count(f"phinsAwaitJob(await fetch('{route}'")
     # claims x2 (admin, adjuster), analyze x2, generate x2, mislaka x1
     assert seen == 7
 

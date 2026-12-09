@@ -656,6 +656,188 @@ def _claims_fixture():
 
 
 class TestClaimsBotEvidence:
+    @pytest.mark.parametrize("conditions", [
+        ["diabetes"], [{"condition": "diabetes"}], '["diabetes"]',
+    ])
+    def test_pending_disability_report_reads_legacy_fields_without_rewriting(self, conditions, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"].update(type="disability", description="Follow-up for diabetes.",
+                               status="pending", claimed_amount=32000, files=None, files_count=None)
+        underwriting = {"UW-1": {"customer_id": "CUST-1", "policy_id": "POL-1",
+                                 "medical_conditions": conditions, "disability_percentage": None, "bmi": "22.5"}}
+        before = copy.deepcopy((customers, policies, claims, underwriting))
+        report = ClaimsBotService(customers, policies, claims, underwriting).generate_probability_report("CLM-1")
+        assert not report.hidden_conditions_detected
+        assert report.underwriting_alignment_score == pytest.approx(0.9)  # diabetes was disclosed
+        assert any("32,000.00" in finding for finding in report.key_findings)
+        assert before == (customers, policies, claims, underwriting)
+
+    @pytest.mark.parametrize("conditions", [None, "bad legacy data", {"unexpected": True}, ["unknown"],
+                                           ["diabetes", {"unrecognized": "heart surgery"}]])
+    def test_unreadable_declaration_is_not_evidence_of_nondisclosure(self, conditions, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"]["description"] = "Heart surgery."
+        row = {"customer_id": "CUST-1", "policy_id": "POL-1", "medical_conditions": conditions}
+        report = ClaimsBotService(customers, policies, claims, {"UW": row}).generate_probability_report("CLM-1")
+        assert not report.hidden_conditions_detected
+        assert report.hidden_condition_impact == 0
+        assert any("not assessed" in finding.lower() for finding in report.key_findings)
+        assert not any("hidden condition" in flag.lower() for flag in report.green_flags)
+
+    def test_db_projection_of_broken_declaration_does_not_accuse(self, wired, clean_decision_log):
+        from database.models import UnderwritingApplication
+        customers, policies, claims = _claims_fixture()
+        row = UnderwritingApplication(customer_id="CUST-1", policy_id="POL-1",
+                                      medical_conditions="not json").to_dict()
+        assert row["medical_conditions"] == []  # legacy projection cannot distinguish from empty
+        claims["CLM-1"]["description"] = "Heart surgery."
+        report = ClaimsBotService(customers, policies, claims, {"UW": row}).generate_probability_report("CLM-1")
+        assert not report.hidden_conditions_detected
+
+    @pytest.mark.parametrize("add_exact", [True, False])
+    def test_underwriting_uses_only_compatible_policy_and_customer(self, add_exact, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"]["description"] = "Treatment for diabetes."
+        other = {"medical_conditions": [{"condition": "asthma"}], "customer_email": "a@x.io"}
+        apps = {"wrong-policy": dict(other, customer_id="CUST-1", policy_id="POL-OTHER"),
+                "wrong-owner": dict(other, customer_id="CUST-OTHER", policy_id="POL-1"),
+                "null-email": {"customer_id": "CUST-OTHER", "customer_email": None}}
+        if add_exact:
+            apps["exact"] = {"customer_id": "CUST-1", "policy_id": "POL-1",
+                             "medical_conditions": [{"condition": "diabetes"}]}
+        report = ClaimsBotService(customers, policies, claims, apps).generate_probability_report("CLM-1")
+        assert not report.hidden_conditions_detected
+        assert report.underwriting_alignment_score == pytest.approx(0.9 if add_exact else 0.5)
+
+    def test_known_other_declaration_still_runs_comparison(self, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"]["description"] = "Treatment for diabetes."
+        apps = {"UW": {"customer_id": "CUST-1", "policy_id": "POL-1",
+                       "medical_conditions": [{"condition": "asthma"}]}}
+        report = ClaimsBotService(customers, policies, claims, apps).generate_probability_report("CLM-1")
+        assert len(report.hidden_conditions_detected) == 1
+
+    def test_underwriting_legacy_fallback_is_unique_and_not_a_blank_id_match(self):
+        from services.underwriting_integrity_service import claim_assessment_inputs
+        customers, policies, claims = _claims_fixture()
+        claim = claims["CLM-1"]
+        row = {"customer_email": " A@X.IO "}
+        def linked(apps):
+            return claim_assessment_inputs(claim, customers, policies, apps)[2]
+        assert linked({"a": row}) == row
+        assert not linked({"a": row, "b": row.copy()})
+        customers["CUST-OTHER"] = {"email": "a@x.io"}
+        assert not linked({"a": row})
+        assert not linked({"a": {"customer_email": None}})
+        policies["POL-1"]["customer_id"] = "CUST-OTHER"
+        assert not linked({"a": {"policy_id": "POL-1", "customer_id": "CUST-1"}})
+        assert not claim_assessment_inputs({}, {}, {}, {"a": {"customer_id": None}})[2]
+
+    def test_basic_fallback_does_not_use_wrong_policy_or_opaque_declarations(self, monkeypatch):
+        from services.jobs import JobContext, claims_bot_job
+        from services import claims_bot_service
+        monkeypatch.setattr(claims_bot_service, "init_claims_bot_service", lambda **kwargs: None)
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"].update(files_count=None, claimed_amount=32000)
+        apps = {"bad": {"customer_id": "CUST-1", "policy_id": "POL-OTHER", "identity_verified": True},
+                "match": {"customer_id": "CUST-1", "policy_id": "POL-1", "medical_conditions": "unreadable"}}
+        ctx = JobContext(customers=customers, policies=policies, claims=claims, underwriting_apps=apps)
+        report = claims_bot_job.generate_probability_report(ctx, "CLM-1")
+        assert report["authenticity_probability"] == 0.75
+        assert report["component_scores"]["underwriting_alignment"] == 0.8
+        assert not report["ai_analysis"]["green_flags"]
+
+        claims["CLM-1"]["claimed_amount"] = 96000
+        covered = claims_bot_job.generate_probability_report(ctx, "CLM-1")
+        assert covered["authenticity_probability"] == pytest.approx(0.55)
+        assert "96.0% of coverage" in covered["ai_analysis"]["key_findings"][0]
+        policies["POL-1"]["customer_id"] = "CUST-OTHER"
+        claims["CLM-1"]["claimed_amount"] = 480000
+        withheld = claims_bot_job.generate_probability_report(ctx, "CLM-1")
+        assert withheld["authenticity_probability"] == 0.75
+        assert withheld["component_scores"]["amount_reasonability"] is None
+        assert "not assessed" in withheld["ai_analysis"]["key_findings"][0]
+        assert not withheld["ai_analysis"]["red_flags"]
+
+    def test_explicit_policy_application_link_wins_but_cannot_override_owner_conflict(self):
+        from services.underwriting_integrity_service import claim_assessment_inputs
+        customers, policies, claims = _claims_fixture()
+        policies["POL-1"]["underwriting_id"] = "bound"
+        row = {"customer_id": "CUST-1", "policy_id": "POL-1"}
+        apps = {"earlier": {**row, "id": "earlier"}, "bound": {**row, "id": "bound"}}
+        def linked():
+            return claim_assessment_inputs(claims["CLM-1"], customers, policies, apps)[2]
+        assert linked() == apps["bound"]
+        apps["bound"]["customer_id"] = "CUST-OTHER"
+        assert not linked()
+        del apps["bound"]
+        assert not linked()
+
+    def test_owner_conflict_is_not_scored_as_day_zero_or_default_coverage(self, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"]["customer_id"] = "CUST-OTHER"
+        claims["CLM-1"]["claimed_amount"] = 480000  # 96% of the $500,000 stand-in
+        customers["CUST-OTHER"] = {"name": "B", "age": 45, "email": "b@x.io"}
+        report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
+        kinds = [fi.indicator_type.value for fi in report.fraud_indicators]
+        assert "timing_suspicious" not in kinds
+        assert "amount_suspicious" not in kinds
+        assert report.timing_legitimacy_score == pytest.approx(0.85)
+        assert report.amount_reasonability_score == pytest.approx(0.85)
+        assert report.recommendation.value == "approve_partial"
+        timeline = report.to_dict()["timeline_analysis"]
+        assert all(timeline[k] is None for k in ("days_since_policy", "years_since_policy", "within_contestability"))
+        assert any("no verified coverage amount" in finding for finding in report.key_findings)
+
+    @pytest.mark.parametrize("coverage", [None, "", True, 0, -1, "unrecorded", "nan", "inf"])
+    def test_incomplete_linked_policy_is_not_scored_as_recorded(self, coverage, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        policies["POL-1"].update(coverage_amount=coverage, start_date="unrecorded")
+        claims["CLM-1"]["claimed_amount"] = 480000
+        report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
+        assert not report.fraud_indicators
+        assert report.amount_reasonability_score == pytest.approx(0.85)
+        assert report.to_dict()["timeline_analysis"]["within_contestability"] is None
+        assert any("no verified coverage amount" in finding for finding in report.key_findings)
+
+    def test_recorded_policy_dates_and_coverage_still_score(self, wired, clean_decision_log):
+        customers, policies, claims = _claims_fixture()
+        policies["POL-1"]["start_date"] = "2024-06-01"
+        claims["CLM-1"]["filed_date"] = "2024-06-01T22:00:00-03:00"
+        claims["CLM-1"]["claimed_amount"] = 96000  # 96% of the recorded $100,000
+        report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
+        kinds = [fi.indicator_type.value for fi in report.fraud_indicators]
+        assert kinds.count("timing_suspicious") == 1
+        assert "amount_suspicious" in kinds
+        assert report.time_since_policy_start_days == 0
+        timeline = report.to_dict()["timeline_analysis"]
+        assert timeline["years_since_policy"] == 0.0 and timeline["within_contestability"] is True
+        assert report.timing_legitimacy_score == pytest.approx(0.55)
+
+    def test_incomplete_declarations_keep_the_authenticity_band(self):
+        bot = ClaimsBotService({}, {}, {}, {})
+        claim = {"type": "medical", "claimed_amount": 90000}
+
+        def headline(authenticity, complete):
+            summary, _, _, _ = bot._generate_ai_summary(
+                claim, authenticity, [], [], "high", complete)
+            return summary
+
+        low = headline(0.2, False)
+        assert "HIGH FRAUD PROBABILITY" in low
+        assert "potential hidden pre-existing conditions" not in low
+        assert "does not establish whether conditions were disclosed" in low
+        elevated = headline(0.5, False)
+        assert "ELEVATED RISK" in elevated
+        assert "does not establish whether conditions were disclosed" in elevated
+        legitimate = headline(0.9, False)
+        assert "LEGITIMATE" in legitimate
+        assert "consistent with their underwriting profile" not in legitimate
+        assert "does not establish whether conditions were disclosed" in legitimate
+        complete = headline(0.2, True)
+        assert "HIGH FRAUD PROBABILITY" in complete
+        assert "does not establish" not in complete
+
     def test_pipeline_documents_count_as_evidence_with_provenance_refs(self, wired, clean_decision_log):
         doc_service, center = wired
         customers, policies, claims = _claims_fixture()
@@ -708,3 +890,187 @@ class TestClaimsBotEvidence:
         customers, policies, claims = _claims_fixture()
         report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
         assert report is not None and report.evidence["document_count"] == 0
+
+
+# ── Claims Chat filing evidence (fresh probability reports only) ──────────────
+
+@pytest.fixture
+def filed_chat_event(monkeypatch):
+    """Use the filing event builder AND the API's actual append_event envelope."""
+    from services.chat_answer_revisions import append_revision
+    from services.claims_chat_service import ClaimsChatService
+    from services.platform_event_ledger_service import PlatformEventLedgerService
+    from web_portal import api_claims_chat
+
+    svc = ClaimsChatService()
+    chat_id = svc.start_session(role="customer", username="claimant", customer_id="CUST-1")["application_id"]
+    session = svc._sessions[chat_id]
+    answers = dict(claimed_amount=5000.0, policy_id="POL-1", claim_type="medical",
+                   incident_date="2024-06-01", accident_narrative="private-test-narrative")
+    session["answers"].update(answers)
+    for step, value in answers.items():
+        append_revision(session["revisions"], step_id=step, action="set", at="2024-06-01", current=value)
+    session["revision_head"] = session["revisions"][-1]["checksum"]
+    session["facts"] = {"policy_id": "POL-1"}
+    session["media"] = [{"name": "private-test-filename.pdf", "sha256": "d" * 64}]
+    session["processing"] = {"claim_id": "CLM-1", "pipeline": {"authenticity_probability": 0.000123}}
+    events = svc.mark_submitted(chat_id, "CLM-1")["ledger_events"]
+    ledger = PlatformEventLedgerService({})
+    monkeypatch.setattr(api_claims_chat, "_portal", lambda: types.SimpleNamespace(platform_event_ledger=ledger))
+    api_claims_chat._write_ledger_events(events)
+    claim = {**_claims_fixture()[2]["CLM-1"], "claims_chat_id": chat_id, "claimed_amount": 5000,
+             "incident_date": answers["incident_date"], "files": [{"id": "FILE-1", "sha256": "d" * 64}]}
+    return claim, ledger.transaction_ledger[f"SEAL-{chat_id}"], events
+
+
+class TestFiledClaimsChatEvidence:
+    def test_fresh_report_reconciles_memory_seal_without_replaying_score(self, filed_chat_event, wired, monkeypatch):
+        from web_portal import server as portal
+        import json
+        from services import claims_bot_service as bot_module
+
+        claim, event, _ = filed_chat_event
+        monkeypatch.setattr(bot_module, "db_mode_enabled", lambda: False)
+        monkeypatch.setitem(portal.TRANSACTION_LEDGER, event["id"], event)
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"] = claim
+        before = copy.deepcopy((claims, event))
+        bot = ClaimsBotService(customers, policies, claims, {})
+        report = bot.generate_probability_report("CLM-1")
+        proof = report.to_dict()["evidence"]["claims_chat"]
+        assert proof["source"] == "claims_chat.process_sealed" and proof["entry_sha256"] == event["entry_hash"]
+        assert proof["snapshot"] == "historical_filing" and proof["status"] == "verified"
+        assert proof["comparisons"] == dict.fromkeys(("claimed_amount", "claim_type", "incident_date", "file_digests"), "match")
+        assert report.evidence_processed == 2  # one file and one seal, not each recorded answer
+        assert any("Linked claims chat: fresh assessment" in note and "historical filing snapshot" in note
+                   for note in report.green_flags)
+        assert before == (claims, event)
+        exposed = json.dumps(report.to_dict())
+        assert not any(private in exposed for private in ("0.000123", "private-test-", "d" * 64, "PHINS-CLAIM-"))
+        # Removing the link changes the evidence, not the verdict or its source.
+        claims["CLM-1"] = {k: v for k, v in claim.items() if k != "claims_chat_id"}
+        bare = bot.generate_probability_report("CLM-1")
+        assert bare.authenticity_probability == report.authenticity_probability
+        assert bare.recommendation == report.recommendation
+        assert bare.to_dict()["component_scores"] == report.to_dict()["component_scores"]
+        assert bare.evidence_processed == 1 and "claims_chat" not in bare.evidence
+        claims["CLM-1"] = {**claim, "claimed_amount": 5001}
+        changed = bot.generate_probability_report("CLM-1")
+        assert any("Review mismatch: claimed amount" in flag for flag in changed.red_flags)
+
+    def test_sql_projection_from_filing_writer_matches_and_flags_changes(self, filed_chat_event, monkeypatch):
+        import json
+        from sqlalchemy import create_engine, event as sql_event
+        from sqlalchemy.orm import Session
+        from database import manager
+        from database.models import Claim, PlatformLedgerEntry
+        from services import claims_bot_service as bot_module
+        from services.platform_event_ledger_service import PlatformEventLedgerService
+        from web_portal import api_claims_chat
+
+        claim, _, events = filed_chat_event
+        engine = create_engine("sqlite://")
+        PlatformLedgerEntry.__table__.create(engine)
+        with Session(engine) as session:
+            db = manager.DatabaseManager(session=session)
+            monkeypatch.setattr(manager, "DatabaseManager", lambda: db)
+            ledger = PlatformEventLedgerService({}, use_database=True, db_manager_factory=lambda: db)
+            monkeypatch.setattr(api_claims_chat, "_portal", lambda: types.SimpleNamespace(platform_event_ledger=ledger))
+            api_claims_chat._write_ledger_events(events)
+            ledger.transaction_ledger.clear()  # a cold worker has only SQL
+            monkeypatch.setattr(bot_module, "db_mode_enabled", lambda: True)
+            stored = Claim(id=claim["id"], customer_id=claim["customer_id"], policy_id=claim["policy_id"],
+                           type=claim["type"], claimed_amount=5000, incident_date=claim["incident_date"],
+                           files_metadata=json.dumps(claim["files"]), extra=json.dumps({"claims_chat_id": claim["claims_chat_id"]}))
+            statements = []
+            sql_event.listen(engine, "before_cursor_execute", lambda conn, cur, stmt, *args: statements.append(stmt))
+            proof = bot_module._claim_chat_provenance(claim["id"], stored.to_dict())
+            assert proof["status"] == "verified" and set(proof["comparisons"].values()) == {"match"}
+            assert statements and all(s.lstrip().startswith("SELECT") for s in statements)
+            stored.claimed_amount = 5000.01
+            stored.files_metadata = json.dumps([{"sha256": "e" * 64}])
+            changed = bot_module._claim_chat_provenance(claim["id"], stored.to_dict())
+            assert changed["comparisons"] == {"claimed_amount": "mismatch", "file_digests": "mismatch",
+                                              "claim_type": "match", "incident_date": "match"}
+            note, needs_review = bot_module._filing_finding(changed)
+            assert needs_review and "Review mismatch: claimed amount, attachment fingerprints" in note
+            # Changing just a projection/lookup column cannot repoint the canonical payload.
+            row = db.platform_ledger.get_by_id("SEAL-" + claim["claims_chat_id"])
+            row.customer_id = "CUST-OTHER"
+            session.commit()
+            assert bot_module._claim_chat_provenance(claim["id"], stored.to_dict()) == {"status": "withheld"}
+        engine.dispose()
+
+    def test_legacy_subject_is_still_comparable_but_no_file_history_is_invented(self, filed_chat_event, monkeypatch):
+        from services import claims_bot_service as bot_module
+        from services.platform_event_ledger_service import compute_entry_hash
+        claim, event, _ = filed_chat_event
+        for field in ("version", "seal_sha256", "evidence"):
+            del event["seal"][field]
+        event["entry_hash"] = compute_entry_hash(event, event["previous_hash"])
+        monkeypatch.setattr(bot_module, "_read_claim_chat_seal", lambda _: event)
+        claim.update(type="disability", claimed_amount=None)
+        proof = bot_module._claim_chat_provenance(claim["id"], claim)
+        assert proof["seal_version"] == 1
+        assert proof["comparisons"] == {"claim_type": "mismatch", "claimed_amount": "not_comparable", "incident_date": "match"}
+        event["seal"]["subject"]["billing"]["claimed_amount"] = 1  # legacy subject is protected by the envelope
+        assert bot_module._claim_chat_provenance(claim["id"], claim) == {"status": "withheld"}
+
+    def test_file_comparison_and_count_use_same_claim_records_only(self, filed_chat_event, monkeypatch):
+        from services import claims_bot_service as bot_module
+        claim, event, _ = filed_chat_event
+        monkeypatch.setattr(bot_module, "_read_claim_chat_seal", lambda _: event)
+        good = {"id": "FILE-1", "persistent_doc_id": "DOC-1", "sha256": "d" * 64}
+        claim["files"] = [dict(good, claim_id="OTHER"), {"id": "FILE-2", "sha256": "e" * 64}]
+        pipeline = types.SimpleNamespace(document_ids=["DOC-1"], sha256s=["d" * 64])
+        def proof():
+            return bot_module._claim_chat_provenance("CLM-1", claim)["comparisons"]["file_digests"]
+        assert proof() == "mismatch"  # the only matching digest is explicitly linked elsewhere
+        claim["files"].append({"id": "LEGACY", "note": "non-fingerprint note"})
+        assert proof() == "not_comparable"
+        claim["files"] = [good, dict(good), {"id": "FILE-2", "sha256": "e" * 64}, dict(good, sha256="f" * 64, claim_id="OTHER")]
+        assert proof() == "match"  # additional or repeated files do not invalidate filed media
+        assert bot_module._evidence_record_count(claim, pipeline) == 2  # the pipeline mirror is not a third file
+
+    @pytest.mark.parametrize("bad", ["event_kind", "entity_kind", "application", "seal_application", "seal_kind",
+                                     "claim", "filing_claim", "customer", "filing_policy", "policy", "revision",
+                                     "entry_hash", "seal_digest", "claim_head", "missing_hash", "missing_customer"])
+    def test_tampered_or_incompatible_links_are_withheld(self, bad, filed_chat_event, monkeypatch):
+        from services import claims_bot_service as bot_module
+        from services.chat_answer_revisions import digest
+        from services.platform_event_ledger_service import compute_entry_hash
+        claim, event, _ = filed_chat_event
+        seal = event["seal"]
+        if bad == "event_kind": event["event_type"] = "chat.process_sealed"
+        if bad == "entity_kind": event["entity_type"] = "policy_application"
+        if bad == "application": event["application_id"] = "CLCHAT-OTHER"
+        if bad == "seal_application": seal["application_id"] = "CLCHAT-OTHER"
+        if bad == "seal_kind": seal["kind"] = "policy_application"
+        if bad == "claim": event["claim_id"] = "CLM-OTHER"
+        if bad == "filing_claim": seal["evidence"]["filing"]["claim_id"] = "CLM-OTHER"
+        if bad == "customer": seal["subject"]["customer_id"] = "CUST-OTHER"
+        if bad == "filing_policy": seal["evidence"]["filing"]["policy_id"] = "POL-OTHER"
+        if bad == "policy": seal["subject"]["billing"]["policy_id"] = "POL-OTHER"
+        if bad == "revision": seal["revisions"][0]["current_display"] = "changed"
+        if bad == "claim_head": claim["chat_process_head"] = "invalid"
+        if bad == "missing_customer": del claim["customer_id"]
+        seal["seal_sha256"] = digest({k: v for k, v in seal.items() if k != "seal_sha256"})
+        if bad == "seal_digest": seal.pop("seal_sha256")
+        event["entry_hash"] = compute_entry_hash(event, event["previous_hash"])
+        if bad == "entry_hash": event["entry_hash"] = "0" * 64
+        if bad == "missing_hash": del event["entry_hash"]
+        monkeypatch.setattr(bot_module, "_read_claim_chat_seal", lambda _: event)
+        assert bot_module._claim_chat_provenance("CLM-1", claim) == {"status": "withheld"}
+
+    @pytest.mark.parametrize("unavailable", [False, True])
+    def test_missing_evidence_is_not_counted(self, unavailable, wired, monkeypatch):
+        from services import claims_bot_service as bot_module
+        def read(_):
+            if unavailable:
+                raise RuntimeError("secret detail")
+        monkeypatch.setattr(bot_module, "_read_claim_chat_seal", read)
+        customers, policies, claims = _claims_fixture()
+        claims["CLM-1"].update(claims_chat_id="CLCHAT-MISSING", files_count=3, files=[{}])
+        report = ClaimsBotService(customers, policies, claims, {}).generate_probability_report("CLM-1")
+        assert report.evidence_processed == 0 and report.evidence["claims_chat"] == {"status": "withheld"}
+        assert any("chat evidence was withheld" in flag for flag in report.red_flags)

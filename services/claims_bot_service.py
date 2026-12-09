@@ -18,6 +18,7 @@ Version: 1.0.0
 
 from dataclasses import dataclass, field
 from datetime import datetime, date, timedelta
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Dict, List, Any, Optional, Tuple
 import hashlib
@@ -26,9 +27,15 @@ import logging
 import uuid
 import math
 import random
+import re
+import sys
 
 from services.agent_metrics import instrument_agent
-from services.hydrated_store import artifact_store
+from services.agent_helpers import safe_float, safe_int
+from services.hydrated_store import artifact_store, db_mode_enabled
+from services.underwriting_integrity_service import (
+    claim_assessment_inputs, claim_declared_conditions, recorded_claim_coverage,
+)
 
 logger = logging.getLogger('phins.claims_bot')
 
@@ -162,9 +169,9 @@ class ClaimProbabilityReport:
     fraud_indicators: List[FraudIndicator] = field(default_factory=list)
     
     # Policy Timeline Analysis
-    time_since_policy_start_days: int = 0
-    time_since_policy_start_years: float = 0.0
-    is_within_contestability: bool = False
+    time_since_policy_start_days: Optional[int] = None
+    time_since_policy_start_years: Optional[float] = None
+    is_within_contestability: Optional[bool] = None
     contestability_period_years: float = 2.0
     
     # Decision
@@ -193,6 +200,9 @@ class ClaimProbabilityReport:
     model_shadow: Dict[str, Any] = field(default_factory=dict)
     
     def to_dict(self) -> Dict[str, Any]:
+        # Match the explanation's precision. Rounding complementary probabilities
+        # independently can make the displayed pair sum to 99.9% or 100.1%.
+        authentic = f"{self.authenticity_probability:.1%}"
         return {
             'id': self.id,
             'claim_id': self.claim_id,
@@ -202,9 +212,9 @@ class ClaimProbabilityReport:
             
             # Core probabilities
             'authenticity_probability': round(self.authenticity_probability, 4),
-            'authenticity_percentage': f"{self.authenticity_probability * 100:.1f}%",
+            'authenticity_percentage': authentic,
             'fraud_probability': round(self.fraud_probability, 4),
-            'fraud_percentage': f"{self.fraud_probability * 100:.1f}%",
+            'fraud_percentage': f"{100 - float(authentic[:-1]):.1f}%",
             
             # Component scores
             'component_scores': {
@@ -233,7 +243,8 @@ class ClaimProbabilityReport:
             # Timeline
             'timeline_analysis': {
                 'days_since_policy': self.time_since_policy_start_days,
-                'years_since_policy': round(self.time_since_policy_start_years, 2),
+                'years_since_policy': (round(self.time_since_policy_start_years, 2)
+                                       if self.time_since_policy_start_years is not None else None),
                 'within_contestability': self.is_within_contestability,
                 'contestability_period_years': self.contestability_period_years
             },
@@ -266,6 +277,153 @@ class ClaimProbabilityReport:
                 'model_shadow': dict(self.model_shadow),
             }
         }
+
+
+def _read_claim_chat_seal(chat_id):
+    """mark_submitted gives this event a stable primary key in both stores."""
+    entry_id = f"SEAL-{chat_id}"
+    if db_mode_enabled():
+        from database.manager import DatabaseManager
+        with DatabaseManager() as db:
+            row = db.platform_ledger.get_by_id(entry_id)
+            result = row.to_dict() if row is not None else None
+            db.rollback()
+            return result
+    # A worker has no portal ledger. Never start a server to look for one.
+    portal = sys.modules.get('web_portal.server')
+    return getattr(portal, 'TRANSACTION_LEDGER', {}).get(entry_id)
+
+
+def _file_digest(item):
+    if not isinstance(item, dict):
+        return None
+    value = item.get('sha256')
+    note = item.get('note')
+    if not value and isinstance(note, str) and note.startswith('sha256:'):
+        value = note[7:]
+    return value.lower() if isinstance(value, str) and re.fullmatch(r'[a-fA-F0-9]{64}', value) else None
+
+
+def _belongs_to_claim(item, claim):
+    return isinstance(item, dict) and all(
+        not item.get(key) or item[key] == claim.get(target)
+        for key, target in (('claim_id', 'id'), ('customer_id', 'customer_id'), ('policy_id', 'policy_id'))
+    )
+
+
+def _compare_filed_media(attachments, claim):
+    """Compare recorded fingerprints, not bytes. Added files do not invalidate a filing."""
+    filed = {_file_digest(item) for item in attachments}
+    current_files = claim.get('files')
+    if None in filed or not isinstance(current_files, list):
+        return 'not_comparable'
+    current = {_file_digest(item) for item in current_files if _belongs_to_claim(item, claim)}
+    if filed <= current:
+        return 'match'
+    if None in current or safe_int(claim.get('files_count')) > len(current_files):
+        return 'not_comparable'
+    return 'mismatch'
+
+
+def _amount_for_comparison(value):
+    try:
+        amount = Decimal(str(value))
+        return amount if amount.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def _claim_chat_provenance(claim_id, claim):
+    """Value-free projection of a verified filing. Never consult a live chat or its score."""
+    withheld = {'status': 'withheld'}
+    chat_id, customer_id = claim.get('claims_chat_id'), claim.get('customer_id')
+    if not customer_id or not isinstance(chat_id, str) or claim.get('id', claim_id) != claim_id:
+        return withheld
+    try:
+        from services.chat_answer_revisions import _verified_chat_event, _verify_seal_integrity
+        row = _read_claim_chat_seal(chat_id)
+        if not isinstance(row, dict):
+            return withheld
+        event = _verified_chat_event(row, chat_id, 'claims_chat')
+        if (not event or event.get('event_type') != 'claims_chat.process_sealed'
+                or event.get('id') != f'SEAL-{chat_id}' or event.get('claim_id') != claim_id
+                or event.get('customer_id') != customer_id or row.get('customer_id') != customer_id):
+            return withheld
+        seal = event.get('seal')
+        if (not isinstance(seal, dict) or seal.get('kind') != 'claim' or seal.get('integrity_ok') is not True
+                or seal.get('application_id') != chat_id or seal.get('status') != 'submitted'
+                or not _verify_seal_integrity(seal)[0]):
+            return withheld
+        subject = seal.get('subject') or {}
+        if subject.get('customer_id') != customer_id:
+            return withheld
+        evidence = seal.get('evidence') or {}
+        answers = evidence.get('answers') or {}
+        billing, health = subject.get('billing') or {}, subject.get('health') or {}
+        links = {'claim_id': claim_id, 'customer_id': customer_id, 'policy_id': claim.get('policy_id'),
+                 'application_id': chat_id}
+        for bound in (row, event, seal, subject, billing, answers, answers.get('claimant') or {},
+                      evidence.get('filing') or {}, evidence.get('claim_processing') or {}):
+            if any(bound.get(key) and bound[key] != value for key, value in links.items()):
+                return withheld
+        if claim.get('chat_process_head') and claim['chat_process_head'] != seal.get('revision_head'):
+            return withheld
+
+        checks = {}
+        for label, filed, now in (
+            ('claimed_amount', _amount_for_comparison(billing.get('claimed_amount')),
+             _amount_for_comparison(claim.get('claimed_amount'))),
+            ('claim_type', health.get('claim_type'), claim.get('type')),
+            ('incident_date', health.get('incident_date'), claim.get('incident_date')),
+        ):
+            if filed in (None, '') or now in (None, ''):
+                checks[label] = 'not_comparable'
+            else:
+                checks[label] = 'match' if filed == now else 'mismatch'
+        if evidence.get('attachments'):
+            checks['file_digests'] = _compare_filed_media(evidence['attachments'], claim)
+        return {'status': 'verified', 'source': event['event_type'], 'snapshot': 'historical_filing',
+                'entry_sha256': event['entry_hash'], 'seal_version': seal.get('version', 1),
+                'comparisons': checks}
+    except Exception as exc:
+        # A corrupt record or unavailable ledger is not evidence against the claimant.
+        logger.warning('Claims chat filing evidence withheld (%s)', type(exc).__name__)
+        return withheld
+
+
+def _filing_finding(provenance):
+    if provenance['status'] != 'verified':
+        return 'Linked claims chat: no verified filing snapshot for this claim. Review the link; chat evidence was withheld.', True
+    checks = provenance['comparisons']
+    labels = {'claimed_amount': 'claimed amount', 'claim_type': 'claim type',
+              'incident_date': 'incident date', 'file_digests': 'attachment fingerprints'}
+    notes = ['Linked claims chat: fresh assessment compared with the historical filing snapshot.']
+    for status, prefix in (('match', 'Match'), ('mismatch', 'Review mismatch'),
+                           ('not_comparable', 'Not comparable')):
+        fields = [labels[field] for field, result in checks.items() if result == status]
+        if fields:
+            notes.append(f"{prefix}: {', '.join(fields)}.")
+    notes.append('This comparison does not change the score. The current score and recommendation can differ '
+                 'from the original assessment at filing, which remains in Chat process.')
+    return ' '.join(notes), any(v != 'match' for v in checks.values())
+
+
+def _evidence_record_count(claim, evidence):
+    """Count identifiable file records once when also indexed by Document Intelligence."""
+    doc_ids = set(evidence.document_ids) if evidence else set()
+    shas = set(evidence.sha256s) if evidence else set()
+    count = len(doc_ids)
+    for item in claim['files']:
+        if not _belongs_to_claim(item, claim):
+            continue
+        ids = {i for i in (item.get('persistent_doc_id'), item.get('id')) if isinstance(i, str) and i}
+        sha = _file_digest(item)
+        if (ids or sha) and not (ids & doc_ids or sha in shas):
+            count += 1
+        doc_ids.update(ids)
+        if sha:
+            shas.add(sha)
+    return count
 
 
 # ============================================================================
@@ -400,44 +558,54 @@ class ClaimsBotService:
         if not claim:
             print(f"[CLAIMS-BOT] Claim not found: {claim_id}")
             return None
-        
-        customer_id = claim.get('customer_id')
+
+        filing = _claim_chat_provenance(claim_id, claim) if claim.get('claims_chat_id') else None
+        customer, policy, underwriting = claim_assessment_inputs(
+            claim, self._customers, self._policies, self._underwriting)
+        customer_id = str(claim.get('customer_id') or '').strip() or policy.get('customer_id')
         policy_id = claim.get('policy_id')
+        # Local read models only: DatabaseDict records write through on mutation.
+        claim = {**claim, 'customer_id': customer_id,
+                 'files': claim['files'] if isinstance(claim.get('files'), list) else [],
+                 'files_count': max(0, safe_int(claim.get('files_count')))}
+        declared, declarations_complete = claim_declared_conditions(underwriting)
+        if underwriting:
+            underwriting = {**underwriting, 'medical_conditions': declared,
+                            'disability_percentage': safe_float(underwriting.get('disability_percentage'),
+                                                                default=None, finite_only=True),
+                            'bmi': safe_float(underwriting.get('bmi'), default=None, finite_only=True)}
         
-        # Get related data (READ-ONLY)
-        customer = self._customers.get(customer_id, {})
-        policy = self._policies.get(policy_id, {})
-        
-        # Find underwriting application for this customer/policy
-        underwriting = self._find_underwriting_record(customer_id, policy_id)
-        
-        # Calculate timeline
+        # Calculate timeline. Both dates have to parse. A policy withheld
+        # from this assessment (an owner conflict clears it) has no elapsed
+        # time — that is not a claim filed on day zero.
         policy_start = self._parse_date(policy.get('start_date'))
         claim_filed = self._parse_date(claim.get('filed_date') or claim.get('created_date'))
         
-        days_since_policy = 0
-        years_since_policy = 0.0
-        within_contestability = True
+        days_since_policy = None
+        years_since_policy = None
+        within_contestability = None
         
         if policy_start and claim_filed:
-            days_since_policy = (claim_filed - policy_start).days
+            # Policy inception and filing are calendar dates, including when
+            # one source supplies a timestamp and the other only a date.
+            days_since_policy = (claim_filed.date() - policy_start.date()).days
             years_since_policy = days_since_policy / 365.25
             within_contestability = years_since_policy < self.CONTESTABILITY_PERIOD_YEARS
         
         # Shared evidence pipeline (B1): facts the Document Intelligence
         # pipeline already extracted from this claim's documents.
-        evidence = self._evidence_bundle(claim_id, customer_id)
+        evidence = self._evidence_bundle(claim_id, customer_id) if customer_id else None
         
         # Calculate component scores
         document_score = self._analyze_document_authenticity(claim, evidence)
-        medical_score = self._analyze_medical_consistency(claim, underwriting)
+        medical_score = self._analyze_medical_consistency(claim, underwriting, declarations_complete)
         timing_score = self._analyze_timing_legitimacy(claim, policy, days_since_policy)
         amount_score = self._analyze_amount_reasonability(claim, policy)
         history_score = self._analyze_customer_history(customer_id)
         uw_alignment_score = self._analyze_underwriting_alignment(claim, underwriting)
         
         # Detect hidden conditions
-        hidden_conditions = self._detect_hidden_conditions(claim, underwriting, policy_start)
+        hidden_conditions = self._detect_hidden_conditions(claim, declared, policy_start) if declarations_complete else []
         hidden_impact = sum(hc.deliberate_concealment_score for hc in hidden_conditions) / max(len(hidden_conditions), 1)
         
         # Detect fraud indicators
@@ -482,9 +650,21 @@ class ClaimsBotService:
         # Generate AI summary
         ai_summary, key_findings, red_flags, green_flags = self._generate_ai_summary(
             claim, authenticity_probability, fraud_indicators,
-            hidden_conditions, risk_level
+            hidden_conditions, risk_level, declarations_complete
         )
         self._append_evidence_findings(evidence, key_findings, red_flags)
+        if days_since_policy is None:
+            key_findings.append("Policy timing not assessed: linked start and filing dates are required.")
+        if recorded_claim_coverage(policy) is None:
+            key_findings.append("Amount-to-coverage ratio not assessed: no verified coverage amount.")
+        evidence_summary = evidence.to_dict() if evidence else {}
+        evidence_count = _evidence_record_count(claim, evidence)
+        if filing is not None:
+            note, needs_review = _filing_finding(filing)
+            key_findings.append(note)
+            (red_flags if needs_review else green_flags).append(note)
+            evidence_summary['claims_chat'] = filing
+            evidence_count += int(filing['status'] == 'verified')
 
         # Shadow model + AI decision log (B1): the rules above decided; the
         # ``claims_scorer`` artifact (if any) is compared and logged only.
@@ -493,8 +673,9 @@ class ClaimsBotService:
             'timing_score': timing_score, 'amount_score': amount_score,
             'history_score': history_score, 'uw_alignment_score': uw_alignment_score,
             'fraud_indicators': len(fraud_indicators), 'hidden_conditions': len(hidden_conditions),
-            'days_since_policy': days_since_policy,
         }
+        if days_since_policy is not None:
+            shadow_features['days_since_policy'] = days_since_policy
         shadow = self._shadow(shadow_features, authenticity_probability, claim_id)
         
         # Create report
@@ -527,9 +708,9 @@ class ClaimsBotService:
             key_findings=key_findings,
             red_flags=red_flags,
             green_flags=green_flags,
-            evidence_processed=(len(claim.get('files', [])) + (evidence.document_count if evidence else 0)) or 1,
+            evidence_processed=evidence_count,
             processing_time_seconds=(datetime.now() - start_time).total_seconds(),
-            evidence=evidence.to_dict() if evidence else {},
+            evidence=evidence_summary,
             evidence_provenance=self._provenance_refs(evidence),
             model_shadow=shadow,
         )
@@ -609,25 +790,6 @@ class ClaimsBotService:
     # Component Analysis Methods
     # =========================================================================
     
-    def _find_underwriting_record(self, customer_id: str, policy_id: str) -> Dict:
-        """Find underwriting application for customer/policy"""
-        # Search by policy_id first
-        for uw_id, uw in self._underwriting.items():
-            if uw.get('policy_id') == policy_id:
-                return uw
-            if uw.get('customer_id') == customer_id:
-                return uw
-        
-        # Search by customer email
-        customer = self._customers.get(customer_id, {})
-        customer_email = customer.get('email', '')
-        if customer_email:
-            for uw_id, uw in self._underwriting.items():
-                if uw.get('customer_email', '').lower() == customer_email.lower():
-                    return uw
-        
-        return {}
-    
     def _parse_date(self, date_str) -> Optional[datetime]:
         """Parse date string to datetime"""
         if not date_str:
@@ -637,11 +799,8 @@ class ClaimsBotService:
         if isinstance(date_str, date):
             return datetime.combine(date_str, datetime.min.time())
         try:
-            # Handle ISO format
-            if 'T' in str(date_str):
-                return datetime.fromisoformat(str(date_str).replace('Z', '+00:00').split('+')[0])
-            return datetime.strptime(str(date_str), '%Y-%m-%d')
-        except:
+            return datetime.fromisoformat(str(date_str).replace('Z', '+00:00'))
+        except ValueError:
             return None
     
     def _analyze_document_authenticity(self, claim: Dict, evidence=None) -> float:
@@ -766,7 +925,7 @@ class ClaimsBotService:
             logger.warning("claims_bot decision log unavailable for %s: %s", report.id, exc)
             return ''
     
-    def _analyze_medical_consistency(self, claim: Dict, underwriting: Dict) -> float:
+    def _analyze_medical_consistency(self, claim: Dict, underwriting: Dict, declarations_complete: bool) -> float:
         """Analyze medical consistency with underwriting data"""
         score = 0.80  # Base score
         
@@ -781,10 +940,9 @@ class ClaimsBotService:
             if uw_medical_conditions:
                 # Has declared conditions - check consistency
                 score += 0.10
-            else:
-                # No declared conditions but filing medical claim
-                if uw_disability == 0:
-                    score -= 0.15  # Suspicious
+            elif declarations_complete and uw_disability == 0:
+                # Only a recorded negative is comparable; unknown is not zero.
+                score -= 0.15
         
         # Check BMI and health indicators
         uw_bmi = underwriting.get('bmi', 0)
@@ -795,9 +953,12 @@ class ClaimsBotService:
         
         return max(0.0, min(1.0, score))
     
-    def _analyze_timing_legitimacy(self, claim: Dict, policy: Dict, days_since_policy: int) -> float:
+    def _analyze_timing_legitimacy(self, claim: Dict, policy: Dict,
+                                    days_since_policy: Optional[int]) -> float:
         """Analyze timing legitimacy"""
         score = 0.85  # Base score
+        if days_since_policy is None:
+            return score
         
         # Very early claims are suspicious
         if days_since_policy < 30:
@@ -824,9 +985,9 @@ class ClaimsBotService:
         score = 0.85  # Base score
         
         claimed_amount = float(claim.get('claimed_amount', 0) or 0)
-        coverage_amount = float(policy.get('coverage_amount', 0) or 500000)
+        coverage_amount = recorded_claim_coverage(policy)
         
-        if coverage_amount > 0:
+        if coverage_amount is not None:
             ratio = claimed_amount / coverage_amount
             
             if ratio >= 0.95:
@@ -847,6 +1008,8 @@ class ClaimsBotService:
     def _analyze_customer_history(self, customer_id: str) -> float:
         """Analyze customer's claims history"""
         score = 0.90  # Base score
+        if not customer_id:
+            return score
         
         # Count past claims
         past_claims = [c for c in self._claims.values() 
@@ -882,22 +1045,17 @@ class ClaimsBotService:
         declared_conditions = underwriting.get('medical_conditions', [])
         uw_disability = underwriting.get('disability_percentage', 0)
         uw_smoking = underwriting.get('smoking_status', '')
-        uw_bmi = underwriting.get('bmi', 0)
         
         claim_type = (claim.get('type', '') or '').lower()
         claim_desc = (claim.get('description', '') or '').lower()
         
         # If filing disability claim and declared disability at UW - good alignment
-        if 'disability' in claim_type and uw_disability > 0:
+        if 'disability' in claim_type and uw_disability is not None and uw_disability > 0:
             score += 0.15
         
         # If medical claim mentions conditions declared at UW - good
-        if declared_conditions:
-            for cond in declared_conditions:
-                cond_name = (cond.get('condition', '') or '').lower()
-                if cond_name and cond_name in claim_desc:
-                    score += 0.10
-                    break
+        if any(name in claim_desc for name in declared_conditions):
+            score += 0.10
         
         # Smoking-related claim from non-smoker - suspicious
         if 'lung' in claim_desc or 'respiratory' in claim_desc:
@@ -910,7 +1068,7 @@ class ClaimsBotService:
     # Hidden Condition Detection
     # =========================================================================
     
-    def _detect_hidden_conditions(self, claim: Dict, underwriting: Dict, 
+    def _detect_hidden_conditions(self, claim: Dict, declared_names: List[str],
                                    policy_start: Optional[datetime]) -> List[HiddenCondition]:
         """
         Detect potentially hidden conditions by comparing claim data with UW data.
@@ -920,18 +1078,8 @@ class ClaimsBotService:
         """
         hidden = []
         
-        if not underwriting:
-            return hidden
-        
         claim_desc = (claim.get('description', '') or '').lower()
         claim_type = (claim.get('type', '') or '').lower()
-        
-        declared_conditions = underwriting.get('medical_conditions', [])
-        declared_names = set()
-        for cond in declared_conditions:
-            name = (cond.get('condition', '') or '').lower()
-            if name:
-                declared_names.add(name)
         
         # Check for undeclared conditions mentioned in claim
         suspicious_conditions = [
@@ -995,17 +1143,17 @@ class ClaimsBotService:
     # =========================================================================
     
     def _detect_fraud_indicators(self, claim: Dict, customer: Dict, policy: Dict,
-                                   underwriting: Dict, days_since_policy: int,
+                                   underwriting: Dict, days_since_policy: Optional[int],
                                    hidden_conditions: List[HiddenCondition]) -> List[FraudIndicator]:
         """Detect fraud indicators based on multiple factors"""
         indicators = []
         
         claimed_amount = float(claim.get('claimed_amount', 0) or 0)
-        coverage_amount = float(policy.get('coverage_amount', 0) or 500000)
-        years_since_policy = days_since_policy / 365.25
+        coverage_amount = recorded_claim_coverage(policy)
+        years_since_policy = None if days_since_policy is None else days_since_policy / 365.25
         
-        # 1. Timing-based fraud indicators
-        if days_since_policy < 30:
+        # 1. Timing-based fraud indicators. Unknown elapsed time is not day zero.
+        if days_since_policy is not None and days_since_policy < 30:
             indicators.append(FraudIndicator(
                 id=self._generate_id('FI'),
                 indicator_type=FraudIndicatorType.TIMING_SUSPICIOUS,
@@ -1015,7 +1163,7 @@ class ClaimsBotService:
                 recommendation="Require additional documentation and medical records",
                 requires_investigation=True
             ))
-        elif days_since_policy < 90:
+        elif days_since_policy is not None and days_since_policy < 90:
             indicators.append(FraudIndicator(
                 id=self._generate_id('FI'),
                 indicator_type=FraudIndicatorType.TIMING_SUSPICIOUS,
@@ -1027,7 +1175,8 @@ class ClaimsBotService:
             ))
         
         # Special case: 7-8 year window (user mentioned ~7.66 years)
-        if 7 <= years_since_policy <= 8 and claimed_amount >= coverage_amount * 0.8:
+        if (years_since_policy is not None and coverage_amount is not None
+                and 7 <= years_since_policy <= 8 and claimed_amount >= coverage_amount * 0.8):
             indicators.append(FraudIndicator(
                 id=self._generate_id('FI'),
                 indicator_type=FraudIndicatorType.TIMING_SUSPICIOUS,
@@ -1042,7 +1191,7 @@ class ClaimsBotService:
             ))
         
         # 2. Amount-based fraud indicators
-        if coverage_amount > 0:
+        if coverage_amount is not None:
             ratio = claimed_amount / coverage_amount
             if ratio >= 0.95:
                 indicators.append(FraudIndicator(
@@ -1073,8 +1222,10 @@ class ClaimsBotService:
         
         # 4. Excessive claim history
         customer_id = claim.get('customer_id')
-        past_claims = [c for c in self._claims.values() 
-                      if c.get('customer_id') == customer_id and c.get('id') != claim.get('id')]
+        if not customer_id:
+            return indicators
+        past_claims = [c for c in self._claims.values()
+                       if c.get('customer_id') == customer_id and c.get('id') != claim.get('id')]
         if len(past_claims) >= 5:
             indicators.append(FraudIndicator(
                 id=self._generate_id('FI'),
@@ -1095,7 +1246,7 @@ class ClaimsBotService:
     def _make_recommendation(self, authenticity: float, 
                               fraud_indicators: List[FraudIndicator],
                               hidden_conditions: List[HiddenCondition],
-                              within_contestability: bool,
+                              within_contestability: Optional[bool],
                               claim: Dict) -> Tuple[ClaimDecisionType, float, str]:
         """Make claim decision recommendation"""
         
@@ -1171,7 +1322,7 @@ class ClaimsBotService:
     def _generate_ai_summary(self, claim: Dict, authenticity: float,
                               fraud_indicators: List[FraudIndicator],
                               hidden_conditions: List[HiddenCondition],
-                              risk_level: str) -> Tuple[str, List[str], List[str], List[str]]:
+                              risk_level: str, declarations_complete: bool) -> Tuple[str, List[str], List[str], List[str]]:
         """Generate AI analysis summary"""
         
         claim_type = claim.get('type', 'General')
@@ -1186,6 +1337,8 @@ class ClaimsBotService:
             findings.append(f"{len(fraud_indicators)} fraud indicator(s) detected")
         if hidden_conditions:
             findings.append(f"{len(hidden_conditions)} potential hidden condition(s) identified")
+        elif not declarations_complete:
+            findings.append("Hidden conditions not assessed: no complete, linked underwriting declaration.")
         
         # Red flags
         red_flags = []
@@ -1202,20 +1355,23 @@ class ClaimsBotService:
             green_flags.append("✅ High document authenticity score")
         if not fraud_indicators:
             green_flags.append("✅ No fraud indicators detected")
-        if not hidden_conditions:
+        if declarations_complete and not hidden_conditions:
             green_flags.append("✅ No hidden conditions detected")
         if claim.get('files_count', 0) > 0:
             green_flags.append("✅ Supporting documentation provided")
         
-        # Summary
+        # Summary. Missing declarations qualify the headline; they do not
+        # replace the authenticity band already established by the score.
         if authenticity >= 0.85:
-            summary = f"This {claim_type} claim appears to be LEGITIMATE with high confidence. The customer's documentation is consistent with their underwriting profile and no significant red flags were identified."
+            summary = f"This {claim_type} claim appears to be LEGITIMATE based on the available evidence."
         elif authenticity >= 0.65:
             summary = f"This {claim_type} claim has MODERATE legitimacy indicators. Some concerns were noted that warrant additional review, but no definitive fraud signals detected."
         elif authenticity >= 0.45:
             summary = f"This {claim_type} claim has ELEVATED RISK indicators. Multiple concerns were identified that require careful investigation before any approval."
         else:
-            summary = f"This {claim_type} claim has HIGH FRAUD PROBABILITY. Significant red flags detected including potential hidden pre-existing conditions and/or suspicious timing patterns."
+            summary = f"This {claim_type} claim has HIGH FRAUD PROBABILITY. Review the recorded findings before making a decision."
+        if not declarations_complete:
+            summary += " The available underwriting evidence does not establish whether conditions were disclosed."
         
         return summary, findings, red_flags, green_flags
     
