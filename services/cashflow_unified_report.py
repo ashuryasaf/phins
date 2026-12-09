@@ -329,17 +329,15 @@ def _supplier_payout_phase(phase: str) -> str:
     """Map settlement_status onto cashflow supplier buckets.
 
     ``pending`` (legacy total) is the sum of ready + awaiting + open.
-    Admin Process Payout only releases ``ready_for_payout``.
+    ``ready_for_payout`` matches Process Payout exactly
+    (``pending_admin_payout`` only — bare ``customer_approved`` stays in
+    ``open`` until ``complete_order`` stamps the admin-payable status).
     """
     if phase == "settled":
         return "settled"
     if phase in ("settlement_dispute", "settlement_rejected"):
         return "disputed"
-    # customer_approved is set after the customer (or admin override) releases
-    # settlement and before/as complete_order stamps pending_admin_payout —
-    # settlement_phase is already ready_for_payout; do not understate it as
-    # still waiting on the customer.
-    if phase in ("pending_admin_payout", "customer_approved"):
+    if phase == "pending_admin_payout":
         return "ready_for_payout"
     if phase == "awaiting_customer_approval":
         return "awaiting_customer"
@@ -429,7 +427,7 @@ def _marketplace_section(
             # Legacy total: everything not settled/disputed (statement owed line).
             "pending": _f(pending),
             "disputed": _f(disputed),
-            # Admin-actionable vs waiting on customer vs not yet requested.
+            # Admin-actionable vs waiting on customer vs not yet in Process Payout.
             "ready_for_payout": _f(ready_for_payout),
             "awaiting_customer": _f(awaiting_customer),
             "open": _f(open_due),
@@ -969,7 +967,7 @@ def unified_cashflow_report(
                     "book": "supplier",
                 },
                 {
-                    "label": "Supplier payouts not yet requested",
+                    "label": "Supplier payouts not yet in Process Payout queue",
                     "amount": marketplace["suppliers"]["open"],
                     "book": "supplier",
                 },

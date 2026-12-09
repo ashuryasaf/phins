@@ -363,7 +363,7 @@ def test_marketplace_commission_comes_out_of_the_bid():
     owed = next(s for s in report["statement"] if s["section"] == "Owed to suppliers, agents, and affiliates")
     assert {"label": "Supplier payouts ready for admin", "amount": 170.00, "book": "supplier"} in owed["lines"]
     assert {"label": "Supplier payouts awaiting customer approval", "amount": 0.00, "book": "supplier"} in owed["lines"]
-    assert {"label": "Supplier payouts not yet requested", "amount": 0.00, "book": "supplier"} in owed["lines"]
+    assert {"label": "Supplier payouts not yet in Process Payout queue", "amount": 0.00, "book": "supplier"} in owed["lines"]
 
 
 def test_marketplace_splits_awaiting_customer_from_admin_ready():
@@ -384,9 +384,10 @@ def test_marketplace_splits_awaiting_customer_from_admin_ready():
     report = unified_cashflow_report(orders=orders)
     suppliers = report["marketplace"]["suppliers"]
     assert suppliers["awaiting_customer"] == 85.00
-    # customer_approved counts with pending_admin_payout as admin-ready.
-    assert suppliers["ready_for_payout"] == 242.00
-    assert suppliers["open"] == 45.00
+    # ready_for_payout matches Process Payout (pending_admin_payout only).
+    assert suppliers["ready_for_payout"] == 170.00
+    # customer_approved stays open until complete_order stamps pending_admin_payout.
+    assert suppliers["open"] == 117.00
     assert suppliers["pending"] == 372.00
     assert _check(report, "supplier_payout_phases_tie")["ok"] is True
 

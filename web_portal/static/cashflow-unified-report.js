@@ -99,7 +99,7 @@
             card(
                 'Supplier payouts ready for admin',
                 suppliers.ready_for_payout != null ? suppliers.ready_for_payout : suppliers.pending,
-                'Process Payout on Supplier Settlements'
+                'Matches Process Payout on Supplier Settlements'
             ),
             card(
                 'Supplier payouts awaiting customer',
@@ -171,7 +171,7 @@
             + money(market.paid_externally) + '. Supplier payouts settled ' + money(suppliers.settled)
             + ', ready for admin ' + money(suppliers.ready_for_payout)
             + ', awaiting customer ' + money(suppliers.awaiting_customer)
-            + ', not yet requested ' + money(suppliers.open)
+            + ', not yet in Process Payout queue ' + money(suppliers.open)
             + ', disputed ' + money(suppliers.disputed)
             + ' (owed total ' + money(suppliers.pending) + ').';
         el('unified-suppliers').innerHTML = table(
