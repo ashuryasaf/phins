@@ -54,7 +54,9 @@ window.PhinsDeskOutcomes = (() => {
         [text('Customer price', 'מחיר ללקוח'), money(line.customer_price)],
         [text('Platform commission', 'עמלת הפלטפורמה'), money(line.commission)],
         [text('Supplier share', 'חלק הספק'), money(line.supplier_payout)],
-        [text('Pending settlement', 'ממתין לתשלום לספק'), money(line.pending)],
+        [text('Ready for admin payout', 'מוכן לתשלום מנהל'), money(line.ready_for_payout != null ? line.ready_for_payout : line.pending)],
+        [text('Awaiting customer approval', 'ממתין לאישור לקוח'), money(line.awaiting_customer || 0)],
+        [text('Not yet requested', 'טרם נדרש תשלום'), money(line.open || 0)],
         [text('Settled', 'שולם לספק'), money(line.settled)],
         [text('In dispute', 'סכום במחלוקת'), money(line.disputed)]
       ]);

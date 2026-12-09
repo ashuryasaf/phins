@@ -96,7 +96,16 @@
             card('Assets under management', funds.assets_under_management, 'investments and algo'),
             card('Management fee, per year', fee.annual_at_current_aum, (fee.annual_rate_pct || 0) + '% · accrual only'),
             card('Marketplace commission', market.commission, (market.orders || 0) + ' orders'),
-            card('Supplier payouts pending', suppliers.pending),
+            card(
+                'Supplier payouts ready for admin',
+                suppliers.ready_for_payout != null ? suppliers.ready_for_payout : suppliers.pending,
+                'Matches Process Payout on Supplier Settlements'
+            ),
+            card(
+                'Supplier payouts awaiting customer',
+                suppliers.awaiting_customer || 0,
+                'Not yet admin-payable'
+            ),
             card('Agent commission owed', agents.commission_owed),
             card('Withdrawals held', withdrawals.held, (withdrawals.flagged_for_retention || 0) + ' flagged')
         ].join('');
@@ -160,13 +169,21 @@
             + ' = commission ' + money(market.commission) + ' + supplier payout ' + money(market.supplier_payout)
             + '. Paid from health wallets ' + money(market.paid_from_health_wallet) + ', paid externally '
             + money(market.paid_externally) + '. Supplier payouts settled ' + money(suppliers.settled)
-            + ', pending ' + money(suppliers.pending) + ', disputed ' + money(suppliers.disputed) + '.';
+            + ', ready for admin ' + money(suppliers.ready_for_payout)
+            + ', awaiting customer ' + money(suppliers.awaiting_customer)
+            + ', not yet in Process Payout queue ' + money(suppliers.open)
+            + ', disputed ' + money(suppliers.disputed)
+            + ' (owed total ' + money(suppliers.pending) + ').';
         el('unified-suppliers').innerHTML = table(
-            ['Supplier', 'Customer price', 'Commission', 'Settled', 'Pending', 'Disputed'],
+            ['Supplier', 'Customer price', 'Commission', 'Settled', 'Ready for admin', 'Awaiting customer', 'Open', 'Disputed'],
             (suppliers.rows || []).map(function (row) {
                 return [
                     esc(row.name || row.supplier_id), money(row.gross), money(row.commission),
-                    money(row.settled), money(row.pending), money(row.disputed)
+                    money(row.settled),
+                    money(row.ready_for_payout),
+                    money(row.awaiting_customer),
+                    money(row.open),
+                    money(row.disputed)
                 ];
             })
         );

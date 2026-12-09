@@ -298,6 +298,10 @@ _UPGRADE_NEW_COLUMNS = [
     ('claims', 'extra', 'TEXT', None),
     ('underwriting_applications', 'extra', 'TEXT', None),
     ('bills', 'extra', 'TEXT', None),
+    # Supplier admin payout seal — blank+completed must not re-queue after pay.
+    ('supplier_orders', 'settlement_status', 'VARCHAR(50)', None),
+    ('supplier_orders', 'settled_at', 'VARCHAR(40)', None),
+    ('supplier_orders', 'settled_by', 'VARCHAR(100)', None),
 ]
 # Columns whose declared type must be widened on existing databases
 # (table_name, column_name, new_type).

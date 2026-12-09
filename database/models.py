@@ -1959,6 +1959,11 @@ class SupplierOrder(Base):
     cancelled_by = Column(String(50), nullable=True)  # customer, supplier, admin
     cancellation_reason = Column(Text, nullable=True)
     cancelled_date = Column(DateTime, nullable=True)
+
+    # Admin payout seal — durable so a restart cannot re-queue a paid order.
+    settlement_status = Column(String(50), nullable=True, index=True)
+    settled_at = Column(String(40), nullable=True)
+    settled_by = Column(String(100), nullable=True)
     
     # Timestamps
     created_date = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -2005,6 +2010,9 @@ class SupplierOrder(Base):
             'cancelled_by': self.cancelled_by,
             'cancellation_reason': self.cancellation_reason,
             'cancelled_date': self.cancelled_date.isoformat() if self.cancelled_date else None,
+            'settlement_status': self.settlement_status,
+            'settled_at': self.settled_at,
+            'settled_by': self.settled_by,
             'created_date': self.created_date.isoformat() if self.created_date else None,
             'updated_date': self.updated_date.isoformat() if self.updated_date else None
         }

@@ -300,9 +300,52 @@ def marketplace_outcomes(orders, offers, *, exclude_customer=None):
         if not gaps and currency != "unknown":
             book = _marketplace_section(rows)
             line.update({k: book[k] for k in ("customer_price", "commission", "supplier_payout", "orders_not_tying_count")})
-            line.update({k: book["suppliers"][k] for k in ("settled", "pending", "disputed")})
+            line.update({
+                k: book["suppliers"][k]
+                for k in (
+                    "settled", "pending", "disputed",
+                    "ready_for_payout", "awaiting_customer", "open",
+                )
+            })
         cash.append(line)
     return {"cash": cash, "lanes": lanes}
+
+
+def _effective_settlement_status(order: Mapping[str, Any]) -> str:
+    """Mirror ``normalize_supply_chain_order_row`` for cashflow phase mapping.
+
+    A completed order with no settlement_status is treated as
+    ``pending_admin_payout`` (legacy unpaid completed payout).
+    ``settled_at`` without a status still counts as settled so a lost stamp
+    cannot inflate ready-for-admin after a restart.
+    """
+    phase = _status(order, "settlement_status")
+    if phase:
+        return phase
+    if str(order.get("settled_at") or "").strip():
+        return "settled"
+    if _status(order) == "completed":
+        return "pending_admin_payout"
+    return phase
+
+
+def _supplier_payout_phase(phase: str) -> str:
+    """Map settlement_status onto cashflow supplier buckets.
+
+    ``pending`` (legacy total) is the sum of ready + awaiting + open.
+    ``ready_for_payout`` matches Process Payout exactly
+    (``pending_admin_payout`` only — bare ``customer_approved`` stays in
+    ``open`` until ``complete_order`` stamps the admin-payable status).
+    """
+    if phase == "settled":
+        return "settled"
+    if phase in ("settlement_dispute", "settlement_rejected"):
+        return "disputed"
+    if phase == "pending_admin_payout":
+        return "ready_for_payout"
+    if phase == "awaiting_customer_approval":
+        return "awaiting_customer"
+    return "open"
 
 
 def _marketplace_section(
@@ -311,7 +354,7 @@ def _marketplace_section(
 ) -> Dict[str, Any]:
     gross = commission = payout = wallet_funded = external = _ZERO
     void_gross = _ZERO
-    settled = pending = disputed = _ZERO
+    settled = disputed = ready_for_payout = awaiting_customer = open_due = _ZERO
     mismatched: List[str] = []
     counted = 0
     by_supplier: Dict[str, Dict[str, Decimal]] = {}
@@ -336,24 +379,30 @@ def _marketplace_section(
         external += _dec(order.get("external_payment_amount"))
         if abs(total - fee - due) > _CENT:
             mismatched.append(str(order.get("id") or ""))
-        phase = _status(order, "settlement_status")
-        if phase == "settled":
+        bucket = _supplier_payout_phase(_effective_settlement_status(order))
+        if bucket == "settled":
             settled += due
-            bucket = "settled"
-        elif phase in ("settlement_dispute", "settlement_rejected"):
+        elif bucket == "disputed":
             disputed += due
-            bucket = "disputed"
+        elif bucket == "ready_for_payout":
+            ready_for_payout += due
+        elif bucket == "awaiting_customer":
+            awaiting_customer += due
         else:
-            pending += due
-            bucket = "pending"
+            open_due += due
         supplier_id = str(order.get("supplier_id") or "")
         if supplier_id:
             slot = by_supplier.setdefault(supplier_id, {
-                "gross": _ZERO, "commission": _ZERO, "settled": _ZERO, "pending": _ZERO, "disputed": _ZERO,
+                "gross": _ZERO, "commission": _ZERO,
+                "settled": _ZERO, "pending": _ZERO, "disputed": _ZERO,
+                "ready_for_payout": _ZERO, "awaiting_customer": _ZERO, "open": _ZERO,
             })
             slot["gross"] += total
             slot["commission"] += fee
             slot[bucket] += due
+            if bucket in ("ready_for_payout", "awaiting_customer", "open"):
+                slot["pending"] += due
+    pending = ready_for_payout + awaiting_customer + open_due
     supplier_rows = []
     for supplier_id, slot in by_supplier.items():
         record = (suppliers or {}).get(supplier_id) if isinstance(suppliers, Mapping) else None
@@ -379,8 +428,13 @@ def _marketplace_section(
         "orders_not_tying_count": len(mismatched),
         "suppliers": {
             "settled": _f(settled),
+            # Legacy total: everything not settled/disputed (statement owed line).
             "pending": _f(pending),
             "disputed": _f(disputed),
+            # Admin-actionable vs waiting on customer vs not yet in Process Payout.
+            "ready_for_payout": _f(ready_for_payout),
+            "awaiting_customer": _f(awaiting_customer),
+            "open": _f(open_due),
             "rows": supplier_rows[:100],
             "supplier_count": len(supplier_rows),
         },
@@ -906,7 +960,21 @@ def unified_cashflow_report(
             "section": "Owed to suppliers, agents, and affiliates",
             "total": _f(third_party_owed),
             "lines": [
-                {"label": "Supplier payouts not yet settled", "amount": marketplace["suppliers"]["pending"], "book": "supplier"},
+                {
+                    "label": "Supplier payouts ready for admin",
+                    "amount": marketplace["suppliers"]["ready_for_payout"],
+                    "book": "supplier",
+                },
+                {
+                    "label": "Supplier payouts awaiting customer approval",
+                    "amount": marketplace["suppliers"]["awaiting_customer"],
+                    "book": "supplier",
+                },
+                {
+                    "label": "Supplier payouts not yet in Process Payout queue",
+                    "amount": marketplace["suppliers"]["open"],
+                    "book": "supplier",
+                },
                 {"label": "Agent commission accrued and payable", "amount": agents["commission_owed"], "book": "agent"},
                 {"label": "Acquisition rewards blocked", "amount": acquisition["blocked"], "book": "affiliate"},
                 {"label": "Acquisition rewards ready to release", "amount": acquisition["releasable"], "book": "affiliate"},
@@ -1002,6 +1070,28 @@ def unified_cashflow_report(
             marketplace["orders_not_tying_count"] == 0,
             "Each order's customer price equals commission plus supplier payout.",
             marketplace["price_minus_commission_and_payout"],
+        ),
+        _check(
+            "supplier_payout_phases_tie",
+            abs(
+                _dec(marketplace["suppliers"]["settled"])
+                + _dec(marketplace["suppliers"]["disputed"])
+                + _dec(marketplace["suppliers"]["pending"])
+                - _dec(marketplace["supplier_payout"])
+            ) <= _CENT
+            and abs(
+                _dec(marketplace["suppliers"]["ready_for_payout"])
+                + _dec(marketplace["suppliers"]["awaiting_customer"])
+                + _dec(marketplace["suppliers"]["open"])
+                - _dec(marketplace["suppliers"]["pending"])
+            ) <= _CENT,
+            "Supplier payout phases (settled, disputed, ready for admin, awaiting customer, open) equal supplier payout.",
+            (
+                _dec(marketplace["suppliers"]["settled"])
+                + _dec(marketplace["suppliers"]["disputed"])
+                + _dec(marketplace["suppliers"]["pending"])
+                - _dec(marketplace["supplier_payout"])
+            ),
         ),
         _check(
             "acquisition_expense_ties",
