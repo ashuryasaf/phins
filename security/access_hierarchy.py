@@ -121,6 +121,9 @@ SHARED_OPERATIONAL_PAGES: FrozenSet[str] = frozenset({
     "/billing.html",
     "/documents.html",
     "/customer-ai-report.html",
+    # Reports assembled from a customer's own uploads. The API serves the
+    # customer their own, and underwriting, claims and admin any customer's.
+    "/vault-report.html",
     "/risk-assessment-viewer.html",
     "/file-a-claim.html",
     "/claims-chat.html",
