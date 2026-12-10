@@ -2238,6 +2238,26 @@ except ImportError:
         api_wallet_withdrawal_post = None
         print("Warning: Wallet Withdrawal API not available.")
 
+# Customer data vault: reports assembled from a customer's uploaded documents.
+try:
+    from web_portal.api_customer_vault import (
+        API_PREFIXES as CUSTOMER_VAULT_API_PREFIXES,
+        dispatch_get as api_customer_vault_get,
+    )
+    customer_vault_enabled = True
+except ImportError:
+    try:
+        from api_customer_vault import (  # type: ignore
+            API_PREFIXES as CUSTOMER_VAULT_API_PREFIXES,
+            dispatch_get as api_customer_vault_get,
+        )
+        customer_vault_enabled = True
+    except ImportError:
+        customer_vault_enabled = False
+        CUSTOMER_VAULT_API_PREFIXES = ()
+        api_customer_vault_get = None
+        print("Warning: Customer Vault API not available.")
+
 # U12 strangler: thin finance / fiduciary / MGA money surfaces.
 try:
     from web_portal.api_finance import (
@@ -27873,6 +27893,18 @@ For claims or questions, please contact:
                 self._set_json_headers(500)
                 self.wfile.write(json.dumps({'error': 'Internal server error'}).encode('utf-8'))
                 return
+
+        # Customer data vault (GET): reports assembled from uploaded documents.
+        if customer_vault_enabled and api_customer_vault_get and path.startswith(CUSTOMER_VAULT_API_PREFIXES):
+            try:
+                status_code, response_data = api_customer_vault_get(path, session, qs)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("customer vault GET failed for %s", path)
+                status_code, response_data = 500, {'error': 'Internal server error'}
+            self._set_json_headers(status_code)
+            self.wfile.write(json.dumps(response_data, default=str).encode('utf-8'))
+            return
 
         # U12: thin finance / fiduciary / MGA GET dispatch (strangler).
         if finance_api_enabled and api_finance_get and path.startswith(FINANCE_API_PREFIXES):

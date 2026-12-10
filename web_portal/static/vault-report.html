@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PHINS — Customer data vault</title>
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    body { margin: 0; }
+    .vault-page { max-width: 1500px; margin: 0 auto; padding: 1.5rem; }
+    .page-header h1 { font-size: 1.8rem; margin: 0 0 0.3rem; }
+    .page-header p { color: #48566f; margin: 0 0 1.2rem; max-width: 900px; font-size: 0.95rem; line-height: 1.5; }
+
+    .vault-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 1.2rem; }
+    .vault-tabs .tab { padding: 8px 16px; border-radius: 999px; border: 1px solid #c7d3e6; background: #fff; color: #12203a;
+      font-weight: 600; font-size: 0.86rem; cursor: pointer; }
+    .vault-tabs .tab[disabled] { opacity: 0.55; cursor: default; }
+    .vault-tabs .tab small { font-weight: 500; opacity: 0.75; margin-left: 6px; }
+
+    .vault-layout { display: grid; grid-template-columns: 360px 1fr; gap: 1.25rem; align-items: start; }
+    @media (max-width: 1100px) { .vault-layout { grid-template-columns: 1fr; } }
+
+    .vault-card { background: #fff; border: 1px solid #d5deec; border-radius: 14px; padding: 1.1rem 1.2rem; margin-bottom: 1.1rem;
+      box-shadow: 0 2px 14px rgba(2, 8, 23, 0.06); }
+    .vault-card[hidden] { display: none; }
+    .vault-card h2 { font-size: 1rem; margin: 0 0 0.7rem; color: #0e2f63; }
+    .vault-card label { display: block; font-size: 0.78rem; font-weight: 600; color: #48566f; margin-bottom: 4px; }
+    .vault-card select, .vault-card input[type=text] { width: 100%; padding: 9px 10px; border: 1px solid #c7d3e6; border-radius: 8px;
+      font: inherit; background: #fff; color: #12203a; box-sizing: border-box; }
+    .vault-hint { font-size: 0.8rem; color: #5d6b84; line-height: 1.45; margin: 0.5rem 0 0; }
+    .vault-status { font-size: 0.82rem; margin-top: 0.6rem; min-height: 1.1em; color: #48566f; }
+    .vault-status.error { color: #9b2c2c; }
+    .vault-status.ok { color: #0f6b45; }
+
+    .vault-btn { display: inline-block; padding: 9px 16px; border-radius: 9px; border: 1px solid #0e2f63; background: #0e2f63; color: #fff;
+      font-weight: 600; font-size: 0.86rem; cursor: pointer; }
+    .vault-btn.gold { background: linear-gradient(180deg, #f7e2a0 0%, #e3bf6f 100%); color: #071022; border-color: transparent; }
+    .vault-btn.ghost { background: #fff; color: #0e2f63; }
+    .vault-btn[disabled] { opacity: 0.5; cursor: default; }
+
+    .vault-drop { border: 2px dashed #b9c8e0; border-radius: 12px; padding: 1rem; text-align: center; background: #f6f9ff; color: #48566f;
+      font-size: 0.86rem; }
+    .vault-drop.over { border-color: #e3bf6f; background: #fffaf0; }
+
+    .vault-tiles { display: grid; grid-template-columns: repeat(6, 1fr); gap: 0.8rem; margin-bottom: 1.1rem; }
+    @media (max-width: 1300px) { .vault-tiles { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 700px) { .vault-tiles { grid-template-columns: repeat(2, 1fr); } }
+    .vault-tiles .stat-card { padding: 0.95rem 1rem; }
+    .vault-tiles .stat-card .value { font-size: 1.55rem; font-weight: 700; }
+    .vault-tiles .stat-card .label { margin-top: 4px; }
+    .vault-tiles .stat-card.attention { border-color: rgba(227, 191, 111, 0.75) !important; }
+    .vault-tiles .stat-card.attention .value { color: #f7e2a0 !important; }
+
+    .vault-docs { list-style: none; margin: 0; padding: 0; }
+    .vault-docs li { padding: 9px 0; border-bottom: 1px solid #e6ecf5; font-size: 0.84rem; }
+    .vault-docs li:last-child { border-bottom: 0; }
+    .vault-docs .name { font-weight: 600; color: #12203a; word-break: break-word; unicode-bidi: plaintext; }
+    .vault-docs .meta { color: #5d6b84; font-size: 0.76rem; margin-top: 2px; }
+    .vault-chip { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.7rem; font-weight: 600; white-space: nowrap; }
+    .vault-chip.ok { background: #e3f4ec; color: #0f6b45; }
+    .vault-chip.review { background: #fbf1dc; color: #8a5a12; }
+    .vault-chip.alert { background: #fbe6e6; color: #9b2c2c; }
+    .vault-chip.plain { background: #eef1f6; color: #334155; }
+
+    .vault-report-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 0.8rem; }
+    .vault-report-head .seal { font-size: 0.76rem; color: #5d6b84; font-family: ui-monospace, Menlo, Consolas, monospace; }
+    #report-frame { width: 100%; min-height: 640px; border: 1px solid #d5deec; border-radius: 12px; background: #f5f7fb; display: block; }
+    .vault-empty { padding: 2.2rem 1rem; text-align: center; color: #5d6b84; font-size: 0.92rem; }
+    #report-frame[hidden], .vault-empty[hidden] { display: none; }
+  </style>
+  <link rel="stylesheet" href="/phins-theme.css">
+  <link rel="stylesheet" href="/phins-surface.css">
+</head>
+<body class="phins-unified">
+
+<header class="phins-header">
+  <div class="phins-header-inner">
+    <a href="/dashboard.html" class="phins-logo" data-phins-role-home="logo">
+      <div class="phins-logo-icon"><img src="/phins-logo.svg" alt="PHINS emblem" style="width:78%;height:78%;object-fit:contain;display:block;"></div>
+      <span class="phins-logo-text">PHINS</span>
+    </a>
+    <nav class="phins-nav">
+      <a href="/dashboard.html" data-phins-role-home="dashboard">Dashboard</a>
+      <a href="/assessment-center.html">Assessment Center</a>
+      <a href="/documents.html#archive">Document archive</a>
+      <span data-assessments-nav data-assessments-role="admin"></span>
+      <a href="#" class="btn-logout" id="logout-link">Logout</a>
+    </nav>
+  </div>
+</header>
+
+<div class="vault-page">
+  <div class="page-header">
+    <h1>Customer data vault</h1>
+    <p>Reports assembled from the documents a customer has uploaded. Every line of a report cites the line of the
+      document it was read from, and a document that does not belong to the customer is held.</p>
+  </div>
+
+  <div class="vault-tabs" role="tablist" aria-label="Report">
+    <button class="tab active" role="tab" aria-selected="true">Medical portfolio</button>
+    <button class="tab" role="tab" disabled>Financial review <small>planned</small></button>
+    <button class="tab" role="tab" disabled>Legal and claims <small>planned</small></button>
+    <button class="tab" role="tab" disabled>Credit <small>planned</small></button>
+  </div>
+
+  <div class="vault-layout">
+    <div>
+      <div class="vault-card" id="customer-card">
+        <h2>Customer</h2>
+        <div id="staff-picker" hidden>
+          <label for="customer-select">Customers with uploaded documents</label>
+          <select id="customer-select"></select>
+          <label for="customer-id" style="margin-top:10px;">Or a customer id</label>
+          <input type="text" id="customer-id" placeholder="CUST-…" autocomplete="off">
+          <div style="margin-top:10px;"><button class="vault-btn" id="open-customer">Open report</button></div>
+        </div>
+        <div id="own-label" class="vault-hint" hidden></div>
+      </div>
+
+      <div class="vault-card" id="upload-card">
+        <h2>Upload medical documents</h2>
+        <div class="vault-drop" id="drop-zone">
+          Discharge summary, visit summary, laboratory report or prescription.<br>
+          PDF, scan or photo, Word, or text — English or Hebrew.
+          <div style="margin-top:10px;">
+            <input type="file" id="file-input" multiple hidden>
+            <button class="vault-btn gold" id="choose-files">Choose files</button>
+          </div>
+        </div>
+        <div class="vault-status" id="upload-status" role="status"></div>
+        <p class="vault-hint">A file is stored once with its SHA-256 through the Assessment Center upload. The report reads
+          the stored bytes and withholds a file whose checksum no longer matches.</p>
+      </div>
+
+      <div class="vault-card">
+        <h2>Documents in this report</h2>
+        <ul class="vault-docs" id="doc-list"><li class="vault-hint">No report loaded.</li></ul>
+      </div>
+    </div>
+
+    <div>
+      <div class="vault-tiles" id="tiles"></div>
+      <div class="vault-card">
+        <div class="vault-report-head">
+          <div>
+            <h2 style="margin:0;">Medical portfolio</h2>
+            <div class="seal" id="seal-line"></div>
+          </div>
+          <div>
+            <button class="vault-btn ghost" id="refresh-report">Assemble again</button>
+            <button class="vault-btn ghost" id="print-report" disabled>Print</button>
+            <button class="vault-btn" id="open-document" disabled>Open as PHINS document</button>
+          </div>
+        </div>
+        <div class="vault-status" id="report-status" role="status"></div>
+        <iframe id="report-frame" title="Medical portfolio" hidden></iframe>
+        <div class="vault-empty" id="report-empty">Choose a customer to assemble the report.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var TOKEN = localStorage.getItem('phins_token') || '';
+  var STORED = (function () { try { return JSON.parse(localStorage.getItem('phins_session') || localStorage.getItem('session') || '{}'); } catch (e) { return {}; } })();
+  var STAFF_ROLES = ['admin', 'underwriter', 'underwriting_admin', 'claims', 'claims_agent', 'claims_manager'];
+  var role = String(STORED.role || '').toLowerCase();
+  var customerId = '';
+  var documentHtml = '';
+
+  if (!TOKEN) { window.location.href = '/login.html'; return; }
+
+  function $(id) { return document.getElementById(id); }
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+  }
+  function api(path, options) {
+    options = options || {};
+    options.headers = Object.assign({ 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' }, options.headers || {});
+    return fetch(path, options);
+  }
+  function setStatus(id, message, kind) {
+    var element = $(id);
+    element.textContent = message || '';
+    element.className = 'vault-status' + (kind ? ' ' + kind : '');
+  }
+  function isStaff() { return STAFF_ROLES.indexOf(role) !== -1; }
+
+  $('logout-link').addEventListener('click', function (event) {
+    event.preventDefault();
+    localStorage.removeItem('phins_token');
+    localStorage.removeItem('phins_session');
+    window.location.href = '/login.html';
+  });
+
+  function tile(value, label, attention) {
+    return '<div class="stat-card' + (attention ? ' attention' : '') + '"><div class="value">' + esc(value) +
+      '</div><div class="label">' + esc(label) + '</div></div>';
+  }
+
+  function documentState(doc) {
+    if (doc.integrity !== 'verified') return ['alert', 'Withheld'];
+    if (!doc.used) return ['plain', 'Not used'];
+    var owner = (doc.owner || {}).status;
+    if (owner === 'confirmed') return ['ok', 'Customer confirmed'];
+    if (owner === 'held') return ['alert', 'Held'];
+    return ['review', 'Owner not confirmed'];
+  }
+
+  function render(result) {
+    var report = result.report;
+    var summary = report.summary;
+    documentHtml = result.document_html;
+
+    $('tiles').innerHTML = [
+      tile(summary.documents_used + ' of ' + summary.documents_uploaded, 'Documents used'),
+      tile(summary.conditions, 'Conditions'),
+      tile(summary.medications, 'Medicines'),
+      tile(summary.lab_tests_outside_reference + ' of ' + summary.lab_tests, 'Lab tests outside reference', summary.lab_tests_outside_reference > 0),
+      tile(summary.items_for_review, 'For review', summary.items_for_review > 0),
+      tile(summary.contradictions, 'Disagreements', summary.contradictions > 0)
+    ].join('');
+
+    var list = report.documents.map(function (doc) {
+      var state = documentState(doc);
+      var owner = doc.owner || {};
+      var why = doc.reason || (owner.disagrees || []).concat(owner.agrees || [], owner.notes || [])[0] || '';
+      var described = doc.used ? esc(doc.type_label) + ' · ' + esc(doc.document_date || 'not dated') + ' · ' + esc(doc.read_by) : '';
+      return '<li><div class="name">' + esc(doc.file_name) + '</div>' +
+        '<div class="meta">' + described + '</div>' +
+        '<div class="meta"><span class="vault-chip ' + state[0] + '">' + state[1] + '</span> ' + esc(why) + '</div>' +
+        '<div class="meta">SHA-256 ' + esc(String(doc.sha256).slice(0, 16)) + '…</div></li>';
+    });
+    $('doc-list').innerHTML = list.join('') || '<li class="vault-hint">No documents are stored for this customer.</li>';
+
+    $('seal-line').textContent = 'report sha256 ' + report.seal.report_sha256.slice(0, 24) + '…';
+    var frame = $('report-frame');
+    frame.hidden = false;
+    $('report-empty').hidden = true;
+    frame.onload = function () {
+      try { frame.style.height = (frame.contentDocument.documentElement.scrollHeight + 24) + 'px'; } catch (e) { /* keep min-height */ }
+    };
+    frame.srcdoc = documentHtml;
+    $('print-report').disabled = false;
+    $('open-document').disabled = false;
+  }
+
+  function loadReport() {
+    if (!customerId && isStaff()) { setStatus('report-status', 'Choose a customer first.', 'error'); return Promise.resolve(); }
+    setStatus('report-status', 'Reading the stored documents…');
+    var target = isStaff() ? encodeURIComponent(customerId) : 'me';
+    return api('/api/vault/customer/' + target + '/reports/medical').then(function (response) {
+      return response.json().then(function (body) { return { ok: response.ok, status: response.status, body: body }; });
+    }).then(function (reply) {
+      if (reply.status === 401) { window.location.href = '/login.html'; return; }
+      if (!reply.ok) { setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error'); return; }
+      render(reply.body);
+      var when = new Date(reply.body.report.generated_at);
+      setStatus('report-status', 'Assembled ' + (isNaN(when) ? reply.body.report.generated_at : when.toLocaleString()) +
+        ' from the stored documents.', 'ok');
+      if (isStaff()) {
+        var url = new URL(window.location.href);
+        url.searchParams.set('customer_id', customerId);
+        window.history.replaceState({}, '', url);
+      }
+    }).catch(function () { setStatus('report-status', 'The report could not be assembled.', 'error'); });
+  }
+
+  function readBase64(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result).split(',')[1] || ''); };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function upload(files) {
+    files = Array.prototype.slice.call(files || []);
+    if (!files.length) return;
+    if (isStaff() && !customerId) { setStatus('upload-status', 'Choose a customer first.', 'error'); return; }
+    var done = 0, failed = [];
+    setStatus('upload-status', 'Storing 0 of ' + files.length + '…');
+    files.reduce(function (chain, file) {
+      return chain.then(function () { return readBase64(file); }).then(function (data) {
+        return api('/api/assessment-center/upload', { method: 'POST', body: JSON.stringify({
+          file_name: file.name, file_data_b64: data, mime_type: file.type || '', category: 'medical', customer_id: customerId
+        }) });
+      }).then(function (response) {
+        if (response.ok) { done += 1; return null; }
+        return response.json().catch(function () { return {}; }).then(function (body) { failed.push(file.name + ': ' + (body.error || response.status)); });
+      }).catch(function () { failed.push(file.name + ': not sent'); }).then(function () {
+        setStatus('upload-status', 'Storing ' + (done + failed.length) + ' of ' + files.length + '…');
+      });
+    }, Promise.resolve()).then(function () {
+      if (failed.length) setStatus('upload-status', done + ' stored. Not stored: ' + failed.join('; '), 'error');
+      else setStatus('upload-status', done + ' stored with their checksums.', 'ok');
+      $('file-input').value = '';
+      return loadReport();
+    });
+  }
+
+  $('choose-files').addEventListener('click', function () { $('file-input').click(); });
+  $('file-input').addEventListener('change', function () { upload(this.files); });
+  var zone = $('drop-zone');
+  ['dragenter', 'dragover'].forEach(function (name) {
+    zone.addEventListener(name, function (event) { event.preventDefault(); zone.classList.add('over'); });
+  });
+  ['dragleave', 'drop'].forEach(function (name) {
+    zone.addEventListener(name, function (event) { event.preventDefault(); zone.classList.remove('over'); });
+  });
+  zone.addEventListener('drop', function (event) { upload(event.dataTransfer.files); });
+
+  $('refresh-report').addEventListener('click', loadReport);
+  $('print-report').addEventListener('click', function () {
+    var frame = $('report-frame');
+    if (frame.contentWindow) { frame.contentWindow.focus(); frame.contentWindow.print(); }
+  });
+  $('open-document').addEventListener('click', function () {
+    if (!documentHtml) return;
+    var url = URL.createObjectURL(new Blob([documentHtml], { type: 'text/html' }));
+    window.open(url, '_blank');
+    setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+  });
+  $('open-customer').addEventListener('click', function () {
+    customerId = $('customer-id').value.trim() || $('customer-select').value;
+    loadReport();
+  });
+  $('customer-select').addEventListener('change', function () {
+    $('customer-id').value = '';
+    customerId = this.value;
+    loadReport();
+  });
+
+  function start() {
+    api('/api/assessment-center/me').then(function (response) {
+      if (response.status === 401) { window.location.href = '/login.html'; return null; }
+      return response.ok ? response.json() : {};
+    }).then(function (me) {
+      if (me === null) return;
+      role = String(me.role || role).toLowerCase();
+      if (!isStaff()) {
+        customerId = String(me.customer_id || STORED.customer_id || '');
+        $('own-label').hidden = false;
+        if (role === 'customer') {
+          $('own-label').textContent = 'Your own documents' + (me.display_label ? ' · ' + me.display_label : '') + '.';
+          loadReport();
+        } else {
+          $('own-label').textContent = 'This role cannot open a customer\'s medical portfolio. Underwriting, claims and admin can.';
+          $('upload-card').hidden = true;
+          $('refresh-report').disabled = true;
+          $('report-empty').textContent = 'Not available for this role.';
+        }
+        return;
+      }
+      $('staff-picker').hidden = false;
+      var wanted = new URL(window.location.href).searchParams.get('customer_id') || '';
+      api('/api/assessment-center/customers').then(function (response) { return response.ok ? response.json() : { items: [] }; })
+        .then(function (body) {
+          var items = body.items || [];
+          var select = $('customer-select');
+          select.innerHTML = '<option value="">— choose —</option>' + items.map(function (item) {
+            return '<option value="' + esc(item.customer_id) + '">' + esc(item.customer_id) + '</option>';
+          }).join('');
+          if (wanted) {
+            customerId = wanted;
+            select.value = wanted;
+            if (select.value !== wanted) $('customer-id').value = wanted;
+            loadReport();
+          }
+        });
+    });
+  }
+
+  start();
+})();
+</script>
+<script src="/assessments-nav.js"></script>
+<script src="/ui-clarity.js"></script>
+</body>
+</html>

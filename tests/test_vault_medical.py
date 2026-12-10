@@ -1,0 +1,489 @@
+"""Medical portfolio assembled from a customer's uploaded documents.
+
+Covers the reader, the extractor (English and Hebrew, negation, family
+history, the checks on values), the report (whose document it is, what is
+accepted, the seal, no plaintext national ID) and the API (who may read it).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import run_data_assessment_baseline as corpus  # noqa: E402
+
+from services import customer_identity_service as identity  # noqa: E402
+from services.document_processing_service import DocumentProcessingService  # noqa: E402
+from services.vault import medical_extract, medical_report  # noqa: E402
+from services.vault.reading import DocumentReading, _lines, read_document  # noqa: E402
+
+BASE_URL = os.environ.get("TEST_BASE_URL", "http://localhost:8000")
+NATIONAL_ID = corpus.NATIONAL_ID
+OTHER_ID = corpus._israeli_id("98765432")
+
+LAB_REPORT = f"""MACCABI HEALTHCARE SERVICES
+Laboratory Report
+Name: Daniel Levi   I.D. {NATIONAL_ID}   DOB: 14/03/1968
+Collected: 12/11/2026
+
+Test                 Result    Unit      Reference range
+Hemoglobin           13.1      g/dL      13.5-17.5
+Hemoglobin A1c       7.9       %         <5.7
+Creatinine           1.7       mg/dL     0.7-1.3
+Potassium            5.1       mmol/L    3.5-5.1
+Vitamin B12          310       pg/mL     200-900
+"""
+
+CARDIOLOGY_LETTER = f"""Cardiology Outpatient Clinic - Consultation Summary
+Patient name: Daniel Levi
+ID number: {NATIONAL_ID}
+Date of visit: 03/12/2026
+
+Background
+Known paroxysmal atrial fibrillation and type 2 diabetes. Status post CABG in 2019.
+He denies palpitations, syncope or shortness of breath. No evidence of heart failure.
+Brother had a myocardial infarction at age 55.
+
+Current medications
+1. Eliquis 5 mg BID
+2. Entresto 49/51 mg twice daily
+"""
+
+OTHER_PERSON_LAB = f"""MACCABI HEALTHCARE SERVICES
+Laboratory Report
+Name: Maya Levi   I.D. {OTHER_ID}   DOB: 02/05/1971
+Collected: 12/11/2026
+
+Test                 Result    Unit      Reference range
+Hemoglobin           11.2      g/dL      12.0-16.0
+TSH                  2.1       mIU/L     0.4-4.0
+"""
+
+
+def _reading(text: str, name: str = "note.txt") -> DocumentReading:
+    return DocumentReading(document_id="DOC-T", file_name=name, sha256="0" * 64, text=text,
+                           lines=_lines(text, []), method="plain text")
+
+
+def _extract(text: str):
+    return medical_extract.extract(_reading(text))
+
+
+def _facts(extraction, kind):
+    return [fact for fact in extraction.facts if fact.kind == kind]
+
+
+def _by_key(extraction, kind):
+    return {fact.key: fact for fact in _facts(extraction, kind)}
+
+
+@pytest.fixture
+def vault(tmp_path):
+    """A real document service in a temp folder, one customer with an identity on record."""
+    service = DocumentProcessingService(storage_root=str(tmp_path / "documents"))
+    customers = {"CUST-V1": {"id": "CUST-V1", "name": "Daniel Levi", "dob": "1968-03-14"}}
+    identity.set_identity(customers, "CUST-V1", NATIONAL_ID, "IL", source="admin", actor="test")
+
+    def upload(name: str, data, customer_id: str = "CUST-V1"):
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        return service.upload_document(
+            file_name=name, file_data_b64=base64.b64encode(raw).decode("ascii"), customer_id=customer_id,
+            uploaded_by="test", uploaded_by_role="admin", skip_processing=True)
+
+    def report():
+        return medical_report.report_for_customer("CUST-V1", customers["CUST-V1"], service)
+
+    return service, customers, upload, report
+
+
+# ── Extraction ────────────────────────────────────────────────────────────────
+
+def test_english_discharge_summary_is_read_with_its_codes_and_lines():
+    extraction = _extract(corpus.MEDICAL_EN)
+    assert extraction.document_type == "discharge_summary"
+    assert extraction.document_date == "2026-09-07"
+    assert extraction.patient["id_last4"] == NATIONAL_ID[-4:]
+    assert extraction.patient["id_check_digit_ok"] is True
+
+    conditions = [fact for fact in _facts(extraction, "condition")
+                  if fact.subject == "customer" and fact.assertion != "negated"]
+    assert {fact.code for fact in conditions} == {"I48.0", "E11.21", "N18.31", "E03.9"}
+    assert all(fact.basis in medical_extract.LABELLED and fact.line for fact in conditions)
+
+    medicines = _by_key(extraction, "medication")
+    assert sorted(medicines) == ["apixaban", "atorvastatin", "bisoprolol", "levothyroxine", "metformin"]
+    assert (medicines["levothyroxine"].value["dose"], medicines["levothyroxine"].value["dose_unit"]) == (75.0, "mcg")
+    assert medicines["apixaban"].code == "B01AF02"
+
+    labs = {fact.name: fact.value for fact in _facts(extraction, "lab")}
+    assert labs["HbA1c"]["value"] == 8.2 and labs["HbA1c"]["flag"] == "high"
+    assert labs["eGFR"]["value"] == 48 and labs["eGFR"]["flag"] == "low"
+    assert (labs["Creatinine"]["reference"]["low"], labs["Creatinine"]["reference"]["high"]) == (0.7, 1.3)
+
+    assert any(fact.kind == "allergy" and "penicillin" in fact.name.lower() for fact in extraction.facts)
+    assert any(fact.kind == "procedure" and fact.value.get("year") == 2019 for fact in extraction.facts)
+
+
+def test_a_denied_condition_and_a_relatives_condition_are_not_the_customers():
+    extraction = _extract(corpus.MEDICAL_EN)
+    own = {fact.name.lower() for fact in _facts(extraction, "condition")
+           if fact.subject == "customer" and fact.assertion != "negated"}
+    assert not any("cancer" in name or "stroke" in name or "chest pain" in name for name in own)
+
+    denied = {fact.name.lower() for fact in _facts(extraction, "condition")
+              if fact.subject == "customer" and fact.assertion == "negated"}
+    assert any("cancer" in name for name in denied)
+    assert any("chest pain" in name for name in denied)
+
+    family = {(fact.subject, fact.name.lower()) for fact in _facts(extraction, "condition")
+              if fact.subject != "customer"}
+    assert ("relative:father", "stroke") in family
+    assert ("relative:mother", "breast cancer") in family
+
+
+def test_hebrew_visit_summary_is_read_the_same_way():
+    extraction = _extract(corpus.MEDICAL_HE)
+    assert extraction.document_date == "2026-10-21"
+    own = {fact.code for fact in _facts(extraction, "condition")
+           if fact.subject == "customer" and fact.assertion != "negated"}
+    assert {"I10", "G47.3"} <= own
+    assert any(code.startswith("E11") for code in own)
+    assert any(code.startswith("N18") for code in own)
+
+    denied = [fact for fact in _facts(extraction, "condition") if fact.assertion == "negated"]
+    assert {fact.code for fact in denied} >= {"C80", "R07.4"}
+    assert any(fact.subject == "relative:father" and fact.code == "I64" for fact in _facts(extraction, "condition"))
+
+    medicines = _by_key(extraction, "medication")
+    assert sorted(medicines) == ["apixaban", "levothyroxine", "metformin"]
+    assert medicines["metformin"].value["dose"] == 850.0
+    assert any(fact.kind == "functional" and fact.value.get("percent") == 30 for fact in extraction.facts)
+
+
+def test_hebrew_negation_does_not_fire_inside_another_word():
+    # "לאחר" (after) begins with the letters of "לא" (no).
+    extraction = _extract("סיכום ביקור\nאבחנות:\n1. סוכרת סוג 2\nרקע: לאחר אשפוז, יתר לחץ דם מאוזן.\n")
+    conditions = _facts(extraction, "condition")
+    assert conditions and all(fact.assertion != "negated" for fact in conditions)
+
+
+def test_values_that_cannot_be_right_are_kept_for_review_not_corrected():
+    extraction = _extract(
+        "Laboratory Report\nDate: 01/02/2026\n"
+        "Test   Result   Units   Reference\n"
+        "Potassium   51   mmol/L   3.5-5.1\n"
+        "Sodium   139   mmol/L   135-145\n"
+        "\nVITALS\nBlood pressure 80/120 mmHg.\n")
+    labs = {fact.name: fact for fact in _facts(extraction, "lab")}
+    assert labs["Potassium"].value["value"] == 51 and labs["Potassium"].problems
+    assert not labs["Sodium"].problems
+    pressure = next(fact for fact in _facts(extraction, "vital") if "pressure" in fact.name.lower())
+    assert pressure.problems
+
+
+def test_a_combination_strength_is_kept_as_printed():
+    extraction = _extract(CARDIOLOGY_LETTER)
+    entresto = next(fact for fact in _facts(extraction, "medication") if "entresto" in fact.name.lower())
+    assert "49/51" in json.dumps(entresto.value)
+    assert entresto.value.get("dose") != 51
+
+
+def test_an_unknown_lab_row_is_kept_uncoded():
+    extraction = _extract(LAB_REPORT)
+    b12 = next(fact for fact in _facts(extraction, "lab") if "b12" in fact.name.lower())
+    assert b12.value["value"] == 310 and b12.value["unit"] == "pg/mL" and not b12.code
+
+
+def test_long_digit_runs_are_redacted_in_quotes():
+    assert NATIONAL_ID not in medical_extract.redact(f"ID: {NATIONAL_ID} seen")
+    assert medical_extract.redact(f"ID: {NATIONAL_ID}").endswith(NATIONAL_ID[-4:])
+    assert medical_extract.israeli_id_valid(NATIONAL_ID)
+    assert not medical_extract.israeli_id_valid(NATIONAL_ID[:-1] + str((int(NATIONAL_ID[-1]) + 1) % 10))
+
+
+# ── Reading stored files ──────────────────────────────────────────────────────
+
+def test_a_pdf_is_read_with_page_and_line(vault):
+    service, _customers, upload, _report = vault
+    result = upload("discharge.pdf", corpus._pdf_bytes(corpus.MEDICAL_EN))
+    record = service.get_document(result.document_id, include_data=True)
+    reading = read_document(record, base64.b64decode(record["data"]), service)
+    assert reading.method == "PDF text" and not reading.unreadable
+    line = next(line for line in reading.lines if "Apixaban" in line.text)
+    assert line.page == 1 and line.number > 1
+    assert reading.text[line.start:line.end] == line.text
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="Tesseract is not installed")
+def test_a_scan_gives_the_same_facts_as_its_text(vault):
+    _service, _customers, upload, report = vault
+    upload("discharge.txt", corpus.MEDICAL_EN)
+    upload("discharge_scan.png", corpus._scan_bytes(corpus.MEDICAL_EN))
+    rows = {row["file_name"]: row for row in report()["report"]["documents"]}
+    assert rows["discharge_scan.png"]["read_by"].startswith("OCR")
+    assert rows["discharge_scan.png"]["facts"] == rows["discharge.txt"]["facts"] > 20
+
+
+# ── The report ────────────────────────────────────────────────────────────────
+
+def test_report_from_uploads_is_sealed_and_repeatable(vault):
+    _service, _customers, upload, report = vault
+    upload("discharge.pdf", corpus._pdf_bytes(corpus.MEDICAL_EN))
+    upload("sikum.txt", corpus.MEDICAL_HE)
+    upload("labs.txt", LAB_REPORT)
+    first = report()
+    again = report()
+    body = first["report"]
+
+    assert body["summary"]["documents_used"] == 3
+    assert body["summary"]["contradictions"] == 0
+    assert medical_report.verify_seal(body)
+    assert again["report"]["seal"] == body["seal"]
+    assert again["report"]["generated_at"]
+
+    names = {item["name"] for item in body["conditions"]}
+    assert {"Atrial fibrillation", "Hypothyroidism", "Hypertension"} <= names
+    assert all(item["evidence"] for section in ("conditions", "medications", "labs") for item in body[section])
+    cited = {ref for item in body["conditions"] for ref in item["evidence"]}
+    assert cited <= {row["ref"] for row in body["evidence"]}
+
+    hba1c = next(item for item in body["labs"] if item["name"] == "HbA1c")
+    assert [row["date"] for row in hba1c["results"]] == ["2026-09-07", "2026-10-21", "2026-11-12"]
+
+    tampered = json.loads(json.dumps(body))
+    tampered["conditions"][0]["name"] = "Something else"
+    assert not medical_report.verify_seal(tampered)
+
+
+def test_the_national_id_is_never_in_the_report(vault):
+    _service, _customers, upload, report = vault
+    upload("discharge.txt", corpus.MEDICAL_EN)
+    upload("other.txt", OTHER_PERSON_LAB)
+    out = report()
+    text = json.dumps(out, ensure_ascii=False)
+    assert NATIONAL_ID not in text and OTHER_ID not in text
+    assert NATIONAL_ID[-4:] in out["document_html"]
+    assert "phins-document" in out["document_html"] or "PHINS" in out["document_html"]
+
+
+def test_another_persons_document_is_held_and_adds_nothing(vault):
+    _service, _customers, upload, report = vault
+    upload("labs.txt", LAB_REPORT)
+    upload("other.txt", OTHER_PERSON_LAB)
+    body = report()["report"]
+
+    held = next(row for row in body["documents"] if row["file_name"] == "other.txt")
+    assert held["owner"]["status"] == "held"
+    assert body["summary"]["documents_held"] == 1 and body["summary"]["documents_used"] == 1
+
+    haemoglobin = next(item for item in body["labs"] if item["name"].lower().startswith("h") and "globin" in item["name"].lower()
+                       and "a1c" not in item["name"].lower())
+    assert [row["text"] for row in haemoglobin["results"]] == ["13.1 g/dL"]
+    assert not any(item["name"] == "TSH" for item in body["labs"])
+    assert body["contradictions"] == []
+    assert any(row["section"] == "Documents" and row["item"] == "other.txt" for row in body["for_review"])
+
+
+def test_a_document_with_no_identity_on_it_is_not_accepted_on_its_own(vault):
+    _service, _customers, upload, report = vault
+    upload("anonymous.txt", "Visit summary\nDate: 01/02/2026\nDIAGNOSES\n1. Hypertension (I10)\n")
+    body = report()["report"]
+    row = body["documents"][0]
+    assert row["owner"]["status"] == "unconfirmed"
+    assert [item["status"] for item in body["conditions"]] == [medical_report.REVIEW]
+    assert body["summary"]["items_accepted"] == 0
+
+
+def test_a_single_sentence_is_for_review_until_a_second_source_agrees(vault):
+    _service, _customers, upload, report = vault
+    upload("cardiology.txt", CARDIOLOGY_LETTER)
+    body = report()["report"]
+    brother = next(item for item in body["family_history"] if item["relative"] == "brother")
+    assert brother["status"] == medical_report.REVIEW
+    assert not any("infarction" in item["name"].lower() for item in body["conditions"])
+    assert any("heart failure" in item["name"].lower() for item in body["negative_findings"])
+    assert not any("heart failure" in item["name"].lower() for item in body["conditions"])
+
+
+def test_a_file_whose_bytes_changed_is_withheld(vault):
+    service, _customers, upload, report = vault
+    result = upload("discharge.txt", corpus.MEDICAL_EN)
+    record = service.get_document(result.document_id)
+    path = Path(record["storage_path"])
+    path.write_text(corpus.MEDICAL_EN.replace("Hypothyroidism", "Hyperthyroidism"), encoding="utf-8")
+
+    body = report()["report"]
+    assert body["documents"][0]["integrity"] != "verified"
+    assert body["summary"]["documents_withheld"] == 1 and body["summary"]["documents_used"] == 0
+    assert body["conditions"] == [] and body["medications"] == []
+
+
+def test_files_that_are_not_medical_or_not_readable_are_listed_and_not_used(vault):
+    _service, _customers, upload, report = vault
+    upload("statement.txt", "Bank Hapoalim\nAccount holder Daniel Levi\nOpening balance 18450.00\n")
+    upload("book.xlsx", b"PK\x03\x04 not a workbook this reader opens")
+    body = report()["report"]
+    reasons = {row["file_name"]: row["reason"] for row in body["documents"]}
+    assert reasons["statement.txt"].startswith("not a medical document")
+    assert reasons["book.xlsx"].startswith("not read")
+    assert body["summary"]["documents_used"] == 0 and body["summary"]["documents_uploaded"] == 2
+
+
+def test_the_order_documents_arrive_in_does_not_change_the_checksum(vault):
+    service, customers, upload, _report = vault
+    upload("discharge.txt", corpus.MEDICAL_EN)
+    upload("sikum.txt", corpus.MEDICAL_HE)
+    documents = medical_report.assess_customer_documents("CUST-V1", customers["CUST-V1"], service)
+    forward = medical_report.build_report("CUST-V1", customers["CUST-V1"], documents)
+    backward = medical_report.build_report("CUST-V1", customers["CUST-V1"], list(reversed(documents)))
+    assert forward["seal"] == backward["seal"]
+
+
+def test_mislaka_documents_are_left_out(vault):
+    service, customers, upload, _report = vault
+    upload("discharge.txt", corpus.MEDICAL_EN)
+    seen = {}
+    real = service.list_documents
+
+    def spy(**kwargs):
+        seen.update(kwargs)
+        return real(**kwargs)
+
+    service.list_documents = spy
+    medical_report.assess_customer_documents("CUST-V1", customers["CUST-V1"], service)
+    assert seen.get("exclude_personal_mislaka") is True
+
+
+# ── The API ───────────────────────────────────────────────────────────────────
+
+import web_portal.server as portal  # noqa: E402
+from web_portal import api_customer_vault  # noqa: E402
+
+
+def _keep_sessions() -> None:
+    marked = getattr(portal, "_TEST_PORTS_INITIALIZED", None)
+    if isinstance(marked, set):
+        marked.add(int(os.environ.get("TEST_PORT", "8000")))
+
+
+def _session(role: str, username: str, customer_id=None) -> dict:
+    token = f"phins_vault-{role}-{customer_id or 'staff'}"
+    portal.SESSIONS[token] = {"username": username, "role": role, "customer_id": customer_id,
+                              "expires": "2099-01-01T00:00:00"}
+    if role == "customer":
+        portal.USERS[username] = {**portal.hash_password("does-not-matter"), "role": "customer",
+                                  "name": "Daniel Levi", "customer_id": customer_id}
+    _keep_sessions()
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def served_customer():
+    """A portal customer with an identity on record and one uploaded document."""
+    customer_id = "CUST-VAULT-API"
+    portal.CUSTOMERS[customer_id] = {"id": customer_id, "name": "Daniel Levi", "dob": "1968-03-14",
+                                     "email": "vault.api@example.com"}
+    identity.set_identity(portal.CUSTOMERS, customer_id, NATIONAL_ID, "IL", source="admin", actor="test")
+    headers = _session("customer", "vault.api@example.com", customer_id)
+    response = requests.post(f"{BASE_URL}/api/assessment-center/upload", headers=headers, json={
+        "file_name": "discharge_summary.txt", "mime_type": "text/plain", "category": "medical",
+        "file_data_b64": base64.b64encode(corpus.MEDICAL_EN.encode("utf-8")).decode("ascii"),
+        "customer_id": customer_id,
+    })
+    assert response.status_code == 201, response.text
+    return customer_id, headers
+
+
+def _url(customer: str) -> str:
+    return f"{BASE_URL}/api/vault/customer/{customer}/reports/medical"
+
+
+def test_api_serves_the_customer_their_own_report(served_customer):
+    customer_id, headers = served_customer
+    response = requests.get(_url("me"), headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["report"]["customer"]["customer_id"] == customer_id
+    assert body["report"]["summary"]["documents_used"] == 1
+    assert body["report"]["documents"][0]["owner"]["status"] == "confirmed"
+    assert "Medical portfolio" in body["document_html"]
+    assert NATIONAL_ID not in response.text
+    assert requests.get(_url(customer_id), headers=headers).status_code == 200
+
+
+def test_api_refuses_anonymous_other_customers_and_other_roles(served_customer):
+    customer_id, headers = served_customer
+    assert requests.get(_url("me")).status_code == 401
+    refused = requests.get(_url("CUST-SOMEONE-ELSE"), headers=headers)
+    assert refused.status_code == 403 and "error" in refused.json()
+
+    for role in ("actuary", "analyst", "accountant", "agent", "supplier"):
+        response = requests.get(_url(customer_id), headers=_session(role, f"{role}-user"))
+        assert response.status_code == 403, (role, response.text)
+        assert "report" not in response.json()
+
+
+def test_api_serves_underwriting_claims_and_admin_and_records_the_read(served_customer):
+    customer_id, _headers = served_customer
+    for role in ("admin", "underwriter", "claims"):
+        response = requests.get(_url(customer_id), headers=_session(role, f"{role}-reader"))
+        assert response.status_code == 200, (role, response.text)
+        checksum = response.json()["report"]["seal"]["report_sha256"]
+        rows = [row for row in portal.audit.recent(200) if row.get("action") == "vault.medical_report.read"
+                and row.get("actor") == f"{role}-reader"]
+        assert rows and rows[-1]["entity_id"] == customer_id
+        assert rows[-1]["details"]["report_sha256"] == checksum
+        assert rows[-1]["details"]["role"] == role
+
+    admin = _session("admin", "admin-reader")
+    assert requests.get(_url("me"), headers=admin).status_code == 400
+    assert requests.get(_url("CUST-DOES-NOT-EXIST"), headers=admin).status_code == 404
+    assert requests.get(f"{BASE_URL}/api/vault/unknown", headers=admin).status_code == 404
+
+
+def test_a_staff_read_is_not_served_when_the_audit_row_is_refused(served_customer, monkeypatch):
+    customer_id, _headers = served_customer
+
+    class Refusing:
+        def log(self, **_row):
+            raise RuntimeError("audit store is down")
+
+    monkeypatch.setattr(portal, "audit", Refusing())
+    status, body = api_customer_vault.dispatch_get(
+        f"/api/vault/customer/{customer_id}/reports/medical", {"role": "admin", "username": "admin"}, {})
+    assert status == 503 and "report" not in body
+
+
+def test_the_page_is_served_in_the_unified_shell_and_linked():
+    page = requests.get(f"{BASE_URL}/vault-report.html")
+    assert page.status_code == 200
+    html = page.text
+    assert '<body class="phins-unified">' in html
+    for asset in ("/phins-theme.css", "/phins-surface.css", "/ui-clarity.js", "/assessments-nav.js", "/phins-logo.svg"):
+        assert asset in html
+    assert "/api/vault/customer/" in html and "/api/assessment-center/upload" in html
+    assert "mislaka" not in html.lower()
+    assert 'href="/vault-report.html"' in requests.get(f"{BASE_URL}/assessment-center.html").text
+
+    from security import access_hierarchy
+    assert "/vault-report.html" in access_hierarchy.SHARED_OPERATIONAL_PAGES
+
+
+def test_text_from_an_uploaded_file_is_escaped_in_the_document(vault):
+    _service, _customers, upload, report = vault
+    hostile = corpus.MEDICAL_EN.replace("Hypothyroidism (E03.9)", 'Hypothyroidism <img src=x onerror="alert(1)"> (E03.9)')
+    hostile = hostile.replace("Penicillin (rash)", "Penicillin <script>alert(2)</script>")
+    upload('<svg onload="alert(3)">.txt', hostile)
+    html = report()["document_html"]
+    assert "<img src=x" not in html and "<script>alert(2)" not in html and "<svg onload" not in html
+    assert "&lt;img src=x" in html or "onerror" not in html
