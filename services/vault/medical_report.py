@@ -620,6 +620,8 @@ _STYLE = """<style>
 .vault-printed{unicode-bidi:plaintext}
 .phins-doc h2{margin-top:26px;border-bottom:2px solid var(--phins-gold);padding-bottom:4px}
 .phins-doc td{vertical-align:top}
+.phins-doc .metric-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media (max-width:560px){.phins-doc .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>"""
 
 _RELATIVE_LABELS = {"unspecified": "Family member (not named)"}
