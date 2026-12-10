@@ -166,7 +166,8 @@
 
   var TOKEN = localStorage.getItem('phins_token') || '';
   var STORED = (function () { try { return JSON.parse(localStorage.getItem('phins_session') || localStorage.getItem('session') || '{}'); } catch (e) { return {}; } })();
-  var STAFF_ROLES = ['admin', 'underwriter', 'underwriting_admin', 'claims', 'claims_agent', 'claims_manager'];
+  // The same roles as MEDICAL_STAFF_ROLES in web_portal/api_customer_vault.py; a test compares the two.
+  var STAFF_ROLES = ['admin', 'underwriter', 'underwriting_admin', 'claims', 'claims_adjuster', 'claims_agent', 'claims_manager'];
   var role = String(STORED.role || '').toLowerCase();
   var customerId = '';
   var documentHtml = '';

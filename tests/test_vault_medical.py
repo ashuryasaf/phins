@@ -517,6 +517,15 @@ def test_the_page_is_served_in_the_unified_shell_and_linked():
     assert "/vault-report.html" in access_hierarchy.SHARED_OPERATIONAL_PAGES
 
 
+def test_the_page_offers_the_staff_view_to_every_role_the_api_serves():
+    import re
+
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    listed = re.search(r"var STAFF_ROLES = \[([^\]]*)\];", html)
+    assert listed, "the page no longer lists its staff roles"
+    assert set(re.findall(r"'([a-z_]+)'", listed.group(1))) == set(api_customer_vault.MEDICAL_STAFF_ROLES)
+
+
 def test_text_from_an_uploaded_file_is_escaped_in_the_document(vault):
     _service, _customers, upload, report = vault
     hostile = corpus.MEDICAL_EN.replace("Hypothyroidism (E03.9)", 'Hypothyroidism <img src=x onerror="alert(1)"> (E03.9)')
