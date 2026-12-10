@@ -96,7 +96,7 @@ Scanned variants need `tesseract` with `heb` and `eng`; without it they are repo
 
 | # | Defect | Where |
 |---|---|---|
-| D1 | Document bytes live on disk only. The `documents` table holds a path and checksums, no bytes. A redeploy without a volume loses the files. Media already has the fix (`media_library_blobs`). | `services/document_processing_service.py`, `database/models.py` `Document` |
+| D1 | The record of an upload does not survive a restart of the web server. Every call to `get_document_service()` under `web_portal/` passes no database, so the record (file name, checksums, customer, path) is kept in process memory and the `documents` table stays empty; only `scripts/run_document_worker.py` passes one. The bytes are on disk only, with no copy in the database, so a redeploy without a volume loses the files as well. Measured on 10 December 2026 with `USE_DATABASE=true` (SQLite): six uploads through `POST /api/assessment-center/upload`, 0 rows in `documents`; after a restart the customer's document list is empty, the six files are still on disk, and the profile still carries 42 facts that cite documents the service can no longer find. Media already has the fix for bytes (`media_library_blobs`). | `services/document_processing_service.py` (`_persist_record`, `get_document_service`), `web_portal/server.py`, `web_portal/api_assessment_center.py`, `database/models.py` `Document` |
 | D2 | A document whose bytes fail their checksum is still returned, with `integrity_warning`. | `DocumentProcessingService.get_document` |
 | D3 | A fact file whose checksum fails is loaded ("Loading anyway"). | `services/assessment_center_service.py` (fact store load) |
 | D4 | Facts are capped at 5,000 per customer and the oldest are trimmed. A cold start loads at most 10,000 fact files. | `MAX_FACTS_PER_CUSTOMER`, `MAX_FACTS_LOAD_FILES` |
@@ -108,6 +108,7 @@ Scanned variants need `tesseract` with `heb` and `eng`; without it they are repo
 | D10 | Three risk engines, three scales, different band cut-offs, no shared result. The identity score on the risk viewer is a constant (0.95 or 0.50). | `assessment_center_service`, `underwriting_risk_scoring`, `risk_reports/analysis.py`, `server.py` |
 | D11 | The workbench fuses three APIs in the browser. `/api/reports/list` is not filtered by the selected customer. | `unified-workbench.html` |
 | D12 | `/customer-ai-report.html` reads no document. Its "AI insights" are threshold rules on ledger totals. | `GET /api/customer/ai-report` |
+| D13 | The customer profile returns ID numbers read from documents in full (`identity.id_numbers[].value`, and again under `contact.phones`), including the number on a document that names another person (`matches_master: false`). Measured on the same run with the customer's own session. | `GET /api/assessment-center/customer/{id}/profile` |
 
 ---
 
@@ -193,7 +194,7 @@ A proposed rubric. The weights are the owner's to change.
 | Durability of bytes and assessments | 15 | 3 | D1, D4, D5, D6 | bytes and every assessment survive a redeploy; nothing trimmed |
 | Integrity and lineage | 10 | 2 | D2, D3; no reader or extractor version | mismatch withheld everywhere; every fact reproducible from hash and versions |
 | Privacy and discreet use | 10 | 3 | facts encrypted, documents not; role checks, no purpose, no access log | bytes encrypted; purpose grants; access log the customer can read |
-| Customer view and assembled reports | 10 | 1 | D11, D12 | one customer record; reports per domain from it |
+| Customer view and assembled reports | 10 | 1 | D11, D12, D13 | one customer record; reports per domain from it |
 | **Total** | **100** | **18** | | **≥ 95** |
 
 The owner's grade is 1/10; this rubric puts today at 18/100. The 9.5 for Mislaka is the owner's grade and was not measured with this rubric.
@@ -460,13 +461,13 @@ Each unit lands with its tests, keeps both the in-memory and the database flows 
 |---|---|---|---|
 | **U0** | Baseline harness and this plan | `scripts/run_data_assessment_baseline.py`, this file | done in this pull request |
 | **U1** | Golden corpus and CI gate | `tests/golden/data_assessment/` (the corpus and truth as fixtures, plus a hard tier: skewed and noisy scans, multi-page PDF, a two-column Hebrew page, synthetic speech, a handwritten sample), `services/agent_eval.py` (agent `data_assessment`), `.github/workflows/agent_golden_sets.yml` | the score is recorded in CI and cannot go down |
-| **U2** | Vault bytes | `database/vault_models.py`, `database/repositories/vault_repository.py`, `services/vault/objects.py`, `services/vault/intake.py`; `DocumentProcessingService` calls intake; scanner on every rail; fail-closed read; import of existing bytes | AE6, AE7, AE9; D1, D2, D7, D8 closed |
+| **U2** | Vault bytes | `database/vault_models.py`, `database/repositories/vault_repository.py`, `services/vault/objects.py`, `services/vault/intake.py`; `DocumentProcessingService` calls intake; scanner on every rail; fail-closed read; the upload record is written to the database before the upload answers; import of existing bytes, with records rebuilt from the files on disk and the stored facts where the record is gone | AE6, AE7, AE9; D1, D2, D7, D8 closed; a restart test (upload, new process, same list and same checksums) |
 | **U3** | Reading | `services/vault/reading/{model,pdf,image,sheet,office,email,archive,media,dicom,mislaka}.py`, reading cache | every corpus file has a reading with locators, or a recorded reason; D9 closed |
 | **U4** | Understanding (deterministic) | `schemas/vault/*.json`, `services/vault/understanding/{typing,structural,language,assertion,validators,accept}.py`, vocabularies under `services/vault/vocab/`, `customer_vault_facts` | AE1–AE5; recall ≥ 95% on typed and clean-scan tiers; 0 wrong, 0 misattributed among accepted; hard tier reported |
 | **U5** | Customer record | `services/vault/record.py`, contradiction listing, whose-document check, ledger anchor | same facts give the same `input_hash`; a contradiction is listed with both sources; D3, D4, D5 closed |
 | **U6** | Reports | `services/vault/reports/{medical,financial,credit,legal,employment,insurance,personal,underwriting_file,claims_file}.py`, `customer_vault_reports` | same record version gives the same report hash; D6 closed |
 | **U7** | Access | `services/vault/access.py`, purpose table, `customer_vault_access_log`, API in `web_portal/api_customer_vault.py` | AE8; a staff read with no purpose is refused; the customer reads their log |
-| **U8** | Pages | the four pages in Layer 7; `web_portal/api_assessment_center.py` reads the record in `on` mode | D10 (one source), D11, D12 closed |
+| **U8** | Pages | the four pages in Layer 7; `web_portal/api_assessment_center.py` reads the record in `on` mode | D10 (one source), D11, D12, D13 closed |
 | **U9** | Risk engines read the record | `assessment_center_service.compute_risk_indicators`, `underwriting_risk_scoring`, `risk_reports/analysis.py` take accepted affirmed facts about the customer | the corpus customer no longer scores 1.0 from a relative's stroke; each score states its scale |
 | **U10** | Learning | review queue UI and API, template and vocabulary proposals, calibration replay, promotion route | a promoted template reads the next file of that layout; every promotion is in `ai_decision_log` |
 | **U11** | Model-assisted extraction (if O1 allows) | `services/vault/understanding/model.py`, prompts under `prompts/vault/` | AE10; shadow scores published before any acceptance |
