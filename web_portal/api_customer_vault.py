@@ -15,6 +15,11 @@ Who may read it:
 
 Actuary and analyst roles read aggregates elsewhere and are refused here.
 Nothing is written to the customer's documents, facts or identity.
+
+The report covers the documents ``DocumentProcessingService`` lists for the
+customer. The web server gives that service no database, so its record of an
+upload is in process memory and the report is empty after a restart; the
+files stay on disk. Design defect D1, closed by the vault object store (U2).
 """
 
 from __future__ import annotations
