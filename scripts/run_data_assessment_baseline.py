@@ -18,8 +18,9 @@ classification and score can be read beside the Assessment Center result.
 
 The run is isolated: documents and facts go to a temporary directory, no
 database is opened, and nothing in the checkout is written. No external
-provider is called. Scanned variants need ``tesseract`` (heb+eng) on PATH;
-without it they are reported as skipped.
+provider is called. Scanned variants need ``tesseract`` with every language
+the platform asks it for (``PHINS_OCR_LANGS``, default heb+eng+ara) and the
+DejaVu fonts; without them they are reported as skipped, with the reason.
 
 Usage:
   python3 scripts/run_data_assessment_baseline.py
@@ -39,6 +40,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -504,39 +506,76 @@ POLICY_TRUTH: List[Truth] = [
 ]
 
 
-def build_corpus() -> List[Dict[str, Any]]:
-    scan = shutil.which('tesseract') is not None
+def scans_unavailable() -> str:
+    """Why the scanned variants cannot be measured here, or '' when they can.
+
+    The platform's OCR returns no text when the engine or one requested
+    language pack is missing. Scoring that as a reading failure would move the
+    headline for a reason that has nothing to do with the pipeline.
+    """
+    if not shutil.which('tesseract'):
+        return 'tesseract not installed'
+    try:
+        import pytesseract  # noqa: F401
+    except ImportError:
+        return 'pytesseract not installed'
+    try:
+        listed = subprocess.run(['tesseract', '--list-langs'], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f'tesseract could not list its languages ({exc.__class__.__name__})'
+    installed = {line.strip() for line in (listed.stdout + listed.stderr).splitlines()}
+    wanted = [part.strip() for part in (os.environ.get('PHINS_OCR_LANGS') or 'heb+eng+ara').split('+')]
+    missing = [lang for lang in wanted if lang and lang not in installed]
+    if missing:
+        return 'tesseract language data missing: ' + ', '.join(missing)
+    absent = [path for path in (FONT_SANS, FONT_MONO) if not os.path.exists(path)]
+    if absent:
+        return 'font not installed: ' + ', '.join(os.path.basename(path) for path in absent)
+    try:
+        from PIL import features
+        if not features.check('raqm'):
+            import bidi.algorithm  # noqa: F401
+    except ImportError:
+        return 'no right-to-left text layout (libraqm or python-bidi)'
+    return ''
+
+
+def build_corpus(render: bool = True) -> List[Dict[str, Any]]:
+    """The corpus with its ground truth. ``render=False`` leaves the files unbuilt."""
     corpus = [
-        {'file': 'discharge_summary.pdf', 'kind': 'PDF with a text layer', 'bytes': _pdf_bytes(MEDICAL_EN),
+        {'file': 'discharge_summary.pdf', 'kind': 'PDF with a text layer', 'make': lambda: _pdf_bytes(MEDICAL_EN),
          'category': 'medical', 'truth': IDENTITY_TRUTH + MEDICAL_EN_TRUTH, 'traps': MEDICAL_EN_TRAPS},
-        {'file': 'discharge_summary_scan.png', 'kind': 'scanned page (OCR)', 'bytes': _scan_bytes(MEDICAL_EN),
+        {'file': 'discharge_summary_scan.png', 'kind': 'scanned page (OCR)', 'make': lambda: _scan_bytes(MEDICAL_EN),
          'category': 'medical', 'truth': IDENTITY_TRUTH + MEDICAL_EN_TRUTH, 'traps': MEDICAL_EN_TRAPS,
          'needs_ocr': True},
-        {'file': 'sikum_bikur.txt', 'kind': 'Hebrew text', 'bytes': MEDICAL_HE.encode('utf-8'),
+        {'file': 'sikum_bikur.txt', 'kind': 'Hebrew text', 'make': lambda: MEDICAL_HE.encode('utf-8'),
          'category': 'medical', 'truth': IDENTITY_TRUTH + MEDICAL_HE_TRUTH, 'traps': MEDICAL_HE_TRAPS},
         {'file': 'sikum_bikur_scan.png', 'kind': 'Hebrew scanned page (OCR)',
-         'bytes': _scan_bytes(MEDICAL_HE, rtl=True), 'category': 'medical',
+         'make': lambda: _scan_bytes(MEDICAL_HE, rtl=True), 'category': 'medical',
          'truth': IDENTITY_TRUTH + MEDICAL_HE_TRUTH, 'traps': MEDICAL_HE_TRAPS, 'needs_ocr': True},
-        {'file': 'bank_statement.xlsx', 'kind': 'spreadsheet', 'bytes': _xlsx_bytes(),
+        {'file': 'bank_statement.xlsx', 'kind': 'spreadsheet', 'make': lambda: _xlsx_bytes(),
          'category': 'financial', 'truth': BANK_TRUTH, 'traps': []},
-        {'file': 'credit_report.pdf', 'kind': 'PDF with a text layer', 'bytes': _pdf_bytes(CREDIT_EN),
+        {'file': 'credit_report.pdf', 'kind': 'PDF with a text layer', 'make': lambda: _pdf_bytes(CREDIT_EN),
          'category': 'financial', 'truth': CREDIT_TRUTH, 'traps': [
              ('bankruptcy (the report says "No bankruptcies")', ('risk_indicator',), ['bankrupt']),
              ID_AS_PHONE]},
-        {'file': 'statement_of_claim.docx', 'kind': 'Word document', 'bytes': _docx_bytes(LEGAL_EN),
+        {'file': 'statement_of_claim.docx', 'kind': 'Word document', 'make': lambda: _docx_bytes(LEGAL_EN),
          'category': 'general', 'truth': LEGAL_TRUTH, 'traps': LEGAL_TRAPS},
         {'file': 'tlush_sachar_scan.png', 'kind': 'Hebrew scanned page (OCR)',
-         'bytes': _scan_bytes(PAYSLIP_HE, rtl=True), 'category': 'financial',
+         'make': lambda: _scan_bytes(PAYSLIP_HE, rtl=True), 'category': 'financial',
          'truth': PAYSLIP_TRUTH, 'traps': PAYSLIP_TRAPS, 'needs_ocr': True},
-        {'file': 'tlush_sachar.txt', 'kind': 'Hebrew text', 'bytes': PAYSLIP_HE.encode('utf-8'),
+        {'file': 'tlush_sachar.txt', 'kind': 'Hebrew text', 'make': lambda: PAYSLIP_HE.encode('utf-8'),
          'category': 'financial', 'truth': PAYSLIP_TRUTH, 'traps': PAYSLIP_TRAPS},
-        {'file': 'policy_schedule.pdf', 'kind': 'PDF with a text layer', 'bytes': _pdf_bytes(POLICY_EN),
+        {'file': 'policy_schedule.pdf', 'kind': 'PDF with a text layer', 'make': lambda: _pdf_bytes(POLICY_EN),
          'category': 'general', 'truth': POLICY_TRUTH, 'traps': []},
-        {'file': 'claimant_statement.wav', 'kind': 'audio, no speech-to-text configured', 'bytes': _wav_bytes(),
+        {'file': 'claimant_statement.wav', 'kind': 'audio, no speech-to-text configured', 'make': lambda: _wav_bytes(),
          'category': 'general', 'truth': [], 'traps': [], 'media': True},
     ]
+    no_scans = scans_unavailable()
     for item in corpus:
-        item['skipped'] = bool(item.get('needs_ocr')) and not scan
+        item['skipped'] = no_scans if item.get('needs_ocr') else ''
+        make = item.pop('make')
+        item['bytes'] = make() if render and not item['skipped'] else b''
     return corpus
 
 
@@ -558,7 +597,8 @@ def _has(needle: str, text: str) -> bool:
         if not option:
             continue
         if re.fullmatch(r'[\d./-]+', option) or len(option) <= 2:
-            if re.search(r'(?<![\w.])' + re.escape(option) + r'(?![\w])', text):
+            # "30" is not in "30.3" or "1,30"; a bare trailing point ("148." from 148.0) is.
+            if re.search(r'(?<![\w.])(?<!\d,)' + re.escape(option) + r'(?!\w|[.,]\d)', text):
                 return True
         elif option in text:
             return True
@@ -657,7 +697,7 @@ def run_baseline(dump_facts: bool = False) -> Dict[str, Any]:
         results = []
         for item in build_corpus():
             if item['skipped']:
-                results.append({'file': item['file'], 'kind': item['kind'], 'skipped': 'tesseract not installed'})
+                results.append({'file': item['file'], 'kind': item['kind'], 'skipped': item['skipped']})
                 continue
             assessed = center.upload_and_assess(
                 file_name=item['file'],
@@ -703,7 +743,7 @@ def run_risk_reports_engine(workdir: str) -> List[Dict[str, Any]]:
     for item in build_corpus():
         row: Dict[str, Any] = {'file': item['file']}
         if item['skipped']:
-            row['skipped'] = 'tesseract not installed'
+            row['skipped'] = item['skipped']
             rows.append(row)
             continue
         extension = item['file'].rsplit('.', 1)[-1]
@@ -835,7 +875,17 @@ def render_markdown(report: Dict[str, Any]) -> str:
 def self_check() -> List[str]:
     """Score a perfect extraction and an empty one; return what the scorer got wrong."""
     problems = []
-    for item in build_corpus():
+    for needle, text, expected in (
+        ('30', 'disability bmi 30.3', False),
+        ('30', 'disability 30%', True),
+        ('30', 'disability 30. bmi', True),
+        ('148', _normalise('blood pressure 148.0'), True),
+        ('612', _normalise('premium 1,612.00'), False),
+        ('8.2', 'hba1c 8.25', False),
+    ):
+        if _has(needle, text) is not expected:
+            problems.append(f'{needle!r} in {text!r}: expected {expected}')
+    for item in build_corpus(render=False):
         perfect = [
             {'fact_type': 'expected', 'label': ' '.join(n.split('|')[0] for n in needles), 'value': name}
             for _domain, name, needles in item['truth']
