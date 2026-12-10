@@ -34,7 +34,7 @@ from services.vault.medical_extract import DocumentExtraction, Fact
 from services.vault.reading import DocumentReading
 
 REPORT_KIND = "medical_portfolio"
-REPORT_VERSION = "2"
+REPORT_VERSION = "3"
 MAX_DOCUMENTS = 200
 
 ACCEPTED = "accepted"
@@ -536,7 +536,8 @@ def build_report(customer_id: str, customer: Dict[str, Any], documents: List[Ass
             "type": extraction.document_type if extraction else "",
             "type_label": extraction.type_label if extraction else "",
             "type_evidence": extraction.type_evidence if extraction else "",
-            "issuer": extraction.issuer if extraction and document.used else "",
+            # A held document names someone else, so its heading is not shown either.
+            "issuer": extraction.issuer if extraction and document.used and document.owner.get("status") != "held" else "",
             "document_date": extraction.document_date if extraction and document.used else "",
             "read_by": document.reading.method if document.reading else "",
             "owner": document.owner if document.used else {},

@@ -276,6 +276,50 @@ def test_the_national_id_is_never_in_the_report(vault):
     assert "phins-document" in out["document_html"] or "PHINS" in out["document_html"]
 
 
+def test_an_id_printed_in_the_heading_or_beside_a_fact_never_reaches_the_report(vault):
+    _service, _customers, upload, report = vault
+    hyphenated = f"{NATIONAL_ID[:8]}-{NATIONAL_ID[8]}"
+    upload("heading.txt", f"""Patient: Daniel Levi   ID: {NATIONAL_ID}   Date of birth: 14/03/1968
+Discharge Summary
+Discharge: 07/09/2026
+
+Diagnoses
+1. Hypertension (I10) file {NATIONAL_ID}
+2. Gout of patient {NATIONAL_ID} (M10.9)
+
+Medications
+Zzyprexol {NATIONAL_ID} 5 mg once daily
+Allergies: Penicillin, Latex {NATIONAL_ID}
+""")
+    upload("hyphen.txt", f"""Visit Summary for Daniel Levi, ID: {hyphenated}, born 14/03/1968
+Date of visit: 03/10/2026
+
+Diagnoses
+1. Asthma (J45.9) card {hyphenated}
+
+Medications
+Salbutamol 100 mcg as needed
+""")
+    upload("other.txt", f"Maya Levi I.D. {OTHER_ID}\n" + OTHER_PERSON_LAB)
+    out = report()
+    text = json.dumps(out, ensure_ascii=False)
+    for secret in (NATIONAL_ID, NATIONAL_ID[:8], hyphenated, OTHER_ID):
+        assert secret not in text
+
+    rows = {row["file_name"]: row for row in out["report"]["documents"]}
+    assert rows["heading.txt"]["owner"]["status"] == "confirmed"
+    assert rows["heading.txt"]["issuer"].startswith("Patient: Daniel Levi") and NATIONAL_ID[-4:] in rows["heading.txt"]["issuer"]
+    assert any(item["code"] == "I10" for item in out["report"]["conditions"])
+    # A held document names someone else: its heading is not shown at all.
+    assert rows["other.txt"]["owner"]["status"] == "held" and rows["other.txt"]["issuer"] == ""
+    assert "Maya" not in text
+
+
+def test_a_long_number_in_a_laboratory_table_is_not_a_result():
+    extraction = _extract(LAB_REPORT + f"Sample number       {NATIONAL_ID}  mg/dL\nPatient ID: 12345 g/dL\n")
+    assert not any(fact.value.get("value") in (float(NATIONAL_ID), 12345.0) for fact in _facts(extraction, "lab"))
+
+
 def test_another_persons_document_is_held_and_adds_nothing(vault):
     _service, _customers, upload, report = vault
     upload("labs.txt", LAB_REPORT)

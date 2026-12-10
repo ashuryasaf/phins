@@ -21,13 +21,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from services.vault import medical_vocab as vocab
 from services.vault.reading import DocumentReading, Line
 
 EXTRACTOR_ID = "medical-rules"
-EXTRACTOR_VERSION = "1"
+EXTRACTOR_VERSION = "2"
 
 LABELLED = ("section list", "labelled value", "table row")
 
@@ -165,6 +165,35 @@ class DocumentExtraction:
 def redact(text: str) -> str:
     """Hide identifiers in a quoted line: any run of seven or more digits keeps its last four."""
     return _LONG_DIGITS.sub(lambda match: "•" * (len(match.group()) - 4) + match.group()[-4:], text)
+
+
+def _masker(printed_id: str) -> Callable[[str], str]:
+    """Redaction for one document: its patient ID as it is printed, then any long run of digits.
+
+    The printed form matters because an ID written with a hyphen, or one shorter
+    than seven digits, is not a single long run.
+    """
+    printed_id = printed_id.strip("-")
+    digits = re.sub(r"\D", "", printed_id)
+    masked = "•" * max(len(digits) - 4, 0) + digits[-4:]
+
+    def mask(text: str) -> str:
+        if printed_id and printed_id in text:
+            text = re.sub(rf"(?<!\d){re.escape(printed_id)}(?!\d)", masked, text)
+        return redact(text)
+
+    return mask
+
+
+def _mask_fact(fact: "Fact", mask: Callable[[str], str], line_text: str) -> None:
+    """Nothing a fact carries out of the document keeps an identifier: name, key, quote and printed values."""
+    fact.name, fact.key = mask(fact.name), mask(fact.key)
+    fact.snippet = mask(" ".join(line_text.split()))[:240] if line_text else mask(fact.snippet)
+    fact.problems = [mask(text) for text in fact.problems]
+    fact.checks = [mask(text) for text in fact.checks]
+    for field_name, value in list(fact.value.items()):
+        if isinstance(value, str):
+            fact.value[field_name] = mask(value)
 
 
 def _number(text: str) -> Optional[float]:
@@ -371,6 +400,7 @@ def _patient(reading: DocumentReading) -> Dict[str, Any]:
             if match:
                 digits = re.sub(r"\D", "", match.group("id"))
                 patient["id_digits"] = digits  # compared with the master, then dropped
+                patient["id_printed"] = match.group("id")  # masked wherever it is printed, then dropped
                 patient["id_last4"] = digits[-4:]
                 patient["id_check_digit_ok"] = israeli_id_valid(digits)
         if "date_of_birth" not in patient:
@@ -621,6 +651,8 @@ def _generic_lab_row(line: Line, reading: DocumentReading) -> Optional[Fact]:
     name = match.group("name").strip(" :-")
     if len(re.findall(rf"[A-Za-z{_HE}]", name)) < 2 or any(word in _fold(name).split() for word in _TABLE_HEADER_WORDS):
         return None
+    if _LONG_DIGITS.search(match.group("value")) or _PATIENT_ID.search(line.text):
+        return None  # a sample, account or ID number is not a result
     value = _number(match.group("value"))
     rest = _fold(match.group("rest"))
     unit, unit_shown, used = _unit(rest)
@@ -791,8 +823,9 @@ def extract(reading: DocumentReading) -> DocumentExtraction:
         return result
     rows = _sections(reading)
     result.document_type, result.type_label, result.type_evidence = _document_type(reading, rows)
-    result.issuer = " ".join(reading.lines[0].text.split())[:120]
     result.patient = _patient(reading)
+    mask = _masker(str(result.patient.pop("id_printed", "")))
+    result.issuer = mask(" ".join(reading.lines[0].text.split()))[:120]
     result.document_date = _document_date(reading)
     if result.document_type == "not_medical":
         return result
@@ -825,6 +858,8 @@ def extract(reading: DocumentReading) -> DocumentExtraction:
             result.facts.extend(_prose_conditions(line, content, section, reading))
             result.facts.extend(_procedures(line, reading))
             result.facts.extend(_medications(line, section, reading))
+    printed_lines = {line.number: line.text for line in reading.lines}
     for fact in result.facts:
         fact.value.setdefault("date", result.document_date)
+        _mask_fact(fact, mask, printed_lines.get(fact.line, ""))
     return result
