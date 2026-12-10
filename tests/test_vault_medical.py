@@ -462,7 +462,7 @@ def test_api_refuses_anonymous_other_customers_and_other_roles(served_customer):
 
 def test_api_serves_underwriting_claims_and_admin_and_records_the_read(served_customer):
     customer_id, _headers = served_customer
-    for role in ("admin", "underwriter", "claims"):
+    for role in sorted(api_customer_vault.MEDICAL_STAFF_ROLES):
         response = requests.get(_url(customer_id), headers=_session(role, f"{role}-reader"))
         assert response.status_code == 200, (role, response.text)
         checksum = response.json()["report"]["seal"]["report_sha256"]
@@ -489,6 +489,17 @@ def test_a_staff_read_is_not_served_when_the_audit_row_is_refused(served_custome
     status, body = api_customer_vault.dispatch_get(
         f"/api/vault/customer/{customer_id}/reports/medical", {"role": "admin", "username": "admin"}, {})
     assert status == 503 and "report" not in body
+
+
+def test_a_staff_read_is_not_served_when_there_is_no_audit_service(served_customer, monkeypatch):
+    customer_id, _headers = served_customer
+    path = f"/api/vault/customer/{customer_id}/reports/medical"
+    monkeypatch.setattr(portal, "audit", None)
+    status, body = api_customer_vault.dispatch_get(path, {"role": "underwriter", "username": "uw"}, {})
+    assert status == 503 and "report" not in body
+    status, body = api_customer_vault.dispatch_get(
+        path, {"role": "customer", "username": "vault.api@example.com", "customer_id": customer_id}, {})
+    assert status == 200 and body["report"]["summary"]["documents_used"] == 1
 
 
 def test_the_page_is_served_in_the_unified_shell_and_linked():

@@ -9,7 +9,8 @@ Who may read it:
 - the customer, for their own id only;
 - staff whose work needs medical evidence: admin, underwriting and claims.
   Every staff read goes to the platform audit trail (``AuditService``) before
-  the report is returned, and the report is not served when that call raises.
+  the report is returned, and the report is not served when there is no audit
+  service or that call raises.
   ``AuditService`` keeps a row in memory when its database write fails and
   does not report it, so this is an audit row, not yet a durable access log.
 
@@ -57,11 +58,12 @@ def _actor(session: Dict[str, Any]) -> str:
 
 
 def _record_staff_read(session: Dict[str, Any], customer_id: str, report: Dict[str, Any]) -> bool:
-    """Audit a staff read. False only when the audit service raised."""
+    """Audit a staff read. False when there is no audit service or it raised."""
     portal = _portal()
     audit = getattr(portal, "audit", None) if portal is not None else None
     if audit is None or not hasattr(audit, "log"):
-        return True
+        logger.error("vault: no audit service, so a staff read of a medical report is refused")
+        return False
     try:
         audit.log(
             actor=_actor(session), action="vault.medical_report.read", entity="customer", entity_id=customer_id,
@@ -88,13 +90,18 @@ def _medical_report(session: Optional[Dict[str, Any]], requested: str) -> Tuple[
     from web_portal.api_assessment_center import _portal_customers, _resolve_customer, _service
 
     requested = "" if requested.lower() == "me" else requested
-    if staff and not requested:
-        return 400, {"error": "customer_id required"}
-    customer_id, error = _resolve_customer(session, requested)
-    if error:
-        return (401 if error == "Authentication required" else 403), {"error": error}
-    if not customer_id:
-        return 400, {"error": "customer_id required"}
+    if staff:
+        # The roles above are the whole gate for a staff read. The Assessment
+        # Center resolver is not consulted: its staff set is a different one.
+        if not requested:
+            return 400, {"error": "customer_id required"}
+        customer_id = requested
+    else:
+        customer_id, error = _resolve_customer(session, requested)
+        if error:
+            return (401 if error == "Authentication required" else 403), {"error": error}
+        if not customer_id:
+            return 400, {"error": "customer_id required"}
 
     customers = _portal_customers()
     try:
