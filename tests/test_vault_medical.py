@@ -398,6 +398,14 @@ Salbutamol 100 mcg as needed
     assert "Maya" not in text
 
 
+def test_a_result_on_a_row_that_also_carries_an_id_is_kept():
+    extraction = _extract(LAB_REPORT + f"Zinc                 95        mcg/dL    70-120    ID: {NATIONAL_ID}\n")
+    zinc = next(fact for fact in _facts(extraction, "lab") if fact.name == "Zinc")
+    assert zinc.value["value"] == 95.0 and zinc.value["unit"] == "mcg/dL"
+    assert (zinc.value["reference"]["low"], zinc.value["reference"]["high"]) == (70.0, 120.0)
+    assert NATIONAL_ID not in zinc.snippet and NATIONAL_ID[-4:] in zinc.snippet
+
+
 def test_a_long_number_in_a_laboratory_table_is_not_a_result():
     extraction = _extract(LAB_REPORT + f"Sample number       {NATIONAL_ID}  mg/dL\nPatient ID: 12345 g/dL\n")
     assert not any(fact.value.get("value") in (float(NATIONAL_ID), 12345.0) for fact in _facts(extraction, "lab"))

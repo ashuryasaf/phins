@@ -671,8 +671,11 @@ def _generic_lab_row(line: Line, reading: DocumentReading) -> Optional[Fact]:
     name = match.group("name").strip(" :-")
     if len(re.findall(rf"[A-Za-z{_HE}]", name)) < 2 or any(word in _fold(name).split() for word in _TABLE_HEADER_WORDS):
         return None
-    if _LONG_DIGITS.search(match.group("value")) or _PATIENT_ID.search(line.text):
-        return None  # a sample, account or ID number is not a result
+    # A sample, account or ID number is not a result. An ID elsewhere on the row does not cost the row its result.
+    if _LONG_DIGITS.search(match.group("value")) or any(
+            found.start("id") < match.end("value") and match.start("value") < found.end("id")
+            for found in _PATIENT_ID.finditer(line.text.strip())):
+        return None
     value = _number(match.group("value"))
     rest = _fold(match.group("rest"))
     unit, unit_shown, used = _unit(rest)
