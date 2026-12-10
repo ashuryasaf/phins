@@ -158,7 +158,38 @@ def test_language_switch_keeps_english_hashes_and_skips_record_cells():
     catalog = json.loads((_REPO / "web_portal/static/locales/he.json").read_text(encoding="utf-8"))
     assert catalog["strings"]["Admin"] == "ניהול"
     assert catalog["strings"]["Quick sum"] == "תרגיל קצר"
-    assert catalog["patterns"]["What is # + #?"] == "כמה זה # + #?"
+    assert catalog["patterns"]["What is # + #?"] == "כמה זה \u2066# + #\u2069?"
+
+
+def _fill_hebrew_pattern(template: str, numbers: list[str]) -> str:
+    out = template
+    for number in numbers:
+        out = out.replace("#", number, 1)
+    return out
+
+
+def test_hebrew_captcha_formulas_keep_operand_order():
+    """An RTL line reorders 9 x 6 into 6 x 9. The Hebrew formula is an LTR isolate.
+
+    The stored English question and its answer stay unchanged. Only the
+    display string pins the expression with U+2066 ... U+2069.
+    """
+    catalog = json.loads((_REPO / "web_portal/static/locales/he.json").read_text(encoding="utf-8"))
+    patterns = catalog["patterns"]
+    ltr, end = "\u2066", "\u2069"
+    for key in _DYNAMIC_PATTERNS:
+        value = patterns[key]
+        assert value.index(ltr) < value.index("#")
+        assert value.rindex("#") < value.rindex(end)
+        assert ltr not in key
+    assert _fill_hebrew_pattern(patterns["What is # x #?"], ["9", "6"]) == f"כמה זה {ltr}9 x 6{end}?"
+    assert _fill_hebrew_pattern(patterns["What is # - #?"], ["12", "3"]) == f"כמה זה {ltr}12 - 3{end}?"
+    assert _fill_hebrew_pattern(patterns["(# + #) x # = ?"], ["8", "1", "4"]) == f"פתרו: {ltr}(8 + 1) x 4 = ?{end}"
+    assert _fill_hebrew_pattern(patterns["What comes next: #, #, #, #, ?"], ["2", "4", "6", "8"]) == (
+        f"מה המספר הבא: {ltr}2, 4, 6, 8, ?{end}"
+    )
+    multiple = _fill_hebrew_pattern(patterns["Which of #, #, #, # is not a multiple of #?"], ["8", "6", "4", "7", "3"])
+    assert multiple == f"איזה מבין {ltr}8, 6, 4, 7{end} אינו כפולה של {ltr}3{end}?"
 
 
 def test_platform_pages_receive_the_language_engine_and_documents_do_not():
