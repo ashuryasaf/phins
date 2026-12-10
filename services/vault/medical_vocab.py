@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-VOCAB_VERSION = "1"
+VOCAB_VERSION = "2"
 
 # (canonical name, ICD-10, English spellings, Hebrew spellings, is a symptom)
 CONDITIONS: List[Tuple[str, str, Tuple[str, ...], Tuple[str, ...], bool]] = [
@@ -246,9 +246,10 @@ HE_MOTHER_FOLLOWERS: Tuple[str, ...] = ("נפטרה", "חולה", "אובחנה"
 FAMILY_PHRASES: Tuple[str, ...] = ("family history", "in the family", "במשפחה", "רקע משפחתי", "סיפור משפחתי")
 
 # Negation: the trigger comes before the finding, inside one clause.
+# "rule out", "r/o", "suspected" and "possible" name a differential. They are not an affirmed condition.
 NEGATION_BEFORE_EN: Tuple[str, ...] = (
     "no history of", "no known", "no evidence of", "no signs of", "no sign of", "negative for", "denies", "denied",
-    "without", "ruled out", "rules out", "free of", "not have", "no",
+    "without", "ruled out", "rules out", "rule out", "r/o", "suspected", "possible", "free of", "not have", "no",
 )
 NEGATION_BEFORE_HE: Tuple[str, ...] = (
     "לא ידוע על", "לא ידועה", "לא ידוע", "אין עדות ל", "אין עדות", "לא נמצא", "לא נמצאה", "שולל", "שוללת", "ללא", "אין", "לא",

@@ -467,6 +467,60 @@ def test_every_condition_a_diagnosis_line_names_is_recorded(vault):
     assert any(item["name"] == "Heart failure" for item in body["negative_findings"])
 
 
+def _diagnosis_note(*lines: str) -> str:
+    body = "\n".join(lines)
+    return f"Visit Summary\nDate: 07/09/2026\n\nDiagnoses\n{body}\n"
+
+
+def test_a_differential_beside_a_diagnosis_is_not_affirmed():
+    extraction = _extract(_diagnosis_note(
+        "1. Asthma, rule out heart failure",
+        "2. Hypertension, r/o stroke",
+        "3. Suspected gout",
+        "4. Possible anaemia",
+    ))
+    by_name = {}
+    for fact in _facts(extraction, "condition"):
+        by_name.setdefault(fact.value.get("concept") or fact.name, fact)
+    assert by_name["Asthma"].assertion == "affirmed"
+    assert by_name["Hypertension"].assertion == "affirmed"
+    assert by_name["Heart failure"].assertion == "negated" and by_name["Heart failure"].basis == "section list"
+    assert by_name["Stroke"].assertion == "negated"
+    assert by_name["Gout"].assertion == "negated"
+    assert by_name["Anaemia"].assertion == "negated"
+
+
+def test_a_code_does_not_take_another_findings_denial_or_relative():
+    denied = _extract(_diagnosis_note("1. Denies chest pain (E11.2)"))
+    facts = _facts(denied, "condition")
+    chest = next(fact for fact in facts if fact.value.get("concept") == "Chest pain")
+    renal = next(fact for fact in facts if fact.value.get("concept") == "Diabetic nephropathy")
+    assert chest.assertion == "negated"
+    assert (renal.assertion, renal.subject, renal.code) == ("affirmed", "customer", "E11.2")
+    assert "only by its code (E11.2), on a line that names Chest pain" in renal.problems[0]
+
+    family = _extract(_diagnosis_note("1. Father had asthma (E11.65)"))
+    facts = _facts(family, "condition")
+    asthma = next(fact for fact in facts if fact.value.get("concept") == "Asthma")
+    diabetes = next(fact for fact in facts if fact.value.get("concept") == "Type 2 diabetes mellitus")
+    assert asthma.subject == "relative:father"
+    assert (diabetes.assertion, diabetes.subject, diabetes.code) == ("affirmed", "customer", "E11.65")
+
+
+def test_every_printed_code_on_a_diagnosis_line_is_kept():
+    extraction = _extract(_diagnosis_note("Hypertension (I10), Type 2 diabetes mellitus (E11.65)"))
+    codes = {fact.value.get("concept"): (fact.code, fact.value.get("code_source"))
+             for fact in _facts(extraction, "condition")}
+    assert codes["Hypertension"] == ("I10", "printed on the document")
+    assert codes["Type 2 diabetes mellitus"] == ("E11.65", "printed on the document")
+
+    extraction = _extract(_diagnosis_note("Hypertension (I10), Sarcoidosis of lung (D86.0)"))
+    facts = _facts(extraction, "condition")
+    assert any(fact.value.get("concept") == "Hypertension" and fact.code == "I10" for fact in facts)
+    sarcoid = next(fact for fact in facts if fact.code == "D86.0")
+    assert sarcoid.name == "Sarcoidosis of lung" and sarcoid.value["code_source"] == "printed on the document"
+
+
 def test_a_code_of_a_condition_the_line_does_not_name_is_not_accepted_on_the_named_row(vault):
     _service, _customers, upload, report = vault
     upload("visit.txt", _visit("1. Type 2 diabetes mellitus (E11.2)"))

@@ -482,16 +482,128 @@ def _named_condition(index: int, start: int, end: int, text: str, folded: str, l
     return fact
 
 
+def _phrase_between(text: str, start: int, end: int) -> str:
+    chunk = _ICD_MARKER.sub("", text[start:end])
+    chunk = _CODE_BRACKETS.sub("", chunk)
+    return chunk.strip(" .,;:-()[]/")
+
+
+def _phrase_context(folded: str, start: int, end: int) -> Tuple[str, str]:
+    """Assertion for the words of this phrase, taken from its last word so a trigger in the phrase counts."""
+    words = list(_WORD.finditer(folded[start:end]))
+    if not words:
+        return "affirmed", "customer"
+    return context(folded, start + words[-1].start(), start + words[-1].end())
+
+
+def _section_fact(facts: List[Fact], concept: str) -> Optional[Fact]:
+    """The named fact for this concept. One that has no printed code yet comes first."""
+    matches = [fact for fact in facts if fact.value.get("concept") == concept and fact.basis == "section list"]
+    for fact in matches:
+        if fact.value.get("code_source") != "printed on the document":
+            return fact
+    return matches[0] if matches else None
+
+
+def _apply_printed_code(fact: Fact, code: str, agrees: bool) -> None:
+    fact.code, fact.code_system = code, "ICD-10"
+    fact.value["code_source"] = "printed on the document"
+    if agrees:
+        fact.checks.append("ICD-10 code is well formed and agrees with the name")
+        return
+    concept_code = fact.value.get("concept_code") or ""
+    fact.problems.append(
+        f"the printed code {code} is not the code this vocabulary has for the name ({concept_code})")
+    fact.key = f"code:{code.upper()}|" + _condition_key("", "", str(fact.value.get("as_printed") or fact.name))
+
+
+def _printed_sibling(owner: Fact, code: str, line: Line, reading: DocumentReading) -> Fact:
+    """A second printed code for a condition that already has one."""
+    fact = _fact("condition", owner.key, owner.name, line, reading, basis=owner.basis,
+                 assertion=owner.assertion, subject=owner.subject, code=code, code_system="ICD-10")
+    fact.value = {
+        "as_printed": owner.value.get("as_printed") or owner.name,
+        "symptom": owner.value.get("symptom", False),
+        "code_source": "printed on the document",
+    }
+    if owner.value.get("concept"):
+        fact.value["concept"] = owner.value["concept"]
+        fact.value["concept_code"] = owner.value.get("concept_code", "")
+    fact.checks.append("ICD-10 code is well formed and agrees with the name")
+    return fact
+
+
+def _code_only_fact(code: str, concept: int, named: Optional[Tuple[Any, ...]], line: Line,
+                    reading: DocumentReading) -> Fact:
+    """A printed code whose condition the line does not name.
+
+    The code has no words of its own, so it does not take another name's denial or relative.
+    """
+    other = vocab.CONDITIONS[concept]
+    fact = _fact("condition", _condition_key(other[0], other[1], other[0]), other[0], line, reading,
+                 basis="printed code", assertion="affirmed", subject="customer",
+                 code=code, code_system="ICD-10")
+    fact.value = {"as_printed": code, "concept": other[0], "concept_code": other[1], "symptom": other[4],
+                  "code_source": "printed on the document"}
+    if named:
+        fact.problems.append(
+            f"the document gives this condition only by its code ({code}), on a line that names {named[0]}")
+    else:
+        fact.problems.append(f"the document gives this condition only by its code ({code})")
+    return fact
+
+
+def _record_later_code(facts: List[Fact], text: str, folded: str, hits: List[Tuple[int, int, int]], line: Line,
+                       reading: DocumentReading, seg_start: int, code_match: re.Match) -> None:
+    """A printed code after the first one, attached to the condition it belongs to."""
+    code = code_match.group(1)
+    concept = _concept_for_code(code)
+    segment_hits = [hit for hit in hits if seg_start <= hit[0] and hit[1] <= code_match.start()]
+    if concept is not None:
+        owner = _section_fact(facts, vocab.CONDITIONS[concept][0])
+        if owner is not None:
+            if owner.value.get("code_source") == "printed on the document":
+                facts.append(_printed_sibling(owner, code, line, reading))
+            else:
+                _apply_printed_code(owner, code, agrees=True)
+            return
+        pool = segment_hits or hits
+        category = [hit for hit in pool if vocab.CONDITIONS[hit[2]][1][:3] == code[:3]]
+        chosen = (category or pool)
+        named = vocab.CONDITIONS[chosen[0][2]] if chosen else None
+        facts.append(_code_only_fact(code, concept, named, line, reading))
+        return
+    if segment_hits:
+        category = [hit for hit in segment_hits if vocab.CONDITIONS[hit[2]][1][:3] == code[:3]]
+        hit = (category or segment_hits)[0]
+        owner = _section_fact(facts, vocab.CONDITIONS[hit[2]][0])
+        if owner is not None and owner.value.get("code_source") != "printed on the document":
+            _apply_printed_code(owner, code, agrees=bool(category))
+            return
+    label = _phrase_between(text, seg_start, code_match.start())
+    if len(re.findall(rf"[A-Za-z{_HE}]", label)) < 3:
+        return
+    assertion, subject = _phrase_context(folded, seg_start, code_match.start())
+    fact = _fact("condition", _condition_key("", code, label), label, line, reading, basis="section list",
+                 assertion=assertion, subject=subject, code=code, code_system="ICD-10")
+    fact.value = {"as_printed": label, "symptom": False, "code_source": "printed on the document"}
+    fact.checks.append("ICD-10 code is well formed")
+    facts.append(fact)
+
+
 def _diagnosis_line(line: Line, reading: DocumentReading) -> List[Fact]:
     """The conditions one line of a diagnosis list states.
 
-    Every condition the line names is a fact. The printed code goes to the
+    Every condition the line names is a fact. Each printed code goes to the
     condition it belongs to, never to another one in the same code category.
+    A code for a condition the line does not name is not given another name's
+    denial or relative.
     """
     text = _NUMBERING.sub("", line.text).strip()
     folded = _fold(text)
     hits = _matches(_CONDITIONS, folded)
-    stated = [m.group(1) for m in _ICD10.finditer(text)]
+    code_matches = list(_ICD10.finditer(text))
+    stated = [match.group(1) for match in code_matches]
     marker = _ICD_MARKER.search(text)
     printed = _CODE_BRACKETS.sub("", text)
     printed = _ICD_MARKER.sub("", printed).strip(" .,;:-()")
@@ -517,15 +629,7 @@ def _diagnosis_line(line: Line, reading: DocumentReading) -> List[Fact]:
     if stated and code_names_another:
         fact.code, fact.code_system = entry[1], "ICD-10"
         fact.value["code_source"] = "vocabulary"
-        other = vocab.CONDITIONS[coded]
-        by_code = _fact("condition", _condition_key(other[0], other[1], other[0]), other[0], line, reading,
-                        basis="printed code", assertion=assertion, subject=subject,
-                        code=stated[0], code_system="ICD-10")
-        by_code.value = {"as_printed": stated[0], "concept": other[0], "concept_code": other[1], "symptom": other[4],
-                         "code_source": "printed on the document"}
-        by_code.problems.append(
-            f"the document gives this condition only by its code ({stated[0]}), on a line that names {entry[0]}")
-        facts.append(by_code)
+        facts.append(_code_only_fact(stated[0], coded, entry, line, reading))
     elif stated:
         fact.code, fact.code_system = stated[0], "ICD-10"
         fact.value["code_source"] = "printed on the document"
@@ -552,6 +656,8 @@ def _diagnosis_line(line: Line, reading: DocumentReading) -> List[Fact]:
         if index not in seen:
             seen.add(index)
             facts.append(_named_condition(index, start, end, text, folded, line, reading))
+    for previous, code_match in zip(code_matches, code_matches[1:]):
+        _record_later_code(facts, text, folded, hits, line, reading, previous.end(), code_match)
     return facts
 
 
