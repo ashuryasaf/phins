@@ -6608,14 +6608,16 @@ The undersigned Chief Executive Officer and Chief Financial Officer certify that
     // Simulation
     async function runSimulation() {
       const btn = document.getElementById('run-sim-btn');
-      btn.disabled = true;
-      btn.textContent = ' Running Simulation...';
-      
       const resultsDiv = document.getElementById('sim-results');
+      if (!btn || !resultsDiv) return;
+      btn.disabled = true;
+      btn.textContent = 'Running Simulation...';
       resultsDiv.style.display = 'block';
       resultsDiv.innerHTML = '<div class="loading"><div class="spinner"></div><p>Generating portfolio and calculating metrics...</p></div>';
-      
-      const params = {
+
+      let params;
+      try {
+      params = {
         customer_count: parseInt(document.getElementById('sim-customers').value),
         age_min: parseInt(document.getElementById('sim-age-min').value),
         age_max: parseInt(document.getElementById('sim-age-max').value),
@@ -6650,8 +6652,7 @@ The undersigned Chief Executive Officer and Chief Financial Officer certify that
         savings_formula: 'risk_premium_markup',
         product_id: document.getElementById('sim-product-id')?.value || 'phins_pure_risk_adjustable'
       };
-      
-      try {
+
         const res = await fetch('/api/actuarial/simulate', {
           method: 'POST',
           headers: {
@@ -6661,8 +6662,16 @@ The undersigned Chief Executive Officer and Chief Financial Officer certify that
           body: JSON.stringify(params)
         });
         
-        const data = await res.json();
-        
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (parseErr) {
+          throw new Error('Simulation did not return a result (HTTP ' + res.status + ')');
+        }
+        if (!res.ok && !data.error) {
+          throw new Error('Simulation failed (HTTP ' + res.status + ')');
+        }
+
         if (data.success) {
           currentSimulation = data.simulation;
           // A fresh simulation supersedes any earlier reserve/valuation/
@@ -6691,10 +6700,10 @@ The undersigned Chief Executive Officer and Chief Financial Officer certify that
         }
       } catch (err) {
         resultsDiv.innerHTML = `<div class="alert alert-danger">Error: ${err.message}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run Portfolio Simulation';
       }
-      
-      btn.disabled = false;
-      btn.textContent = 'Run Portfolio Simulation';
     }
     
     function renderSimulationResults(sim) {

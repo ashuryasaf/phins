@@ -9,6 +9,8 @@ year-1 figure, and assert that the pre-existing keys are numerically unchanged.
 
 from __future__ import annotations
 
+import random
+
 import pytest
 
 from services import kpi_definitions as kpi
@@ -107,3 +109,55 @@ def test_financial_reporting_capital_indication_is_labelled_distinctly():
         summary["total_coverage"] * 0.05 + summary["total_savings_liability"], abs=0.01)
     assert summary["reserve_requirement_basis"] == "coverage_x0.05_plus_savings_liability"
     assert "Capital indication" in summary["reserve_requirement_label"]
+
+
+def test_rate_index_matches_a_fresh_bracket_scan(store):
+    tables = pk.table_set_from_store(store)
+    for age in list(range(0, 90)) + [120, 200]:
+        assert tables._indexed_rate(tables.mortality_rates, age) == tables._lookup_bracket(
+            tables.mortality_rates, age
+        )
+        assert tables.mortality_qx(age) == (
+            tables._lookup_bracket(tables.mortality_rates, age) * tables.age_curve.factor(age)
+        )
+    product = pk.get_product("phins_pure_risk_adjustable")
+    config = pk.pricing_config_from_underwriting(store.config)
+    life_shares, dis_shares, on_dis = pk._share_schedule(product, config)
+    assert on_dis is bool(product.disability_benefit_on_disability_sum)
+    for age in (0, 40, 64, 65, 90, 130):
+        sums = pk._benefit_sums_for_age(250_000, product, config, age)
+        assert life_shares[age] == sums["life_share"]
+        assert dis_shares[age] == sums["disability_share"]
+
+
+def test_seeded_portfolio_is_stable_and_ties_to_the_cent(store):
+    """The faster book prices the same lives. Components still tie to the cent."""
+    def run():
+        random.seed(20261210)
+        return PortfolioSimulator(store).generate_portfolio(SimulationParams(
+            customer_count=200,
+            savings_rate=0.3,
+            savings_formula="risk_premium_markup",
+        ))
+
+    first = run()
+    second = run()
+    assert first["profitability"]["gross_premium"] == second["profitability"]["gross_premium"]
+    assert first["profitability"]["components_match"] is True
+    assert abs(first["profitability"]["components_delta"]) < 0.01
+    assert first["premium_reconciliation"]["all_identities_pass"] is True
+    assert first["rule_integrity"]["all_checks_pass"] is True
+    assert first["parameter_integrity"]["all_checks_pass"] is True
+    assert first["priced_lives"][0]["integrity_hash"] == second["priced_lives"][0]["integrity_hash"]
+    assert first["portfolio_summary"]["accepted_customers"] == second["portfolio_summary"]["accepted_customers"]
+
+
+def test_lapse_product_carried_forward_matches_a_fresh_product(store):
+    tables = pk.table_set_from_store(store)
+    carried = 1.0
+    for year in range(1, 31):
+        carried *= max(0.0, 1.0 - tables.lapse_rate(year))
+        fresh = 1.0
+        for step in range(1, year + 1):
+            fresh *= max(0.0, 1.0 - tables.lapse_rate(step))
+        assert carried == fresh
