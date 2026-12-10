@@ -316,22 +316,29 @@ def _unique(values: Iterable[Any]) -> List[Any]:
 
 def _condition_item(group: List[Dict[str, Any]], evidence: _Evidence) -> Dict[str, Any]:
     facts = [entry["fact"] for entry in group]
-    printed_codes = sorted((fact.code for fact in facts if fact.value.get("code_source") == "printed on the document"),
-                           key=lambda code: (-len(code), code))
-    vocabulary_codes = sorted((fact.code for fact in facts if fact.code), key=lambda code: (-len(code), code))
+    # The group is one condition (see ``_condition_key``), so the name and the code are of the same thing.
+    printed_codes = sorted({fact.code for fact in facts if fact.value.get("code_source") == "printed on the document"})
     concept = next((fact.value.get("concept") for fact in facts if fact.value.get("concept")), "")
+    concept_code = next((fact.value.get("concept_code") for fact in facts if fact.value.get("concept_code")), "")
+    notes = [f"a code is printed but could not be read ({fact.value['printed_code_unreadable']})"
+             for fact in facts if fact.value.get("printed_code_unreadable")]
+    if len(printed_codes) == 1:
+        code, source = printed_codes[0], "printed on the document"
+    else:
+        code, source = concept_code, "vocabulary" if concept_code else "none"
+        if printed_codes:
+            notes.append("the documents print different codes for this condition: " + ", ".join(printed_codes))
     item = _base(group, evidence)
     item.update({
         "name": concept or facts[0].name,
         "as_printed": _unique(fact.value.get("as_printed") or fact.name for fact in facts),
-        "code": (printed_codes or vocabulary_codes or [""])[0],
-        "code_system": "ICD-10" if (printed_codes or vocabulary_codes) else "",
-        "code_source": "printed on the document" if printed_codes else ("vocabulary" if vocabulary_codes else "none"),
+        "code": code,
+        "codes_printed": printed_codes,
+        "code_system": "ICD-10" if code else "",
+        "code_source": source,
         "symptom": all(fact.value.get("symptom") for fact in facts),
         "history_only": all(fact.assertion == "historical" for fact in facts),
-        "notes": _unique(
-            f"a code is printed but could not be read ({fact.value['printed_code_unreadable']})"
-            for fact in facts if fact.value.get("printed_code_unreadable")),
+        "notes": _unique(notes),
     })
     return item
 

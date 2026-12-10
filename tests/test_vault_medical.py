@@ -211,6 +211,18 @@ def test_long_digit_runs_are_redacted_in_quotes():
     assert not medical_extract.israeli_id_valid(NATIONAL_ID[:-1] + str((int(NATIONAL_ID[-1]) + 1) % 10))
 
 
+def test_two_conditions_in_one_code_category_are_two_facts():
+    extraction = _extract(
+        "Discharge Summary\nDate: 01/02/2026\n\nDiagnoses\n"
+        "1. Type 2 diabetes mellitus (E11.9)\n2. Diabetic nephropathy (E11.2)\n"
+        "3. Old myocardial infarction (I25.2)\n4. Ischaemic heart disease (I25.1)\n\n"
+        "Medications\nMetformin 850 mg twice daily\n")
+    conditions = _by_key(extraction, "condition")
+    assert len(conditions) == 4
+    assert conditions["concept:Type 2 diabetes mellitus"].code == "E11.9"
+    assert conditions["concept:Diabetic nephropathy"].code == "E11.2"
+
+
 # ── Reading stored files ──────────────────────────────────────────────────────
 
 def test_a_pdf_is_read_with_page_and_line(vault):
@@ -318,6 +330,56 @@ Salbutamol 100 mcg as needed
 def test_a_long_number_in_a_laboratory_table_is_not_a_result():
     extraction = _extract(LAB_REPORT + f"Sample number       {NATIONAL_ID}  mg/dL\nPatient ID: 12345 g/dL\n")
     assert not any(fact.value.get("value") in (float(NATIONAL_ID), 12345.0) for fact in _facts(extraction, "lab"))
+
+
+def test_two_conditions_in_one_code_category_keep_their_own_rows(vault):
+    _service, _customers, upload, report = vault
+    upload("discharge.txt", f"""Discharge Summary
+Patient: Daniel Levi   ID: {NATIONAL_ID}
+Discharge: 07/09/2026
+
+Diagnoses
+1. Type 2 diabetes mellitus (E11.9)
+2. Diabetic nephropathy (E11.2)
+3. Sarcoidosis of lung (D86.0)
+4. Sarcoidosis of skin (D86.3)
+5. Gout (M10.9)
+6. Gout, drug-induced (M10.2)
+
+Medications
+Metformin 850 mg twice daily
+""")
+    upload("letter.txt", CARDIOLOGY_LETTER)
+    conditions = {item["name"]: item for item in report()["report"]["conditions"]}
+    assert conditions["Type 2 diabetes mellitus"]["code"] == "E11.9"
+    assert conditions["Type 2 diabetes mellitus"]["sources"] == 2
+    assert conditions["Diabetic nephropathy"]["code"] == "E11.2"
+    assert conditions["Diabetic nephropathy"]["as_printed"] == ["Diabetic nephropathy"]
+    # Names the vocabulary does not have are told apart by their printed code in full.
+    assert conditions["Sarcoidosis of lung"]["code"] == "D86.0" and conditions["Sarcoidosis of skin"]["code"] == "D86.3"
+    # Two lines the vocabulary knows as one condition are one row, and both printed codes are kept.
+    assert conditions["Gout"]["as_printed"] == ["Gout", "Gout, drug-induced"]
+    assert conditions["Gout"]["code"] == "M10" and conditions["Gout"]["codes_printed"] == ["M10.2", "M10.9"]
+
+
+def test_one_condition_printed_with_two_codes_is_one_row_that_says_so(vault):
+    _service, _customers, upload, report = vault
+    for name, code, day in (("first.txt", "E11.9", "07/09/2026"), ("second.txt", "E11.65", "09/10/2026")):
+        upload(name, f"""Visit Summary
+Patient: Daniel Levi   ID: {NATIONAL_ID}
+Date of visit: {day}
+
+Diagnoses
+1. Type 2 diabetes mellitus ({code})
+
+Medications
+Metformin 850 mg twice daily
+""")
+    rows = [item for item in report()["report"]["conditions"] if item["name"] == "Type 2 diabetes mellitus"]
+    assert len(rows) == 1
+    assert rows[0]["code"] == "E11" and rows[0]["code_source"] == "vocabulary"
+    assert rows[0]["codes_printed"] == ["E11.65", "E11.9"]
+    assert any("E11.65, E11.9" in note for note in rows[0]["notes"])
 
 
 def test_another_persons_document_is_held_and_adds_nothing(vault):

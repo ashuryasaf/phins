@@ -446,8 +446,17 @@ def _fact(kind: str, key: str, name: str, line: Line, reading: DocumentReading, 
                 page=line.page, snippet=redact(" ".join(line.text.split()))[:240], **more)
 
 
-def _condition_key(code: str, name: str) -> str:
-    return code[:3] if code else "name:" + re.sub(r"\s+", " ", _fold(name)).strip()
+def _condition_key(concept: str, code: str, name: str) -> str:
+    """One row per condition: the vocabulary's concept, else the printed code in full, else the printed name.
+
+    A code category is not a condition: E11 and E11.2 are type 2 diabetes and
+    diabetic nephropathy, and I21 and I25 are not the same heart disease.
+    """
+    if concept:
+        return "concept:" + concept
+    if code:
+        return "code:" + code.upper()
+    return "name:" + re.sub(r"\s+", " ", _fold(name)).strip()
 
 
 def _diagnosis_line(line: Line, reading: DocumentReading) -> Optional[Fact]:
@@ -461,13 +470,19 @@ def _diagnosis_line(line: Line, reading: DocumentReading) -> Optional[Fact]:
     if len(re.findall(rf"[A-Za-z{_HE}]", printed)) < 3:
         return None
 
-    entry = vocab.CONDITIONS[hits[0][2]] if hits else None
-    assertion, subject = context(folded, hits[0][0], hits[0][1]) if hits else ("affirmed", "customer")
+    # A line that names two conditions is the one its printed code belongs to.
+    hit = None
+    if hits:
+        exact = [h for h in hits if stated and vocab.CONDITIONS[h[2]][1] == stated[0]]
+        category = [h for h in hits if stated and vocab.CONDITIONS[h[2]][1][:3] == stated[0][:3]]
+        hit = (exact or category or hits)[0]
+    entry = vocab.CONDITIONS[hit[2]] if hit else None
+    assertion, subject = context(folded, hit[0], hit[1]) if hit else ("affirmed", "customer")
     fact = _fact("condition", "", printed, line, reading, basis="section list", assertion=assertion, subject=subject)
     fact.value = {"as_printed": printed, "symptom": bool(entry and entry[4])}
     vocabulary_categories = {vocab.CONDITIONS[hit[2]][1][:3] for hit in hits}
     if entry:
-        fact.value["concept"] = entry[0]
+        fact.value["concept"], fact.value["concept_code"] = entry[0], entry[1]
     if stated:
         fact.code, fact.code_system = stated[0], "ICD-10"
         fact.value["code_source"] = "printed on the document"
@@ -483,7 +498,11 @@ def _diagnosis_line(line: Line, reading: DocumentReading) -> Optional[Fact]:
             fact.value["printed_code_unreadable"] = marker.group(1)
     else:
         fact.value["code_source"] = "none"
-    fact.key = _condition_key(fact.code, entry[0] if entry else printed)
+    if entry and fact.problems:
+        # The name and the printed code point at different conditions: it stands alone for review.
+        fact.key = f"code:{fact.code.upper()}|" + _condition_key("", "", printed)
+    else:
+        fact.key = _condition_key(entry[0] if entry else "", fact.code, printed)
     return fact
 
 
@@ -496,9 +515,10 @@ def _prose_conditions(line: Line, content: str, section: str, reading: DocumentR
             continue
         name, code, _en, _he, symptom = vocab.CONDITIONS[index]
         assertion, subject = context(folded, start, end, family_section=section == "family")
-        fact = _fact("condition", _condition_key(code, name), name, line, reading,
+        fact = _fact("condition", _condition_key(name, code, name), name, line, reading,
                      basis="prose", assertion=assertion, subject=subject, code=code, code_system="ICD-10")
-        fact.value = {"as_printed": line.text[start:end], "concept": name, "symptom": symptom, "code_source": "vocabulary"}
+        fact.value = {"as_printed": line.text[start:end], "concept": name, "concept_code": code, "symptom": symptom,
+                      "code_source": "vocabulary"}
         if subject.startswith("relative"):
             clause_left, clause_right = _clause(folded, start, end)
             clause = folded[clause_left:clause_right]
