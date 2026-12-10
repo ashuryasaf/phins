@@ -117,7 +117,10 @@ def test_english_discharge_summary_is_read_with_its_codes_and_lines():
 
     conditions = [fact for fact in _facts(extraction, "condition")
                   if fact.subject == "customer" and fact.assertion != "negated"]
-    assert {fact.code for fact in conditions} == {"I48.0", "E11.21", "N18.31", "E03.9"}
+    # "Type 2 diabetes mellitus with diabetic nephropathy (E11.21)" names two conditions; the code is the nephropathy's.
+    assert {(fact.value.get("concept"), fact.code) for fact in conditions} == {
+        ("Atrial fibrillation", "I48.0"), ("Diabetic nephropathy", "E11.21"), ("Type 2 diabetes mellitus", "E11"),
+        ("Chronic kidney disease", "N18.31"), ("Hypothyroidism", "E03.9")}
     assert all(fact.basis in medical_extract.LABELLED and fact.line for fact in conditions)
 
     medicines = _by_key(extraction, "medication")
@@ -439,6 +442,51 @@ Metformin 850 mg twice daily
     # Two lines the vocabulary knows as one condition are one row, and both printed codes are kept.
     assert conditions["Gout"]["as_printed"] == ["Gout", "Gout, drug-induced"]
     assert conditions["Gout"]["code"] == "M10" and conditions["Gout"]["codes_printed"] == ["M10.2", "M10.9"]
+
+
+def _visit(diagnoses: str, day: str = "07/09/2026") -> str:
+    return f"""Visit Summary
+Patient: Daniel Levi   ID: {NATIONAL_ID}
+Date of visit: {day}
+
+Diagnoses
+{diagnoses}
+
+Medications
+Metformin 850 mg twice daily
+"""
+
+
+def test_every_condition_a_diagnosis_line_names_is_recorded(vault):
+    _service, _customers, upload, report = vault
+    upload("visit.txt", _visit("1. Hypertension and hyperlipidaemia\n2. Asthma, no evidence of heart failure"))
+    body = report()["report"]
+    conditions = {item["name"]: item for item in body["conditions"]}
+    assert {"Hypertension", "Hyperlipidaemia", "Asthma"} <= set(conditions)
+    assert "Heart failure" not in conditions
+    assert any(item["name"] == "Heart failure" for item in body["negative_findings"])
+
+
+def test_a_code_of_a_condition_the_line_does_not_name_is_not_accepted_on_the_named_row(vault):
+    _service, _customers, upload, report = vault
+    upload("visit.txt", _visit("1. Type 2 diabetes mellitus (E11.2)"))
+    body = report()["report"]
+    conditions = {item["name"]: item for item in body["conditions"]}
+
+    diabetes = conditions["Type 2 diabetes mellitus"]
+    assert diabetes["status"] == "accepted"
+    assert (diabetes["code"], diabetes["code_source"], diabetes["codes_printed"]) == ("E11", "vocabulary", [])
+
+    nephropathy = conditions["Diabetic nephropathy"]
+    assert nephropathy["status"] == "review" and nephropathy["code"] == "E11.2"
+    assert "only by its code (E11.2), on a line that names Type 2 diabetes mellitus" in nephropathy["reasons"][0]
+    assert body["summary"]["conditions"] == 1
+    assert any(row["section"] == "Conditions" and row["item"] == "Diabetic nephropathy" for row in body["for_review"])
+
+    # A document that names it makes it the customer's condition, and the code line is one more source line.
+    upload("second.txt", _visit("1. Diabetic nephropathy (E11.2)", day="09/10/2026"))
+    named = {item["name"]: item for item in report()["report"]["conditions"]}["Diabetic nephropathy"]
+    assert named["status"] == "accepted" and named["code"] == "E11.2" and len(named["evidence"]) == 2
 
 
 def test_one_condition_printed_with_two_codes_is_one_row_that_says_so(vault):

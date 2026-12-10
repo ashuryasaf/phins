@@ -27,7 +27,7 @@ from services.vault import medical_vocab as vocab
 from services.vault.reading import DocumentReading, Line
 
 EXTRACTOR_ID = "medical-rules"
-EXTRACTOR_VERSION = "2"
+EXTRACTOR_VERSION = "3"
 
 LABELLED = ("section list", "labelled value", "table row")
 
@@ -459,7 +459,35 @@ def _condition_key(concept: str, code: str, name: str) -> str:
     return "name:" + re.sub(r"\s+", " ", _fold(name)).strip()
 
 
-def _diagnosis_line(line: Line, reading: DocumentReading) -> Optional[Fact]:
+def _concept_for_code(code: str) -> Optional[int]:
+    """The vocabulary's most specific condition for a printed code: the entry whose code is its longest beginning."""
+    printed = code.upper().replace(".", "")
+    best, best_length = None, 0
+    for index, entry in enumerate(vocab.CONDITIONS):
+        known = entry[1].upper().replace(".", "")
+        if printed.startswith(known) and len(known) > best_length:
+            best, best_length = index, len(known)
+    return best
+
+
+def _named_condition(index: int, start: int, end: int, text: str, folded: str, line: Line,
+                     reading: DocumentReading) -> Fact:
+    """A condition a diagnosis line names beside the one its printed code belongs to."""
+    name, code, _en, _he, symptom = vocab.CONDITIONS[index]
+    assertion, subject = context(folded, start, end)
+    fact = _fact("condition", _condition_key(name, code, name), name, line, reading, basis="section list",
+                 assertion=assertion, subject=subject, code=code, code_system="ICD-10")
+    fact.value = {"as_printed": text[start:end], "concept": name, "concept_code": code, "symptom": symptom,
+                  "code_source": "vocabulary"}
+    return fact
+
+
+def _diagnosis_line(line: Line, reading: DocumentReading) -> List[Fact]:
+    """The conditions one line of a diagnosis list states.
+
+    Every condition the line names is a fact. The printed code goes to the
+    condition it belongs to, never to another one in the same code category.
+    """
     text = _NUMBERING.sub("", line.text).strip()
     folded = _fold(text)
     hits = _matches(_CONDITIONS, folded)
@@ -468,22 +496,37 @@ def _diagnosis_line(line: Line, reading: DocumentReading) -> Optional[Fact]:
     printed = _CODE_BRACKETS.sub("", text)
     printed = _ICD_MARKER.sub("", printed).strip(" .,;:-()")
     if len(re.findall(rf"[A-Za-z{_HE}]", printed)) < 3:
-        return None
+        return []
 
-    # A line that names two conditions is the one its printed code belongs to.
+    coded = _concept_for_code(stated[0]) if stated else None
     hit = None
     if hits:
-        exact = [h for h in hits if stated and vocab.CONDITIONS[h[2]][1] == stated[0]]
+        named = [h for h in hits if h[2] == coded]
         category = [h for h in hits if stated and vocab.CONDITIONS[h[2]][1][:3] == stated[0][:3]]
-        hit = (exact or category or hits)[0]
+        hit = (named or category or hits)[0]
     entry = vocab.CONDITIONS[hit[2]] if hit else None
     assertion, subject = context(folded, hit[0], hit[1]) if hit else ("affirmed", "customer")
     fact = _fact("condition", "", printed, line, reading, basis="section list", assertion=assertion, subject=subject)
     fact.value = {"as_printed": printed, "symptom": bool(entry and entry[4])}
-    vocabulary_categories = {vocab.CONDITIONS[hit[2]][1][:3] for hit in hits}
+    vocabulary_categories = {vocab.CONDITIONS[h[2]][1][:3] for h in hits}
     if entry:
         fact.value["concept"], fact.value["concept_code"] = entry[0], entry[1]
-    if stated:
+    # The code is of a condition the vocabulary knows and the line does not name (E11.2 beside "type 2 diabetes").
+    code_names_another = bool(hit and coded is not None and coded != hit[2] and not any(h[2] == coded for h in hits))
+    facts = [fact]
+    if stated and code_names_another:
+        fact.code, fact.code_system = entry[1], "ICD-10"
+        fact.value["code_source"] = "vocabulary"
+        other = vocab.CONDITIONS[coded]
+        by_code = _fact("condition", _condition_key(other[0], other[1], other[0]), other[0], line, reading,
+                        basis="printed code", assertion=assertion, subject=subject,
+                        code=stated[0], code_system="ICD-10")
+        by_code.value = {"as_printed": stated[0], "concept": other[0], "concept_code": other[1], "symptom": other[4],
+                         "code_source": "printed on the document"}
+        by_code.problems.append(
+            f"the document gives this condition only by its code ({stated[0]}), on a line that names {entry[0]}")
+        facts.append(by_code)
+    elif stated:
         fact.code, fact.code_system = stated[0], "ICD-10"
         fact.value["code_source"] = "printed on the document"
         if vocabulary_categories and stated[0][:3] not in vocabulary_categories:
@@ -503,7 +546,13 @@ def _diagnosis_line(line: Line, reading: DocumentReading) -> Optional[Fact]:
         fact.key = f"code:{fact.code.upper()}|" + _condition_key("", "", printed)
     else:
         fact.key = _condition_key(entry[0] if entry else "", fact.code, printed)
-    return fact
+
+    seen = {hit[2]} if hit else set()
+    for start, end, index in sorted(hits):
+        if index not in seen:
+            seen.add(index)
+            facts.append(_named_condition(index, start, end, text, folded, line, reading))
+    return facts
 
 
 def _prose_conditions(line: Line, content: str, section: str, reading: DocumentReading) -> List[Fact]:
@@ -865,9 +914,7 @@ def extract(reading: DocumentReading) -> DocumentExtraction:
             result.facts.extend(_medications(line, section, reading))
             continue
         if section == "diagnoses":
-            diagnosis = _diagnosis_line(line, reading)
-            if diagnosis:
-                result.facts.append(diagnosis)
+            result.facts.extend(_diagnosis_line(line, reading))
             continue
         labs = [] if measured and section != "labs" else _labs(line, section, reading)
         if not labs and not measured and section == "labs":
