@@ -34,7 +34,7 @@ from services.vault.medical_extract import DocumentExtraction, Fact
 from services.vault.reading import DocumentReading
 
 REPORT_KIND = "medical_portfolio"
-REPORT_VERSION = "1"
+REPORT_VERSION = "2"
 MAX_DOCUMENTS = 200
 
 ACCEPTED = "accepted"
@@ -83,15 +83,17 @@ def _name_tokens(name: str) -> Tuple[str, set]:
 def check_owner(patient: Dict[str, Any], customer: Dict[str, Any]) -> Dict[str, Any]:
     """Compare the person a document names with the customer on record.
 
-    ``confirmed`` needs one identifier that agrees and none that disagrees.
-    ``held`` is any identifier that disagrees. ``unconfirmed`` is a document
-    that gives nothing to compare.
+    ``held`` is any identifier that disagrees. ``confirmed`` needs none that
+    disagrees and either the ID number, or the name together with the date of
+    birth. A name alone or a date of birth alone can belong to someone else, so
+    that document is ``unconfirmed``, as is one that gives nothing to compare.
     """
     from services import customer_identity_service as identity
 
     agrees: List[str] = []
     disagrees: List[str] = []
     notes: List[str] = []
+    id_agrees = name_agrees = birth_agrees = False
 
     digits = str(patient.get("id_digits") or "")
     if digits:
@@ -101,6 +103,7 @@ def check_owner(patient: Dict[str, Any], customer: Dict[str, Any]) -> Dict[str, 
         except Exception:
             verdict = None
         if verdict is True:
+            id_agrees = True
             agrees.append(f"the ID number on the document ({ending}) is the customer's ID on record")
         elif verdict is None:
             notes.append(f"the customer has no ID on record, so the printed ID ({ending}) was not compared")
@@ -118,6 +121,7 @@ def check_owner(patient: Dict[str, Any], customer: Dict[str, Any]) -> Dict[str, 
         elif printed_tokens and record_tokens:
             shared = printed_tokens & record_tokens
             if len(shared) >= 2 or shared == printed_tokens or shared == record_tokens:
+                name_agrees = True
                 agrees.append("the patient name is the customer's name on record")
             elif not shared:
                 disagrees.append("the patient name on the document is not the customer's name on record")
@@ -127,17 +131,22 @@ def check_owner(patient: Dict[str, Any], customer: Dict[str, Any]) -> Dict[str, 
     printed_birth, birth_on_record = str(patient.get("date_of_birth") or ""), _customer_birth(customer)
     if printed_birth and birth_on_record:
         if printed_birth == birth_on_record:
+            birth_agrees = True
             agrees.append("the date of birth is the customer's date of birth on record")
         else:
             disagrees.append("the date of birth on the document is not the customer's date of birth on record")
 
     if disagrees:
         status = "held"
-    elif agrees:
+    elif id_agrees or (name_agrees and birth_agrees):
         status = "confirmed"
     else:
         status = "unconfirmed"
-        if not (digits or printed_name or printed_birth):
+        if name_agrees or birth_agrees:
+            notes.append(
+                "a name alone or a date of birth alone can belong to another person; the document is tied to the "
+                "customer by the ID number, or by the name together with the date of birth")
+        elif not (digits or printed_name or printed_birth):
             notes.append("the document does not name a patient")
     return {"status": status, "agrees": agrees, "disagrees": disagrees, "notes": notes}
 

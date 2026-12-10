@@ -304,6 +304,33 @@ def test_a_document_with_no_identity_on_it_is_not_accepted_on_its_own(vault):
     assert body["summary"]["items_accepted"] == 0
 
 
+def test_a_name_alone_or_a_birth_date_alone_does_not_tie_a_document_to_the_customer(vault):
+    _service, _customers, upload, report = vault
+    body_text = "Date: 01/02/2026\nDIAGNOSES\n1. Hypertension (I10)\n"
+    upload("name_only.txt", "Visit summary\nPatient: Daniel Levi\n" + body_text)
+    upload("birth_only.txt", "Visit summary\nDate of birth: 14/03/1968\n" + body_text.replace("01/02", "02/02"))
+    body = report()["report"]
+    rows = {row["file_name"]: row["owner"] for row in body["documents"]}
+    assert rows["name_only.txt"]["status"] == "unconfirmed" and rows["name_only.txt"]["agrees"]
+    assert rows["birth_only.txt"]["status"] == "unconfirmed" and rows["birth_only.txt"]["agrees"]
+    assert all("another person" in " ".join(owner["notes"]) for owner in rows.values())
+    assert body["summary"]["items_accepted"] == 0
+    assert [item["status"] for item in body["conditions"]] == [medical_report.REVIEW]
+
+
+def test_a_name_with_a_birth_date_or_the_id_number_ties_a_document_to_the_customer(vault):
+    _service, _customers, upload, report = vault
+    upload("name_and_birth.txt", "Visit summary\nPatient: Daniel Levi\nDate of birth: 14/03/1968\n"
+           "Date: 01/02/2026\nDIAGNOSES\n1. Hypertension (I10)\n")
+    upload("id_only.txt", f"Visit summary\nID: {NATIONAL_ID}\nDate: 02/02/2026\nDIAGNOSES\n1. Hypothyroidism (E03.9)\n")
+    body = report()["report"]
+    assert {row["file_name"]: row["owner"]["status"] for row in body["documents"]} == {
+        "name_and_birth.txt": "confirmed", "id_only.txt": "confirmed"}
+    assert sorted(item["name"] for item in body["conditions"] if item["status"] == medical_report.ACCEPTED) == [
+        "Hypertension", "Hypothyroidism"]
+    assert NATIONAL_ID not in json.dumps(report())
+
+
 def test_a_single_sentence_is_for_review_until_a_second_source_agrees(vault):
     _service, _customers, upload, report = vault
     upload("cardiology.txt", CARDIOLOGY_LETTER)
