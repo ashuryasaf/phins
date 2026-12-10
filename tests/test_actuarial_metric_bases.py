@@ -198,6 +198,24 @@ def test_inplace_rate_edit_is_priced_on_the_next_call(store):
     assert restored.integrity_hash == before.integrity_hash
 
 
+def test_replacing_the_age_curve_rebuilds_the_claim_curve(store):
+    tables = pk.table_set_from_store(store)
+    product = pk.get_product("phins_pure_risk_adjustable")
+    config = pk.pricing_config_from_underwriting(store.config, savings_rate=0.0)
+    customer = pk.PricingCustomer(age=40, coverage=100_000, term_years=10, adl_level=1)
+    first = tables._base_qx(tables.mortality_rates, {}, "mortality_rates")
+    assert first[40] > 0
+    assert tables.mortality_qx(40) == first[40]
+    before = pk.price_policy(customer, product, tables, config)
+    tables.age_curve = pk.AgeCurve(id="double-for-test", factor_fn=lambda age: 2.0)
+    again = tables._base_qx(tables.mortality_rates, {}, "mortality_rates")
+    assert again[40] == tables.mortality_qx(40)
+    assert again[40] == first[40] * 2
+    after = pk.price_policy(customer, product, tables, config)
+    assert after.annual_premium != before.annual_premium
+    assert after.integrity_hash != before.integrity_hash
+
+
 def test_ages_past_130_scan_the_live_rows(store):
     tables = pk.table_set_from_store(store)
     product = pk.get_product("phins_pure_risk_adjustable")

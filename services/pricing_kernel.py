@@ -361,7 +361,8 @@ class TableSet:
     def _base_qx(self, base: List[Dict[str, Any]], cohort: Dict[str, str], kind: str) -> List[float]:
         """Rate × age-curve factor for ages 0..130. Same product as ``mortality_qx``."""
         table = self._table_for(base, cohort, kind)
-        stamp = self._row_stamp(table)
+        # The curve bakes in the factor, so a replaced age curve must miss.
+        stamp = (self._row_stamp(table), id(self.age_curve), id(self.age_curve.factor_fn))
         cached = self._qx_curve.get(id(table))
         if cached is not None and cached[0] == stamp:
             return cached[1]
