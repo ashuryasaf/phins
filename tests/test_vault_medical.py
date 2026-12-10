@@ -236,6 +236,77 @@ def test_a_pdf_is_read_with_page_and_line(vault):
     assert reading.text[line.start:line.end] == line.text
 
 
+def _image_pdf(image_bytes: bytes) -> bytes:
+    """A PDF whose only page is a picture, the way a scanner saves one."""
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.open(io.BytesIO(image_bytes)).convert("RGB").save(buffer, "PDF", resolution=200.0)
+    return buffer.getvalue()
+
+
+def _blank_png() -> bytes:
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("L", (400, 300), 255).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def test_a_pdf_with_no_words_is_listed_as_not_read(vault):
+    service, _customers, upload, report = vault
+    result = upload("empty_scan.pdf", _image_pdf(_blank_png()))
+    record = service.get_document(result.document_id, include_data=True)
+    reading = read_document(record, base64.b64decode(record["data"]), service)
+    assert reading.unreadable == "no text could be read from the file" and reading.text == "" and not reading.lines
+
+    row = report()["report"]["documents"][0]
+    assert row["used"] is False and row["reason"].startswith("not read")
+    assert "not a medical document" not in row["reason"]
+
+
+def test_a_scan_saved_as_pdf_is_never_read_from_its_raw_bytes(vault):
+    """The platform's last resort reads strings out of the file itself; for a scan that is PDF structure, not words."""
+    service, _customers, upload, _report = vault
+    raw = _image_pdf(_blank_png())
+    assert "endobj" in service._extract_pdf_text_with_pages(raw)[0] or not shutil.which("pdftoppm")
+    result = upload("scan.pdf", raw)
+    record = service.get_document(result.document_id, include_data=True)
+    reading = read_document(record, base64.b64decode(record["data"]), service)
+    assert "endobj" not in reading.text and reading.unreadable
+
+
+def test_pages_past_the_readers_limit_are_stated(vault, monkeypatch):
+    from services.vault import reading as vault_reading
+
+    _service, _customers, upload, report = vault
+    monkeypatch.setattr(vault_reading, "PDF_TEXT_PAGES", 1)
+    long_text = corpus.MEDICAL_EN + "\n" * 70 + "Follow-up note on the second page.\n"
+    upload("discharge.pdf", corpus._pdf_bytes(long_text))
+    body = report()["report"]
+    row = body["documents"][0]
+    assert row["used"] and row["reading_note"] == "pages 1 to 1 of 2 were read"
+    assert any(item["section"] == "Documents" and "pages 1 to 1 of 2" in item["reasons"][0] for item in body["for_review"])
+
+
+@pytest.mark.skipif(not (shutil.which("tesseract") and shutil.which("pdftoppm")), reason="Tesseract or poppler is not installed")
+def test_a_scanned_pdf_says_it_was_read_by_ocr(vault):
+    _service, _customers, upload, report = vault
+    upload("discharge.pdf", corpus._pdf_bytes(corpus.MEDICAL_EN))
+    upload("discharge_scan.pdf", _image_pdf(corpus._scan_bytes(corpus.MEDICAL_EN)))
+    body = report()["report"]
+    rows = {row["file_name"]: row for row in body["documents"]}
+    assert rows["discharge.pdf"]["read_by"] == "PDF text"
+    assert rows["discharge_scan.pdf"]["read_by"].startswith("OCR")
+    assert rows["discharge_scan.pdf"]["facts"] > 20
+    read_by = {row["file_name"]: row["read_by"] for row in body["evidence"]}
+    assert read_by["discharge_scan.pdf"].startswith("OCR")
+
+
 @pytest.mark.skipif(not shutil.which("tesseract"), reason="Tesseract is not installed")
 def test_a_scan_gives_the_same_facts_as_its_text(vault):
     _service, _customers, upload, report = vault
@@ -382,6 +453,27 @@ Metformin 850 mg twice daily
     assert any("E11.65, E11.9" in note for note in rows[0]["notes"])
 
 
+def test_documents_beyond_the_reading_limit_are_counted_and_stated(vault, monkeypatch):
+    _service, _customers, upload, report = vault
+    monkeypatch.setattr(medical_report, "MAX_DOCUMENTS", 2)
+    upload("labs.txt", LAB_REPORT)
+    upload("letter.txt", CARDIOLOGY_LETTER)
+    upload("discharge.txt", corpus.MEDICAL_EN)
+    out = report()
+    summary = out["report"]["summary"]
+    assert summary["documents_not_read"] == 1 and summary["documents_uploaded"] == 3
+    assert len(out["report"]["documents"]) == 2
+    first = out["report"]["for_review"][0]
+    assert first["section"] == "Documents" and first["item"] == "1 more stored documents"
+    assert "not the customer's whole file" in out["document_html"].replace("&#x27;", "'").replace("&#39;", "'")
+    assert medical_report.verify_seal(out["report"])
+
+    monkeypatch.setattr(medical_report, "MAX_DOCUMENTS", 200)
+    whole = report()["report"]
+    assert whole["summary"]["documents_not_read"] == 0 and len(whole["documents"]) == 3
+    assert whole["seal"]["input_hash"] != out["report"]["seal"]["input_hash"]
+
+
 def test_another_persons_document_is_held_and_adds_nothing(vault):
     _service, _customers, upload, report = vault
     upload("labs.txt", LAB_REPORT)
@@ -476,7 +568,7 @@ def test_the_order_documents_arrive_in_does_not_change_the_checksum(vault):
     service, customers, upload, _report = vault
     upload("discharge.txt", corpus.MEDICAL_EN)
     upload("sikum.txt", corpus.MEDICAL_HE)
-    documents = medical_report.assess_customer_documents("CUST-V1", customers["CUST-V1"], service)
+    documents, _not_read = medical_report.assess_customer_documents("CUST-V1", customers["CUST-V1"], service)
     forward = medical_report.build_report("CUST-V1", customers["CUST-V1"], documents)
     backward = medical_report.build_report("CUST-V1", customers["CUST-V1"], list(reversed(documents)))
     assert forward["seal"] == backward["seal"]

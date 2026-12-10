@@ -188,11 +188,23 @@ def assess_document(record: Dict[str, Any], customer: Dict[str, Any], document_s
     return assessed
 
 
-def assess_customer_documents(customer_id: str, customer: Dict[str, Any], document_service: Any) -> List[AssessedDocument]:
+def assess_customer_documents(customer_id: str, customer: Dict[str, Any],
+                              document_service: Any) -> Tuple[List[AssessedDocument], int]:
+    """The customer's documents as read, and how many more are stored that this report did not read.
+
+    One report reads at most ``MAX_DOCUMENTS``. The rest are counted, never
+    passed over in silence: ``build_report`` states the number.
+    """
     listing = document_service.list_documents(
         customer_id=customer_id, page=1, page_size=MAX_DOCUMENTS, exclude_personal_mislaka=True)
+    items = listing.get("items") or []
+    try:
+        stored = int(listing.get("total") or 0)
+    except (TypeError, ValueError):
+        stored = 0
+    not_read = max(stored - len(items), 0)
     assessed = []
-    for item in listing.get("items") or []:
+    for item in items:
         document_id = str(item.get("id") or item.get("document_id") or "")
         if not document_id or str(item.get("customer_id") or customer_id) != customer_id:
             continue
@@ -200,7 +212,7 @@ def assess_customer_documents(customer_id: str, customer: Dict[str, Any], docume
         if record:
             assessed.append(assess_document(record, customer, document_service))
     assessed.sort(key=lambda doc: (str(doc.record.get("sha256_checksum") or ""), doc.document_id))
-    return assessed
+    return assessed, not_read
 
 
 # ── Deciding what is accepted ─────────────────────────────────────────────────
@@ -359,8 +371,12 @@ def _number_text(value: Any) -> str:
 
 
 def build_report(customer_id: str, customer: Dict[str, Any], documents: List[AssessedDocument],
-                 generated_at: Optional[str] = None) -> Dict[str, Any]:
-    """Assemble the report from assessed documents. Pure: no reads, no writes."""
+                 generated_at: Optional[str] = None, documents_not_read: int = 0) -> Dict[str, Any]:
+    """Assemble the report from assessed documents. Pure: no reads, no writes.
+
+    ``documents_not_read`` is the number of the customer's stored documents that
+    were not given to this report; it is stated in the summary and for review.
+    """
     from services import customer_identity_service as identity
 
     # The store's listing order is not part of the input: the same documents
@@ -517,6 +533,16 @@ def build_report(customer_id: str, customer: Dict[str, Any], documents: List[Ass
         for document in documents if document.used and document.owner.get("status") == "held"
     ]
     for_review += [
+        {"section": "Documents", "item": document.file_name, "evidence": [],
+         "reasons": ["part of this file was not read: " + document.reading.note]}
+        for document in documents if document.used and document.reading and document.reading.note
+    ]
+    if documents_not_read:
+        for_review.insert(0, {
+            "section": "Documents", "item": f"{documents_not_read} more stored documents", "evidence": [],
+            "reasons": [f"one report reads {MAX_DOCUMENTS} documents; these were not read, so this report is not "
+                        "the customer's whole file"]})
+    for_review += [
         {"section": title, "item": item["name"], "reasons": item["reasons"], "evidence": item["evidence"]}
         for title, items in sections for item in items if item["status"] == REVIEW
     ]
@@ -547,6 +573,7 @@ def build_report(customer_id: str, customer: Dict[str, Any], documents: List[Ass
             "issuer": extraction.issuer if extraction and document.used and document.owner.get("status") != "held" else "",
             "document_date": extraction.document_date if extraction and document.used else "",
             "read_by": document.reading.method if document.reading else "",
+            "reading_note": document.reading.note if document.reading and document.used else "",
             "owner": document.owner if document.used else {},
             "facts": len(extraction.facts) if extraction and document.used else 0,
         })
@@ -566,7 +593,8 @@ def build_report(customer_id: str, customer: Dict[str, Any], documents: List[Ass
             "nationality": reference.get("nationality", ""),
         },
         "summary": {
-            "documents_uploaded": len(document_rows),
+            "documents_uploaded": len(document_rows) + documents_not_read,
+            "documents_not_read": documents_not_read,
             "documents_used": len(used),
             "documents_withheld": sum(1 for row in document_rows if row["integrity"] != "verified"),
             "documents_held": len(held),
@@ -605,6 +633,7 @@ def build_report(customer_id: str, customer: Dict[str, Any], documents: List[Ass
         "customer_id": customer_id,
         "customer": [_customer_name(customer), _customer_birth(customer), str(customer.get("national_id_hash") or "")],
         "documents": sorted((row["document_id"], row["sha256"], row["integrity"]) for row in document_rows),
+        "documents_not_read": documents_not_read,
         "method": report["method"],
     })
     report["seal"] = {"input_hash": input_hash, "report_sha256": _sha256(report)}
@@ -736,6 +765,11 @@ def render_body(report: Dict[str, Any]) -> str:
         "field, list or table row and passed its checks, or when two different documents say the same. Everything "
         "else is listed <strong>for review</strong>.</div>")
 
+    if summary["documents_not_read"]:
+        parts.append(
+            f'<div class="summary-box"><strong>This report is not the customer\'s whole file.</strong> '
+            f"{_e(summary['documents_not_read'])} more stored documents were not read: one report reads "
+            f"{MAX_DOCUMENTS} documents.</div>")
     if not summary["documents_used"]:
         parts.append('<div class="summary-box">No medical document has been read for this customer yet. '
                      "Upload a discharge summary, a visit summary, a laboratory report or a prescription.</div>")
@@ -756,6 +790,8 @@ def render_body(report: Dict[str, Any]) -> str:
         owner = document["owner"]
         why = [document["reason"]] if document["reason"] else (
             owner.get("disagrees", []) + owner.get("agrees", []) + owner.get("notes", []))
+        if document["reading_note"]:
+            why.append("part of this file was not read: " + document["reading_note"])
         described = (f"{_e(document['type_label'])}<div class=\"vault-small\">{_e(document['document_date'] or 'not dated')}"
                      f" · {_e(document['read_by'])}</div>") if document["used"] else '<span class="vault-small">—</span>'
         rows.append([
@@ -884,6 +920,6 @@ def render_document(report: Dict[str, Any]) -> str:
 def report_for_customer(customer_id: str, customer: Dict[str, Any], document_service: Any,
                         generated_at: Optional[str] = None) -> Dict[str, Any]:
     """Read the customer's stored documents and return the report with its letterhead document."""
-    documents = assess_customer_documents(customer_id, customer or {}, document_service)
-    report = build_report(customer_id, customer or {}, documents, generated_at=generated_at)
+    documents, not_read = assess_customer_documents(customer_id, customer or {}, document_service)
+    report = build_report(customer_id, customer or {}, documents, generated_at=generated_at, documents_not_read=not_read)
     return {"report": report, "document_html": render_document(report)}
