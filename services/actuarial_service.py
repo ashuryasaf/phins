@@ -2454,9 +2454,13 @@ class PortfolioSimulator:
         All pricing uses the central actuarial tables store.
         """
         start_time = datetime.now()
-        
-        # Generate customers
-        customers = []
+        # One kernel snapshot for the whole book. Rebuilding it per life
+        # copied every rate table and did not change a premium.
+        pricing_bundle = self._pricing_bundle(params)
+        price_cache: Dict[tuple, Dict] = {}
+        accepted_count = 0
+        term_years_total = 0
+
         demographics = {
             'age_distribution': {},
             'gender': {'male': 0, 'female': 0},
@@ -2574,7 +2578,9 @@ class PortfolioSimulator:
             hist['accepted'] += 1
             
             # Calculate premium using central tables
-            premium = self._calculate_premium(customer, uw_result, params)
+            premium = self._cached_premium(
+                customer, uw_result, params, pricing_bundle, price_cache,
+            )
             customer['annual_premium'] = premium['annual_premium']
             customer['risk_premium'] = premium['risk_premium']
             customer['savings_premium'] = premium['savings_premium']
@@ -2747,19 +2753,20 @@ class PortfolioSimulator:
             term_bracket = f"{customer['term']} years"
             demographics['term_distribution'][term_bracket] = \
                 demographics['term_distribution'].get(term_bracket, 0) + 1
-            
-            customers.append(customer)
-        
+            accepted_count += 1
+            term_years_total += int(customer['term'])
+
         # Issuance from this book. Claims and billing mixes are not invented.
-        
+        # The accepted book is not retained life-by-life. Totals, the age
+        # ledger, and the reservoir sample are the record.
+
         # Calculate risk metrics
-        accepted_count = len(customers)
         total_expected_claims = totals['pv_mortality_claims'] + totals['pv_disability_claims']
         
         # Calculate average term for proper loss ratio
         avg_term = 17.5  # Default average
-        if customers:
-            avg_term = sum(c['term'] for c in customers) / len(customers)
+        if accepted_count:
+            avg_term = term_years_total / accepted_count
         
         # =================================================================
         # LOSS RATIO CALCULATION (Industry Standard)
@@ -3089,7 +3096,7 @@ class PortfolioSimulator:
             },
         }
         result['parameter_integrity'] = self._prove_parameter_integrity(
-            priced_sample, params, result['rule_integrity'],
+            priced_sample, params, result['rule_integrity'], bundle=pricing_bundle,
         )
         result['reinsurance_program'] = calculate_reinsurance_program(result, self.tables)
         # Pre-compute savings vs insurance allocation breakdown so the
@@ -3271,7 +3278,8 @@ class PortfolioSimulator:
 
     def _prove_parameter_integrity(self, priced_sample: List[Dict],
                                    params: 'SimulationParams',
-                                   rule_flags: Dict[str, Any]) -> Dict[str, Any]:
+                                   rule_flags: Dict[str, Any],
+                                   bundle: Optional[tuple] = None) -> Dict[str, Any]:
         """Reprice a spread of the reservoir and compare it to the snapshot.
 
         Benefit sums, year-1 identity, and the underwriting gates are counted
@@ -3302,7 +3310,7 @@ class PortfolioSimulator:
                 'loading': float(life.get('loading') or 0.0),
                 'exclude_disability': bool(life.get('exclude_disability')),
             }
-            again = self._calculate_premium(customer, uw, params)
+            again = self._calculate_premium(customer, uw, params, bundle)
             repriced += 1
             if again.get('integrity_hash') == life.get('integrity_hash'):
                 hash_matches += 1
@@ -3385,15 +3393,8 @@ class PortfolioSimulator:
             'reason_code': 'accepted',
         }
     
-    def _calculate_premium(self, customer: Dict, uw_result: Dict,
-                            params: Optional['SimulationParams'] = None) -> Dict:
-        """Price one simulated customer via the central pricing kernel.
-
-        Savings, product, age curve, demographic factors, and the
-        age-banded life and disability sums all come from ``params`` and
-        the live underwriting config. A product with no disability benefit
-        stamps a zero disability sum.
-        """
+    def _pricing_bundle(self, params: Optional['SimulationParams'] = None) -> tuple:
+        """Kernel config, product, and table snapshot for one simulation run."""
         pk = self._pk
         params = params if params is not None else SimulationParams()
         formula_label = str(getattr(params, 'savings_formula', 'risk_premium_markup')).lower()
@@ -3416,6 +3417,47 @@ class PortfolioSimulator:
             age_curve_id=getattr(params, 'age_curve_id', 'identity'),
             cohort_overrides=get_cohort_overrides_snapshot(),
         )
+        return pk, config, product, tables
+
+    def _cached_premium(self, customer: Dict, uw_result: Dict,
+                        params: 'SimulationParams', bundle: tuple,
+                        cache: Dict[tuple, Dict]) -> Dict:
+        """Reuse a price when the life is the same one the kernel would see.
+
+        The returned object is not mutated by the portfolio loop.
+        """
+        key = (
+            int(customer['age']),
+            float(customer['coverage']),
+            int(customer['term']),
+            int(customer['adl']),
+            customer.get('gender'),
+            customer.get('smoking_status') or customer.get('smoker'),
+            customer.get('ethnicity'),
+            float(uw_result.get('loading') or 0.0),
+            bool(uw_result.get('exclude_disability')),
+        )
+        hit = cache.get(key)
+        if hit is None:
+            hit = self._calculate_premium(customer, uw_result, params, bundle)
+            cache[key] = hit
+        return hit
+
+    def _calculate_premium(self, customer: Dict, uw_result: Dict,
+                            params: Optional['SimulationParams'] = None,
+                            bundle: Optional[tuple] = None) -> Dict:
+        """Price one simulated customer via the central pricing kernel.
+
+        Savings, product, age curve, demographic factors, and the
+        age-banded life and disability sums all come from ``params`` and
+        the live underwriting config. A product with no disability benefit
+        stamps a zero disability sum.
+        """
+        params = params if params is not None else SimulationParams()
+        if bundle is None:
+            pk, config, product, tables = self._pricing_bundle(params)
+        else:
+            pk, config, product, tables = bundle
 
         components = pk.price_policy(
             pk.PricingCustomer(

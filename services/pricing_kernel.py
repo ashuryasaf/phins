@@ -270,6 +270,13 @@ class TableSet:
     version: str = "central_v2"
     cohort_overrides: Dict[str, Dict[str, List[Dict[str, Any]]]] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # Per-snapshot indexes. The first matching bracket still wins, so a
+        # later lookup is the same float as a fresh scan of the same rows.
+        self._rate_by_table: Dict[int, List[float]] = {}
+        self._cohort_cache: Dict[tuple, List[Dict[str, Any]]] = {}
+        self._qx_curve: Dict[int, List[float]] = {}
+
     def _lookup_bracket(self, table: List[Dict[str, Any]], age: int) -> float:
         for row in table:
             if int(row.get("age_min", 0)) <= age < int(row.get("age_max", 0)):
@@ -305,15 +312,47 @@ class TableSet:
                 merged.append(row)
         return merged
 
+    def _table_for(self, base: List[Dict[str, Any]], cohort: Dict[str, str], kind: str) -> List[Dict[str, Any]]:
+        """Return the base table, or one merged cohort table, cached for this snapshot."""
+        if not cohort or not self.cohort_overrides:
+            return base
+        key = (kind,) + tuple(cohort.items())
+        found = self._cohort_cache.get(key)
+        if found is None:
+            found = self._select_cohort_table(base, cohort, kind)
+            self._cohort_cache[key] = found
+        return found
+
+    def _indexed_rate(self, table: List[Dict[str, Any]], age: int) -> float:
+        """First-bracket rate for ``age``. Ages outside 0..130 scan the rows."""
+        age_i = int(age)
+        if age_i < 0 or age_i > 130:
+            return self._lookup_bracket(table, age_i)
+        rates = self._rate_by_table.get(id(table))
+        if rates is None:
+            rates = [self._lookup_bracket(table, year) for year in range(131)]
+            self._rate_by_table[id(table)] = rates
+        return rates[age_i]
+
+    def _base_qx(self, base: List[Dict[str, Any]], cohort: Dict[str, str], kind: str) -> List[float]:
+        """Rate × age-curve factor for ages 0..130. Same product as ``mortality_qx``."""
+        table = self._table_for(base, cohort, kind)
+        found = self._qx_curve.get(id(table))
+        if found is None:
+            factor = self.age_curve.factor
+            found = [self._indexed_rate(table, year) * factor(year) for year in range(131)]
+            self._qx_curve[id(table)] = found
+        return found
+
     def mortality_qx(self, age: int, cohort: Optional[Dict[str, str]] = None) -> float:
-        table = self._select_cohort_table(self.mortality_rates, cohort or {}, "mortality_rates")
-        return self._lookup_bracket(table, age) * self.age_curve.factor(age)
+        table = self._table_for(self.mortality_rates, cohort or {}, "mortality_rates")
+        return self._indexed_rate(table, age) * self.age_curve.factor(age)
 
     def disability_ix(self, age: int, cohort: Optional[Dict[str, str]] = None) -> float:
-        table = self._select_cohort_table(
+        table = self._table_for(
             self.disability_incidence_rates, cohort or {}, "disability_incidence_rates"
         )
-        return self._lookup_bracket(table, age) * self.age_curve.factor(age)
+        return self._indexed_rate(table, age) * self.age_curve.factor(age)
 
     def adl_mortality_multiplier(self, adl: int) -> float:
         for row in self.adl_mortality_multipliers:
@@ -821,6 +860,39 @@ def resolve_demographic_rate_factors(
     }
 
 
+_SHARE_SCHEDULES: Dict[tuple, tuple] = {}
+
+
+def _share_schedule(product: Product, config: PricingConfig) -> tuple:
+    """Life and disability shares by attained age.
+
+    The key is the contract numbers, not the config object, so a later edit
+    of those numbers prices on the new schedule.
+    """
+    key = (
+        product.id,
+        float(product.life_share),
+        float(product.disability_share),
+        product.disability_cutoff_age,
+        bool(product.disability_benefit_on_disability_sum),
+        None if getattr(config, "life_share_of_coverage", None) is None
+        else float(config.life_share_of_coverage),
+        None if getattr(config, "life_share_of_coverage_post65", None) is None
+        else float(config.life_share_of_coverage_post65),
+        None if config.disability_share_of_life is None else float(config.disability_share_of_life),
+        None if config.disability_share_of_life_post65 is None
+        else float(config.disability_share_of_life_post65),
+        int(getattr(config, "disability_band_age", 65) or 65),
+    )
+    found = _SHARE_SCHEDULES.get(key)
+    if found is None:
+        life = [_resolve_life_share(product, config, age) for age in range(131)]
+        dis = [_resolve_disability_share(product, config, age) for age in range(131)]
+        found = (life, dis, bool(product.disability_benefit_on_disability_sum))
+        _SHARE_SCHEDULES[key] = found
+    return found
+
+
 def _benefit_sums_for_age(coverage: float, product: Product, config: PricingConfig,
                           age: int) -> Dict[str, float]:
     """Return life_sum and disability_sum for an attained age.
@@ -854,13 +926,15 @@ def _pv_claims_mutually_exclusive(
     exclude_disability: bool,
     adl_mort_mult: float,
     adl_dis_mult: float,
+    demo: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, float]:
     """Mutual-exclusivity PV of mortality + disability claims (simulator method)."""
     age = int(customer.age)
     coverage = float(customer.coverage)
     term = int(customer.term_years)
     discount_rate = float(config.discount_rate)
-    demo = resolve_demographic_rate_factors(customer, config)
+    if demo is None:
+        demo = resolve_demographic_rate_factors(customer, config)
     demo_mort = float(demo["mortality_factor"])
     demo_dis = float(demo["disability_factor"])
 
@@ -871,30 +945,48 @@ def _pv_claims_mutually_exclusive(
     prob_disability_year1 = 0.0
     cashflows: List[float] = []
     prob_alive_not_disabled = 1.0
+    cohort = customer.cohort or {}
+    mort_base = tables._base_qx(tables.mortality_rates, cohort, "mortality_rates")
+    dis_base = tables._base_qx(
+        tables.disability_incidence_rates, cohort, "disability_incidence_rates",
+    )
+    life_shares, dis_shares, benefit_on_dis_sum = _share_schedule(product, config)
+    product_dis_share = float(product.disability_share)
+    apply_lapse = bool(config.apply_lapse_adjustment)
+    lapse_survival = 1.0
 
     for year in range(1, term + 1):
         current_age = age + year - 1
-        qx = tables.mortality_qx(current_age, customer.cohort) * adl_mort_mult * demo_mort
-        sums = _benefit_sums_for_age(coverage, product, config, current_age)
-        share = sums["disability_share"]
-        life_sum = sums["life_sum"]
-        disability_sum = sums["disability_sum"]
+        if 0 <= current_age <= 130:
+            qx = mort_base[current_age] * adl_mort_mult * demo_mort
+            life_share = life_shares[current_age]
+            share = dis_shares[current_age]
+            life_sum = coverage * life_share
+            disability_sum = life_sum * share if benefit_on_dis_sum else life_sum
+        else:
+            qx = tables.mortality_qx(current_age, cohort) * adl_mort_mult * demo_mort
+            sums = _benefit_sums_for_age(coverage, product, config, current_age)
+            share = sums["disability_share"]
+            life_sum = sums["life_sum"]
+            disability_sum = sums["disability_sum"]
 
         disability_active = (
             not exclude_disability
-            and product.disability_share > 0.0
+            and product_dis_share > 0.0
             and share > 0.0
         )
         dx = (
-            tables.disability_ix(current_age, customer.cohort) * adl_dis_mult * demo_dis
-            if disability_active
-            else 0.0
+            dis_base[current_age] * adl_dis_mult * demo_dis
+            if disability_active and 0 <= current_age <= 130
+            else (
+                tables.disability_ix(current_age, cohort) * adl_dis_mult * demo_dis
+                if disability_active
+                else 0.0
+            )
         )
 
-        lapse_survival = 1.0
-        if config.apply_lapse_adjustment:
-            for y in range(1, year + 1):
-                lapse_survival *= max(0.0, 1.0 - tables.lapse_rate(y))
+        if apply_lapse:
+            lapse_survival *= max(0.0, 1.0 - tables.lapse_rate(year))
         discount = (1.0 + discount_rate) ** (-year) * lapse_survival
 
         prob_die_this_year = prob_alive_not_disabled * qx
@@ -940,13 +1032,15 @@ def _pv_claims_independent(
     exclude_disability: bool,
     adl_mort_mult: float,
     adl_dis_mult: float,
+    demo: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, float]:
     """Independent mortality and disability PV (legacy method used by inline pricer/FRS)."""
     age = int(customer.age)
     coverage = float(customer.coverage)
     term = int(customer.term_years)
     discount_rate = float(config.discount_rate)
-    demo = resolve_demographic_rate_factors(customer, config)
+    if demo is None:
+        demo = resolve_demographic_rate_factors(customer, config)
     demo_mort = float(demo["mortality_factor"])
     demo_dis = float(demo["disability_factor"])
 
@@ -1106,11 +1200,12 @@ def price_policy(
     disability_sum_used = issue_sums["disability_sum"]
     demo = resolve_demographic_rate_factors(customer, config)
 
-    pv_payload = (
+    pv_fn = (
         _pv_claims_mutually_exclusive
         if config.claim_model == ClaimModel.MUTUALLY_EXCLUSIVE
         else _pv_claims_independent
-    )(
+    )
+    pv_payload = pv_fn(
         customer,
         product,
         tables,
@@ -1119,6 +1214,7 @@ def price_policy(
         exclude_disability=exclude_disability,
         adl_mort_mult=adl_mort_mult,
         adl_dis_mult=adl_dis_mult,
+        demo=demo,
     )
     pv_mortality = pv_payload["pv_mortality"]
     pv_disability = pv_payload["pv_disability"]
@@ -1143,6 +1239,7 @@ def price_policy(
             exclude_disability=False,
             adl_mort_mult=adl_mort_mult,
             adl_dis_mult=adl_dis_mult,
+            demo=demo,
         )
         min_floor = (theoretical["pv_mortality"] + theoretical["pv_disability"] * 0.5) / term
         if risk_premium < min_floor:
