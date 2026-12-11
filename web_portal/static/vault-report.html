@@ -297,9 +297,7 @@
     var frame = $('report-frame');
     frame.hidden = false;
     $('report-empty').hidden = true;
-    frame.onload = function () {
-      try { frame.style.height = (frame.contentDocument.documentElement.scrollHeight + 24) + 'px'; } catch (e) { /* keep min-height */ }
-    };
+    frame.onload = fitFrame;
     frame.srcdoc = documentHtml;
     $('print-report').disabled = false;
     $('open-document').disabled = false;
@@ -359,6 +357,15 @@
   };
   var OWNER_STATES = { confirmed: ['ok', 'Customer confirmed'], held: ['alert', 'Held'], unconfirmed: ['review', 'Owner not confirmed'] };
 
+  // A report that loads while its tab is hidden has no height to measure, so the frame is sized again when it is shown.
+  function fitFrame() {
+    var frame = $('report-frame');
+    try {
+      var height = frame.contentDocument.documentElement.scrollHeight;
+      if (height) frame.style.height = (height + 24) + 'px';
+    } catch (e) { /* keep min-height */ }
+  }
+
   function showTab(name) {
     activeTab = name;
     $('tab-medical').classList.toggle('active', name === 'medical');
@@ -371,6 +378,7 @@
     $('upload-title').textContent = UPLOAD_COPY[name][0];
     $('upload-kinds').textContent = UPLOAD_COPY[name][1];
     if (name === 'model' && modelShownFor !== reportKey()) loadModel();
+    if (name === 'medical') fitFrame();
   }
 
   function chip(pair) { return '<span class="vault-chip ' + pair[0] + '">' + esc(pair[1]) + '</span>'; }
@@ -428,6 +436,8 @@
       }
     } else if (doc.state === 'queued' || doc.state === 'reading') {
       html += '<p class="vault-hint">A reading takes minutes on a machine without a graphics card. This page checks for it and shows it when it is stored.</p>';
+    } else if (doc.state === 'not_read' && reader.enabled && !isStaff()) {
+      html += '<p class="vault-hint">This document is stored and has not been read. Underwriting or claims staff start a reading; what the model returns is then listed here as proposals.</p>';
     }
     var button = doc.can_request
       ? '<button class="vault-btn' + (reading ? ' ghost' : ' gold') + '" data-read-document="' + esc(doc.document_id) + '">' +

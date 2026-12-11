@@ -827,5 +827,9 @@ def test_the_page_shows_the_readings_as_proposals():
     # Only staff are given the button, and the page does not send a document on its own.
     assert "if (button && isStaff()) requestRead(" in html
     assert len(re.findall(r"requestRead\(", html)) == 2
+    # A customer is told why an unread document has no button.
+    assert "doc.state === 'not_read' && reader.enabled && !isStaff()" in html
+    # The medical report is sized again when its tab is shown: it may have loaded while hidden.
+    assert "frame.onload = fitFrame;" in html and "if (name === 'medical') fitFrame();" in html
     served = requests.get(f"{BASE_URL}/vault-report.html")
     assert served.status_code == 200 and 'id="tab-model"' in served.text
