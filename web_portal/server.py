@@ -2136,6 +2136,14 @@ except ImportError:
         api_ext_put = None
         print("Warning: API extensions not available.")
 
+try:
+    from web_portal import static_delivery
+except ImportError:
+    try:
+        import static_delivery  # type: ignore[no-redef]
+    except ImportError:
+        static_delivery = None  # type: ignore[assignment]
+
 # Import API extensions for the unified Assessment Center
 try:
     from web_portal.api_assessment_center import (
@@ -26699,8 +26707,14 @@ For claims or questions, please contact:
         self.end_headers()
         self.wfile.write(doc_content.encode('utf-8'))
 
-    def _set_file_headers(self, path: str) -> None:
-        self.send_response(200)
+    def _set_file_headers(
+        self,
+        path: str,
+        status: int = 200,
+        transport_headers: Optional[List[Tuple[str, str]]] = None,
+        asset_cache_policy: Optional[str] = None,
+    ) -> None:
+        self.send_response(status)
         if path.endswith('.html'):
             self.send_header('Content-Type', 'text/html; charset=utf-8')
         elif path.endswith('.js'):
@@ -26778,8 +26792,65 @@ For claims or questions, please contact:
                 self.send_header('Cache-Control', 'private, no-store')
             else:
                 self.send_header('Cache-Control', 'no-cache')
+        elif asset_cache_policy:
+            self.send_header('Cache-Control', asset_cache_policy)
+        for name, value in transport_headers or ():
+            self.send_header(name, value)
         self._emit_pending_cookies()
         self.end_headers()
+
+    def _static_response_is_public(self, url_path: str, allowed_root: str) -> bool:
+        """True when a static response may carry a validator and compression.
+
+        Only files under the static root that the confidential gate does not
+        cover. A share viewer, a gated page and the media library keep the
+        response they had.
+        """
+        if static_delivery is None or allowed_root != ROOT:
+            return False
+        decision = getattr(self, '_confidential_decision', None)
+        if decision is not None and (
+            getattr(decision, 'confidential', False)
+            or getattr(decision, 'is_share_viewer', False)
+        ):
+            return False
+        try:
+            if (
+                _confidential_access_enabled
+                and confidential_access is not None
+                and confidential_access.is_confidential_path(url_path)
+            ):
+                return False
+        except Exception:
+            return False
+        return True
+
+    def _send_static_body(self, url_path: str, file_path: str, body: bytes, allowed_root: str) -> None:
+        """Write a static file response. The body is the caller's, unchanged."""
+        if not self._static_response_is_public(url_path, allowed_root):
+            self._set_file_headers(
+                file_path,
+                transport_headers=[('Content-Length', str(len(body)))],
+            )
+            self.wfile.write(body)
+            return
+        status, payload, headers = static_delivery.negotiate(
+            file_path,
+            body,
+            accept_encoding=self.headers.get('Accept-Encoding'),
+            if_none_match=self.headers.get('If-None-Match'),
+        )
+        policy = None
+        if not file_path.endswith('.html'):
+            policy = static_delivery.cache_policy_for(file_path)
+        self._set_file_headers(
+            file_path,
+            status=status,
+            transport_headers=headers,
+            asset_cache_policy=policy,
+        )
+        if payload:
+            self.wfile.write(payload)
 
     def _serve_binary_file(self, file_path: str, content_type: str) -> None:
         """Stream a stored image or document with its real media type."""
@@ -44665,7 +44736,6 @@ For claims or questions, please contact:
                     # Opening or continuing the page is activity. The idle
                     # decision above already ran; this only refreshes the clock.
                     self._queue_pitch_activity_cookie()
-                self._set_file_headers(file_path)
                 if file_path.endswith('.html'):
                     with open(file_path, 'r', encoding='utf-8') as fh:
                         html_content = fh.read()
@@ -44686,18 +44756,24 @@ For claims or questions, please contact:
                             share_id=decision.share_id,
                             actor='share viewer',
                         )
-                    self.wfile.write(html_content.encode('utf-8'))
+                    self._send_static_body(path, file_path, html_content.encode('utf-8'), allowed_root)
                 else:
                     file_size = os.path.getsize(file_path)
-                    with open(file_path, 'rb') as fh:
-                        if file_size > 10 * 1024 * 1024:
+                    if file_size > 10 * 1024 * 1024:
+                        self._set_file_headers(file_path)
+                        with open(file_path, 'rb') as fh:
                             while True:
                                 chunk = fh.read(256 * 1024)
                                 if not chunk:
                                     break
                                 self.wfile.write(chunk)
+                    else:
+                        if self._static_response_is_public(path, allowed_root):
+                            asset_body = static_delivery.read_asset(file_path)
                         else:
-                            self.wfile.write(fh.read())
+                            with open(file_path, 'rb') as fh:
+                                asset_body = fh.read()
+                        self._send_static_body(path, file_path, asset_body, allowed_root)
             except Exception as e:
                 self.send_error(500, str(e))
         else:
