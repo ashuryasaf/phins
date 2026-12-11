@@ -210,13 +210,20 @@ class OpenAICompatibleProvider(LLMProvider):
     """Chat-completions over any OpenAI-compatible HTTP endpoint."""
 
     def __init__(self, endpoint: str, api_key: str, model: str,
-                 timeout: float = 20.0, escalation_model: Optional[str] = None):
+                 timeout: float = 20.0, escalation_model: Optional[str] = None, *,
+                 constrain_output: bool = False, max_tokens: Optional[int] = None):
         self.endpoint = endpoint
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
         self.escalation_model = escalation_model or model
         self.validation_retries = int(os.environ.get("PHINS_LLM_VALIDATION_RETRIES", "2"))
+        #: Send the response schema to the endpoint as ``response_format`` so the
+        #: runtime constrains the reply to it. A small model asked for a schema in
+        #: words alone returns the wrong types; the reply is validated either way.
+        self.constrain_output = bool(constrain_output)
+        #: Upper bound on the reply, when the caller sets one.
+        self.max_tokens = max_tokens
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -228,7 +235,8 @@ class OpenAICompatibleProvider(LLMProvider):
     # ── HTTP core ─────────────────────────────────────────────────────────
 
     def _chat(self, messages: List[Dict[str, str]], model: str, *,
-              cache_when: Optional[Callable[[str], bool]] = None) -> str:
+              cache_when: Optional[Callable[[str], bool]] = None,
+              response_schema: Optional[Dict[str, Any]] = None) -> str:
         """One chat completion through the external-call gateway.
 
         The gateway supplies the response cache, daily budget, circuit
@@ -244,7 +252,15 @@ class OpenAICompatibleProvider(LLMProvider):
         from services.external_call_gateway import get_gateway
 
         assert_safe_provider_url(self.endpoint)
-        payload = {"model": model, "messages": messages, "temperature": 0.0}
+        payload: Dict[str, Any] = {"model": model, "messages": messages, "temperature": 0.0}
+        if self.max_tokens:
+            payload["max_tokens"] = int(self.max_tokens)
+        if self.constrain_output and response_schema is not None:
+            payload["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "reply", "schema": response_schema, "strict": True}}
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         usage_box: Dict[str, Any] = {}  # per-call; provider instances may be shared
 
         def request_fn() -> str:
@@ -253,10 +269,7 @@ class OpenAICompatibleProvider(LLMProvider):
             start = time.time()
             response = requests.post(
                 self.endpoint,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=headers,
                 json=payload,
                 timeout=self.timeout,
             )
@@ -352,6 +365,7 @@ class OpenAICompatibleProvider(LLMProvider):
             content = self._chat(
                 messages, model,
                 cache_when=lambda text: not _parse_and_validate(text, schema)[1],
+                response_schema=schema,
             )
             parsed, last_errors = _parse_and_validate(content, schema)
             if not last_errors:
