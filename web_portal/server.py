@@ -48,6 +48,7 @@ if ROOT_DIR not in sys.path:
 if __name__ == '__main__' and 'web_portal.server' not in sys.modules:
     sys.modules['web_portal.server'] = sys.modules[__name__]
 from services.platform_event_ledger_service import PlatformEventLedgerService
+from database.data_access import fetch_many
 from services.document_processing_service import (
     DocumentProcessingService, get_document_service, reset_document_service,
     ProcessingJobType,
@@ -33290,9 +33291,10 @@ For claims or questions, please contact:
                     all_apps.append(app)
             
             # Enrich with customer info
+            app_customers = fetch_many(CUSTOMERS, [app.get('customer_id') for app in all_apps])
             for app in all_apps:
                 customer_id = app.get('customer_id')
-                customer = CUSTOMERS.get(customer_id, {})
+                customer = app_customers.get(customer_id, {})
                 if customer:
                     app['customer_name'] = customer.get('name') or customer.get('full_name') or f"{customer.get('first_name', '')} {customer.get('last_name', '')}".strip()
             
@@ -34148,18 +34150,29 @@ For claims or questions, please contact:
                             print(f"[CLAIMS API] Admin DB fallback error: {e}")
                 
                 # Enrich claims with customer data for admin/staff view
+                claim_customers = fetch_many(
+                    CUSTOMERS, [c.get('customer_id') for c in claims_list if isinstance(c, dict)]
+                )
+                claim_policies = fetch_many(
+                    POLICIES,
+                    [
+                        c.get('policy_id') for c in claims_list
+                        if isinstance(c, dict) and not c.get('policy_type')
+                    ],
+                )
+
                 def enrich_claim(claim: Dict[str, Any]) -> Dict[str, Any]:
                     """Add customer_name and other enrichment data to claim"""
                     enriched = dict(claim)
                     cust_id = claim.get('customer_id', '')
-                    customer = CUSTOMERS.get(cust_id, {})
+                    customer = claim_customers.get(cust_id, {})
                     if not enriched.get('customer_name') and customer:
                         enriched['customer_name'] = customer.get('name', customer.get('email', cust_id))
                         enriched['customer_email'] = customer.get('email', '')
                     # Ensure policy info is available
                     policy_id = claim.get('policy_id', '')
                     if policy_id and not enriched.get('policy_type'):
-                        policy = POLICIES.get(policy_id, {})
+                        policy = claim_policies.get(policy_id, {})
                         enriched['policy_type'] = policy.get('type', policy.get('policy_type', ''))
                         enriched['policy_coverage'] = policy.get('coverage_amount', policy.get('coverage', 0))
                     cash_map = getattr(enrich_claim, '_ledger_cash', None)
@@ -34205,7 +34218,7 @@ For claims or questions, please contact:
         if path == '/api/underwriting':
             app_id = qs.get('id', [None])[0]
             
-            def enrich_underwriting_app(app):
+            def enrich_underwriting_app(app, policies=POLICIES, customers=CUSTOMERS):
                 """Enrich underwriting application with policy and customer data"""
                 enriched = dict(app)  # Copy to avoid modifying original
                 app_id = app.get('id', '')
@@ -34213,7 +34226,7 @@ For claims or questions, please contact:
                 # Lookup linked policy
                 policy_id = app.get('policy_id')
                 if policy_id:
-                    policy = POLICIES.get(policy_id, {})
+                    policy = policies.get(policy_id, {})
                     # Enrich with policy data if not already set
                     if not enriched.get('policy_type'):
                         enriched['policy_type'] = policy.get('type', 'N/A')
@@ -34237,7 +34250,7 @@ For claims or questions, please contact:
                 # Lookup linked customer
                 customer_id = app.get('customer_id')
                 if customer_id:
-                    customer = CUSTOMERS.get(customer_id, {})
+                    customer = customers.get(customer_id, {})
                     # Enrich with customer data if not already set
                     if not enriched.get('customer_name'):
                         enriched['customer_name'] = customer.get('name') or customer.get('full_name') or customer_id
@@ -34321,7 +34334,11 @@ For claims or questions, please contact:
                 # FILTER: Exclude suspended test accounts from admin displays
                 all_apps = [app for app in UNDERWRITING_APPLICATIONS.values() 
                            if not is_suspended_account(app.get('customer_id', ''))]
-                enriched_apps = [enrich_underwriting_app(app) for app in all_apps]
+                uw_policies = fetch_many(POLICIES, [app.get('policy_id') for app in all_apps])
+                uw_customers = fetch_many(CUSTOMERS, [app.get('customer_id') for app in all_apps])
+                enriched_apps = [
+                    enrich_underwriting_app(app, uw_policies, uw_customers) for app in all_apps
+                ]
                 self._set_json_headers()
                 self.wfile.write(json.dumps(enriched_apps).encode('utf-8'))
             return
@@ -36534,14 +36551,21 @@ For claims or questions, please contact:
                     return result
                 
                 # Get bills as transactions
-                for bill_id, bill in list(BILLING.items()):
+                bill_rows = list(BILLING.items())
+                bill_customers = fetch_many(
+                    CUSTOMERS, [b.get('customer_id') for _, b in bill_rows if isinstance(b, dict)]
+                )
+                bill_policies = fetch_many(
+                    POLICIES, [b.get('policy_id') for _, b in bill_rows if isinstance(b, dict)]
+                )
+                for bill_id, bill in bill_rows:
                     try:
-                        customer = CUSTOMERS.get(bill.get('customer_id', ''), {})
+                        customer = bill_customers.get(bill.get('customer_id', ''), {})
                         customer_name = customer.get('name', bill.get('customer_id', 'N/A'))
                         
                         # Get policy for payment setup info
                         policy_id = bill.get('policy_id')
-                        policy = POLICIES.get(policy_id, {}) if policy_id else {}
+                        policy = bill_policies.get(policy_id, {}) if policy_id else {}
                         
                         # Format payment method (now includes auto-pay info)
                         pm = format_payment_method(bill, policy, customer)
@@ -36574,10 +36598,14 @@ For claims or questions, please contact:
                         continue
                 
                 # Add any claims payments as negative transactions
-                for claim_id, claim in list(CLAIMS.items()):
+                claim_rows = list(CLAIMS.items())
+                claim_customers = fetch_many(
+                    CUSTOMERS, [c.get('customer_id') for _, c in claim_rows if isinstance(c, dict)]
+                )
+                for claim_id, claim in claim_rows:
                     try:
                         if status_in(claim, ['paid', 'approved']) and claim.get('approved_amount'):
-                            customer = CUSTOMERS.get(claim.get('customer_id', ''), {})
+                            customer = claim_customers.get(claim.get('customer_id', ''), {})
                             transactions.append({
                                 'id': claim_id,
                                 'transaction_id': claim_id,

@@ -35,6 +35,7 @@ from services.premium_flow_reconciliation import (
     _claim_id,
     _claim_paid,
     _partition,
+    _records_for,
     claim_cash_books,
     reconcile_customer,
     transferred_claim_amounts,
@@ -738,6 +739,8 @@ def unified_cashflow_report(
     claim_transfers = transferred_claim_amounts(
         transactions=tx_rows, wallets=wallet_store, balance_sheet=sheet,
     )
+    # The database-backed store answers ``get`` without being a Mapping.
+    customer_records = _records_for(customers, customer_ids)
 
     landed = {
         name: _ZERO
@@ -800,8 +803,7 @@ def unified_cashflow_report(
         wallet_row = wallet_store.get(customer_id) or {}
         investment_row = (investments or {}).get(customer_id) or {}
         algo_row = (algo or {}).get(customer_id) or {}
-        # The database-backed store answers ``get`` without being a Mapping.
-        record = customers.get(customer_id) if hasattr(customers, "get") else None
+        record = customer_records.get(customer_id)
         name = ""
         if isinstance(record, Mapping):
             name = str(record.get("name") or record.get("full_name") or "")
