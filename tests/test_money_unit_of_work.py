@@ -1237,6 +1237,85 @@ def test_a_refresh_that_was_overtaken_does_not_replace_the_newer_rows(customers,
     assert len(loads) == before
 
 
+def test_a_refresh_that_was_overtaken_still_moves_the_content_version(customers, monkeypatch):
+    """Its rows are not stored, so an unchanged version must not say "nothing changed".
+
+    The invalidation here is the one a staff claims list makes: it does not
+    write, so nothing else moves the version before the reader gets its answer.
+    """
+    assert _name(customers) == 'Before'
+    version = customers.content_version()
+    customers.invalidate_cache()
+    assert customers.content_version() > version
+    version = customers.content_version()
+    monkeypatch.setattr('database.data_access.DATABASE_DICT_CACHE_TTL_SECONDS', 0.0)
+    reading = threading.Event()
+    invalidated = threading.Event()
+    real_load = customers._load_rows
+
+    def slow_load():
+        rows = real_load()
+        if threading.current_thread() is not threading.main_thread():
+            reading.set()
+            assert invalidated.wait(10)
+        return rows
+
+    monkeypatch.setattr(customers, '_load_rows', slow_load)
+    seen = []
+    peer = threading.Thread(target=lambda: seen.append(customers.content_version()))
+    peer.start()
+    assert reading.wait(10)
+    customers.invalidate_cache()
+    invalidated.set()
+    peer.join(10)
+    assert len(seen) == 1 and seen[0] > version
+
+
+def test_an_undisturbed_refresh_of_the_same_rows_keeps_the_content_version(customers, monkeypatch):
+    """A derived view is not recomputed just because the cache lifetime ended."""
+    assert _name(customers) == 'Before'
+    version = customers.content_version()
+    loads = []
+    real_load = customers._load_rows
+
+    def counting():
+        loads.append(True)
+        return real_load()
+
+    monkeypatch.setattr(customers, '_load_rows', counting)
+    monkeypatch.setattr('database.data_access.DATABASE_DICT_CACHE_TTL_SECONDS', 0.0)
+    assert customers.content_version() == version
+    assert loads == [True]
+
+
+def test_an_invalidation_does_not_wait_for_a_refresh_to_compare_its_rows(customers, monkeypatch):
+    """The row comparison is done before the guard is taken."""
+    assert _name(customers) == 'Before'
+    monkeypatch.setattr('database.data_access.DATABASE_DICT_CACHE_TTL_SECONDS', 0.0)
+    comparing = threading.Event()
+    release = threading.Event()
+
+    class SlowRows(dict):
+        def __ne__(self, other):
+            comparing.set()
+            assert release.wait(10)
+            return dict.__ne__(self, other)
+
+    real_load = customers._load_rows
+    monkeypatch.setattr(customers, '_load_rows', lambda: SlowRows(real_load()))
+    peer = threading.Thread(target=lambda: _name(customers))
+    peer.start()
+    assert comparing.wait(10)
+    invalidate = threading.Thread(target=customers.invalidate_cache)
+    invalidate.start()
+    invalidate.join(5)
+    landed = not invalidate.is_alive()
+    release.set()
+    peer.join(10)
+    invalidate.join(10)
+    assert landed
+
+
 def test_an_invalidation_cannot_land_while_a_refresh_stores_its_rows(customers):
     """Both wait for the same guard, so neither order leaves older rows marked fresh."""
     assert _name(customers) == 'Before'

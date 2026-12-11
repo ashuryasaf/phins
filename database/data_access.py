@@ -712,7 +712,8 @@ class DatabaseDict:
         return self._content_version
 
     def _bump_content_version(self) -> None:
-        self._content_version += 1
+        with self._cache_guard:
+            self._content_version += 1
 
     def _is_cache_fresh(self) -> bool:
         """Return True if the cache is both marked valid and within the TTL."""
@@ -861,14 +862,22 @@ class DatabaseDict:
 
         def _do_refresh():
             epoch = self._cache_epoch
+            current = self._cache
             loaded = self._load_rows()
+            # Compared before the guard is taken, so an invalidation never
+            # waits for a walk over every row.
+            changed = loaded != current
             with self._cache_guard:
                 if self._cache_epoch != epoch:
+                    # These rows are not stored, so whoever derives something
+                    # from the version (BI digests) has to read again rather
+                    # than take an unchanged number as "nothing changed".
+                    self._content_version += 1
                     return loaded
                 # Only a real content change bumps the version, so a derived
                 # view is not recomputed just because the TTL elapsed.
-                if not self._cache_valid or loaded != self._cache:
-                    self._bump_content_version()
+                if changed or not self._cache_valid or self._cache is not current:
+                    self._content_version += 1
                 self._cache = loaded
                 self._cache_valid = True
                 self._cache_loaded_at = time.monotonic()
