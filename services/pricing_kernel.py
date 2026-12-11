@@ -271,11 +271,20 @@ class TableSet:
     cohort_overrides: Dict[str, Dict[str, List[Dict[str, Any]]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        # Per-snapshot indexes. The first matching bracket still wins, so a
-        # later lookup is the same float as a fresh scan of the same rows.
-        self._rate_by_table: Dict[int, List[float]] = {}
-        self._cohort_cache: Dict[tuple, List[Dict[str, Any]]] = {}
-        self._qx_curve: Dict[int, List[float]] = {}
+        # Per-snapshot indexes. Each entry is (row stamp, values). A change
+        # to a row's identity, bracket, or rate drops that entry, so the next
+        # lookup is a fresh scan of the rows now on this snapshot.
+        self._rate_by_table: Dict[int, tuple] = {}
+        self._cohort_cache: Dict[tuple, tuple] = {}
+        self._qx_curve: Dict[int, tuple] = {}
+
+    @staticmethod
+    def _row_stamp(rows: List[Dict[str, Any]]) -> tuple:
+        """Identity, bracket, and rate of each row. Lookup reads only these."""
+        return tuple(
+            (id(row), row.get("age_min"), row.get("age_max"), row.get("rate_per_1000"))
+            for row in rows
+        )
 
     def _lookup_bracket(self, table: List[Dict[str, Any]], age: int) -> float:
         for row in table:
@@ -312,37 +321,55 @@ class TableSet:
                 merged.append(row)
         return merged
 
+    def _cohort_source_stamp(self, base: List[Dict[str, Any]], cohort: Dict[str, str], kind: str) -> tuple:
+        parts = [self._row_stamp(base)]
+        for key, value in cohort.items():
+            override = self.cohort_overrides.get(f"{key}:{value}", {}).get(kind)
+            if override:
+                parts.append(self._row_stamp(override))
+        return tuple(parts)
+
     def _table_for(self, base: List[Dict[str, Any]], cohort: Dict[str, str], kind: str) -> List[Dict[str, Any]]:
-        """Return the base table, or one merged cohort table, cached for this snapshot."""
+        """Return the base table, or one merged cohort table.
+
+        The merge is kept only while the base rows and the override rows that
+        built it are unchanged. An in-place rate edit merges again.
+        """
         if not cohort or not self.cohort_overrides:
             return base
         key = (kind,) + tuple(cohort.items())
+        stamp = self._cohort_source_stamp(base, cohort, kind)
         found = self._cohort_cache.get(key)
-        if found is None:
-            found = self._select_cohort_table(base, cohort, kind)
+        if found is None or found[0] != stamp:
+            found = (stamp, self._select_cohort_table(base, cohort, kind))
             self._cohort_cache[key] = found
-        return found
+        return found[1]
 
     def _indexed_rate(self, table: List[Dict[str, Any]], age: int) -> float:
         """First-bracket rate for ``age``. Ages outside 0..130 scan the rows."""
         age_i = int(age)
         if age_i < 0 or age_i > 130:
             return self._lookup_bracket(table, age_i)
-        rates = self._rate_by_table.get(id(table))
-        if rates is None:
+        stamp = self._row_stamp(table)
+        cached = self._rate_by_table.get(id(table))
+        if cached is None or cached[0] != stamp:
             rates = [self._lookup_bracket(table, year) for year in range(131)]
-            self._rate_by_table[id(table)] = rates
-        return rates[age_i]
+            cached = (stamp, rates)
+            self._rate_by_table[id(table)] = cached
+        return cached[1][age_i]
 
     def _base_qx(self, base: List[Dict[str, Any]], cohort: Dict[str, str], kind: str) -> List[float]:
         """Rate × age-curve factor for ages 0..130. Same product as ``mortality_qx``."""
         table = self._table_for(base, cohort, kind)
-        found = self._qx_curve.get(id(table))
-        if found is None:
-            factor = self.age_curve.factor
-            found = [self._indexed_rate(table, year) * factor(year) for year in range(131)]
-            self._qx_curve[id(table)] = found
-        return found
+        # The curve bakes in the factor, so a replaced age curve must miss.
+        stamp = (self._row_stamp(table), id(self.age_curve), id(self.age_curve.factor_fn))
+        cached = self._qx_curve.get(id(table))
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        factor = self.age_curve.factor
+        curve = [self._indexed_rate(table, year) * factor(year) for year in range(131)]
+        self._qx_curve[id(table)] = (stamp, curve)
+        return curve
 
     def mortality_qx(self, age: int, cohort: Optional[Dict[str, str]] = None) -> float:
         table = self._table_for(self.mortality_rates, cohort or {}, "mortality_rates")

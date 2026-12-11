@@ -10,6 +10,7 @@ year-1 figure, and assert that the pre-existing keys are numerically unchanged.
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -113,12 +114,15 @@ def test_financial_reporting_capital_indication_is_labelled_distinctly():
 
 def test_rate_index_matches_a_fresh_bracket_scan(store):
     tables = pk.table_set_from_store(store)
-    for age in list(range(0, 90)) + [120, 200]:
+    for age in [-5, *range(0, 90), 120, 131, 200]:
         assert tables._indexed_rate(tables.mortality_rates, age) == tables._lookup_bracket(
             tables.mortality_rates, age
         )
         assert tables.mortality_qx(age) == (
             tables._lookup_bracket(tables.mortality_rates, age) * tables.age_curve.factor(age)
+        )
+        assert tables.disability_ix(age) == (
+            tables._lookup_bracket(tables.disability_incidence_rates, age) * tables.age_curve.factor(age)
         )
     product = pk.get_product("phins_pure_risk_adjustable")
     config = pk.pricing_config_from_underwriting(store.config)
@@ -128,6 +132,111 @@ def test_rate_index_matches_a_fresh_bracket_scan(store):
         sums = pk._benefit_sums_for_age(250_000, product, config, age)
         assert life_shares[age] == sums["life_share"]
         assert dis_shares[age] == sums["disability_share"]
+    stepped = pk.pricing_config_from_underwriting(
+        store.config, disability_share_of_life_post65=0.4, life_share_of_coverage_post65=0.5,
+    )
+    life_step, dis_step, _ = pk._share_schedule(product, stepped)
+    assert dis_step is not dis_shares
+    for age in (0, 64, 65, 80, 130):
+        sums = pk._benefit_sums_for_age(250_000, product, stepped, age)
+        assert life_step[age] == sums["life_share"]
+        assert dis_step[age] == sums["disability_share"]
+    other = replace(product, disability_cutoff_age=80, disability_share=0.1)
+    bare = pk.PricingConfig()
+    life_other, dis_other, on_other = pk._share_schedule(other, bare)
+    assert on_other is bool(other.disability_benefit_on_disability_sum)
+    for age in (0, 79, 80, 130):
+        sums = pk._benefit_sums_for_age(100_000, other, bare, age)
+        assert life_other[age] == sums["life_share"]
+        assert dis_other[age] == sums["disability_share"]
+
+
+def test_cohort_index_matches_a_fresh_scan_and_sees_the_edit(store):
+    tables = pk.table_set_from_store(store)
+    override = [{"age_min": 30, "age_max": 50, "rate_per_1000": 12.5}]
+    tables.cohort_overrides = {"gender:female": {"mortality_rates": override}}
+    cohort = {"gender": "female"}
+    merged = tables._table_for(tables.mortality_rates, cohort, "mortality_rates")
+    for age in (0, 35, 60, 131, 200):
+        assert tables._indexed_rate(merged, age) == tables._lookup_bracket(merged, age)
+        assert tables.mortality_qx(age, cohort) == (
+            tables._lookup_bracket(merged, age) * tables.age_curve.factor(age)
+        )
+    first = tables.mortality_qx(35, cohort)
+    override[0]["rate_per_1000"] = 40
+    merged_after = tables._table_for(tables.mortality_rates, cohort, "mortality_rates")
+    edited = tables.mortality_qx(35, cohort)
+    assert edited == tables._lookup_bracket(merged_after, 35) * tables.age_curve.factor(35)
+    assert edited != first
+    assert edited != tables.mortality_qx(35)
+
+
+def test_inplace_rate_edit_is_priced_on_the_next_call(store):
+    tables = pk.table_set_from_store(store)
+    product = pk.get_product("phins_pure_risk_adjustable")
+    config = pk.pricing_config_from_underwriting(store.config, savings_rate=0.0)
+    customer = pk.PricingCustomer(age=40, coverage=200_000, term_years=10, adl_level=1)
+    tables.mortality_qx(40)
+    before = pk.price_policy(customer, product, tables, config)
+    row = next(
+        item for item in tables.mortality_rates
+        if int(item["age_min"]) <= 40 < int(item["age_max"])
+    )
+    original = row["rate_per_1000"]
+    try:
+        row["rate_per_1000"] = float(original) + 50
+        assert tables.mortality_qx(40) == (
+            tables._lookup_bracket(tables.mortality_rates, 40) * tables.age_curve.factor(40)
+        )
+        after = pk.price_policy(customer, product, tables, config)
+        assert after.annual_premium != before.annual_premium
+        assert after.integrity_hash != before.integrity_hash
+    finally:
+        row["rate_per_1000"] = original
+    restored = pk.price_policy(customer, product, tables, config)
+    assert restored.annual_premium == before.annual_premium
+    assert restored.integrity_hash == before.integrity_hash
+
+
+def test_replacing_the_age_curve_rebuilds_the_claim_curve(store):
+    tables = pk.table_set_from_store(store)
+    product = pk.get_product("phins_pure_risk_adjustable")
+    config = pk.pricing_config_from_underwriting(store.config, savings_rate=0.0)
+    customer = pk.PricingCustomer(age=40, coverage=100_000, term_years=10, adl_level=1)
+    first = tables._base_qx(tables.mortality_rates, {}, "mortality_rates")
+    assert first[40] > 0
+    assert tables.mortality_qx(40) == first[40]
+    before = pk.price_policy(customer, product, tables, config)
+    tables.age_curve = pk.AgeCurve(id="double-for-test", factor_fn=lambda age: 2.0)
+    again = tables._base_qx(tables.mortality_rates, {}, "mortality_rates")
+    assert again[40] == tables.mortality_qx(40)
+    assert again[40] == first[40] * 2
+    after = pk.price_policy(customer, product, tables, config)
+    assert after.annual_premium != before.annual_premium
+    assert after.integrity_hash != before.integrity_hash
+
+
+def test_ages_past_130_scan_the_live_rows(store):
+    tables = pk.table_set_from_store(store)
+    product = pk.get_product("phins_pure_risk_adjustable")
+    config = pk.pricing_config_from_underwriting(store.config, savings_rate=0.0)
+    scanned = []
+    original = tables.mortality_qx
+
+    def wrapped(age, cohort=None):
+        scanned.append(int(age))
+        return original(age, cohort)
+
+    tables.mortality_qx = wrapped
+    customer = pk.PricingCustomer(age=120, coverage=100_000, term_years=15, adl_level=1)
+    priced = pk.price_policy(customer, product, tables, config)
+    assert scanned == [131, 132, 133, 134]
+    tables.mortality_rates.append({"age_min": 131, "age_max": 140, "rate_per_1000": 500})
+    scanned.clear()
+    again = pk.price_policy(customer, product, tables, config)
+    assert scanned == [131, 132, 133, 134]
+    assert again.pv_mortality_claims > priced.pv_mortality_claims
+    assert again.integrity_hash != priced.integrity_hash
 
 
 def test_seeded_portfolio_is_stable_and_ties_to_the_cent(store):
