@@ -24,7 +24,7 @@ PHINS is a Python platform built around:
 - security utilities in `security/`
 - scheduled tasks in `scheduler/`
 - operational scripts in `scripts/`
-- both `tests/test_*.py` (322 files) and root-level `test_*.py` (11 files)
+- both `tests/test_*.py` (324 files) and root-level `test_*.py` (11 files)
 - one generalized job queue (`services/agent_job_queue.py`, table
  `document_processing_jobs`, rows keyed by `subject_type`/`subject_id` and
  `submitted_by`; retries, dead-letter, idempotency keys, handler registry —
@@ -536,10 +536,11 @@ Preferred file-by-task:
 | Books-tied daily certificate (U6) | `services/erp/books_tied.py`, `services/jobs/books_tied_job.py`; ledger event `finance.books_tied` (`BOOKS-TIED-{utc_day}`); Money Gate freshness on high-value ops; `GET`/`POST /api/admin/cashflow/books-tied`; badge on `/cashflow-integrity.html` (`books-tied-badge.js`); env `PHINS_BOOKS_TIED_REQUIRE`, `PHINS_BOOKS_TIED_MAX_AGE_HOURS`; tests in `tests/test_books_tied_certificate.py` |
 | Agent commission clawback (U7) | `services/agent_ecosystem_service.py` (`apply_clawback`, `clawback_for_policies`, `clawback_coverage`); `services/jobs/commission_clawback_job.py`; Money Gate op `agent_commission.clawback`; `POST /api/admin/agents/commissions/clawback`; integrity AE6 coverage on `GET /api/admin/agents/integrity`; env `PHINS_COMMISSION_CLAWBACK_TICK_SECONDS`; tests in `tests/test_commission_clawback.py` |
 | CoA + period close (U8) | `services/erp/coa.py`, `services/erp/period_close.py`, `services/jobs/period_close_job.py`; natural accounts under Risk/Savings/Reinsurance/Operating; open→soft→hard; hard-closed months refuse GL posts (AE4); `GET`/`POST /api/admin/cashflow/period-close`; badge on `/cashflow-integrity.html` (`period-close-badge.js`); tests in `tests/test_coa.py`, `tests/test_period_close.py` |
-| Remittance + bordereaux (U9) | `services/mga/bordereaux.py`, `services/mga/remittance.py`, `services/jobs/bordereaux_job.py`; sealed binder/period bordereaux from kernel pins + ledger cash (AE5); remittance payable → settle via Money Gate `remittance.settle`; binder default `PHINS-DEFAULT`; never reads `_EXPENSE_WEIGHTS` as cash; `GET`/`POST /api/admin/cashflow/remittance`; badge on `/cashflow-integrity.html` (`remittance-badge.js`); tests in `tests/test_remittance_bordereaux.py` |
+| Remittance + bordereaux (U9) | `services/mga/bordereaux.py`, `services/mga/remittance.py`, `services/jobs/bordereaux_job.py`; sealed binder/period bordereaux from kernel pins + ledger cash (AE5); remittance payable → settle via Money Gate `remittance.settle`; binder default `PHINS-DEFAULT`; a run is not opened on a bordereau the build did not store (409 `bordereau_not_stored`); never reads `_EXPENSE_WEIGHTS` as cash; `GET`/`POST /api/admin/cashflow/remittance`; badge on `/cashflow-integrity.html` (`remittance-badge.js`); tests in `tests/test_remittance_bordereaux.py` |
 | Trust + RI cession (U10) | `services/mga/trust.py`, `services/mga/cession.py`, `services/jobs/trust_recon_job.py`; trust hold on remittance create / release on settle; Trust Recon flags deficit and never invents cash; treaty cession cash book + `analytical_divergence_report` vs `_EXPENSE_WEIGHTS` (KTD5); `GET /api/admin/cashflow/trust`; badge `trust-badge.js`; tests in `tests/test_trust_cession.py` |
 | Premium tax (U11) | `services/mga/premium_tax.py`; jurisdiction rates; additive accrual on bordereau premium cash; never rewrites billed premium; remittance schedule; `GET /api/admin/cashflow/premium-tax`; tests in `tests/test_premium_tax.py` |
-| Money APIs + UoW (U12) | `web_portal/api_finance.py`, `api_fiduciary.py`, `api_mga.py`; `services/erp/unit_of_work.py`; thin strangler dispatch from `server.py`; tests in `tests/test_money_api_uow.py` |
+| MGA book storage (U9–U11 records) | `services/mga/book_store.py` (`SealedBook`), `AgentArtifactRepository.{iter_checked,put_checked,delete_checked}`; payable runs, bordereaux, trust movements, the bank import, treaties, cession entries and premium-tax accruals are one checksummed `agent_artifacts` row each (`agent_id` `mga_books`) when the database is on, and a plain dict otherwise. The table is read on every access, so there is no process copy to go stale. A write that cannot be stored raises and the operation stops. A row whose checksum fails is named in `BookIntegrityError`, is not returned, overwritten or deleted, and closes every listing of that book (409 `mga_book_seal_broken`; 503 `mga_book_unavailable` when the table cannot be reached). A record must be whole-record assigned (`book[key] = record`) and survive a JSON round trip unchanged; editing a fetched record in place stores nothing. `clear()` removes stored rows only under `PHINS_TEST_MODE`. Every change runs under `book_store.BOOK_LOCK` (the five modules' `_LOCK`): `with _LOCK:` for a section that writes, `with _LOCK.reading:` for one that only reads. With the database on, a writing section holds the lease row `mga:#lock` (kind `book_lock`), taken by compare-and-swap and shared by every instance, and each book write tests and renews it in the transaction that makes the write (`guard=` on `put_checked` / `delete_checked`). An operation that writes more than one record runs in `book_unit(label)` (the lock, then one transaction), so its records and its ledger seal are stored together. A holder that lost the lease has every later write in that section refused; a caller that cannot get it in time gets 503 `mga_book_busy` and nothing is written. Call `_LOCK.confirm()` before a step under the lock that is not a book write (the ledger mirror). A new `except Exception` around a book call must let `BOOK_ERRORS` through first. U10 stays `partial` on the scorecard until the first-class trust tables land; tests in `tests/test_mga_books_durable.py` |
+| Money APIs + UoW (U12) | `web_portal/api_finance.py`, `api_fiduciary.py`, `api_mga.py`; `services/erp/unit_of_work.py`, `database/ambient.py`; thin strangler dispatch from `server.py`. `with money_uow(label=...):` is one database transaction: with the database on, every `DatabaseManager()` / `get_db_session()` on that thread gets the unit's session (their commits become savepoints), so the rows the block writes are all stored or none is; with it off the block runs as before and yields `None`. Inside a unit `append_event` raises `LedgerPersistError` when the platform-ledger row cannot be written. The event is kept with the unit and joins `transaction_ledger` when the unit commits, so code on another thread never reads an event that may still be rolled back; read a unit's own event from the value `append_event` returned. `DatabaseDict` rows listed inside a unit (`keys()`, `values()`, `items()`, iteration) are read in the unit's transaction and kept with the unit; the shared cache is dropped again when the unit ends, and write listeners hear of a unit's write when it commits and not at all when it does not. Unit-only state goes in `unit.scratch`. A unit holds the ledger chain lock (`CHAIN_LOCK`) from start to end, so no other thread appends between its events and its commit. An exception, a repository write that failed and returned `None`, a failed inner unit, or a connection reset stops the commit (`UnitOfWorkError`, 503 `money_unit_failed`). Register in-memory state with `unit.restore_on_rollback(mapping, key)` or `unit.on_rollback(hook)`; `unit.after_commit(hook)` runs once the rows are stored. Lock order: every other process lock first, the unit innermost. `BookLock` raises when it is entered inside a unit by a thread that does not already hold it; use `book_store.book_unit(label)` for the MGA books. Open the unit after the Money Gate, so a break-glass event is kept when the operation is not. In a unit today: remittance build, create, refresh and settle (bordereau, run, trust movement, cession entry and the ledger seal together), the period-close seal with the period state, and the books-tied certificate (`ledger_not_durable` when its row is not stored). Not in a unit: `/api/claims/pay`, `/api/billing/pay`, withdrawal release and commission settle (their wallet, balance-sheet and NFT legs are kept in memory and stored by `save_ledger_data`), the kernel-pin restore (journal first), the durability guard, files, external calls, and writes made by another thread. Do not call `save_ledger_data` inside a unit. Tests in `tests/test_money_unit_of_work.py`, `tests/test_money_api_uow.py` |
 | Binder / entity tenancy (U13) | `services/mga/tenancy.py`; `binder_id` / `entity_id` on `database/models.py` Policy (default `PHINS-DEFAULT` / `PHINS-PLATFORM`); single ledger chain; tests in `tests/test_tenant_isolation.py` |
 | Snapshot SLOs + Durability Guard (U14) | incremental shards in `services/ledger_snapshot_store.py`; `AgentJobQueue.slo_report` (pending age + DLQ); `services/jobs/durability_guard_job.py`; tests in `tests/test_ledger_snapshot_slos.py` |
 | ERP/MGA integrity scorecard (58→100) | `services/erp/integrity_scorecard.py`, `scripts/run_erp_integrity_scorecard.py`; plan `docs/plans/2026-11-27-erp-mga-integrity-100.md`; tests in `tests/test_erp_integrity_scorecard.py` |
@@ -665,7 +666,7 @@ Preferred file-by-task:
 |- scripts/                             # operational utilities
 |  |- run_agent_eval.py                 # golden sets + decision replay CLI
 |  `- entrypoint.sh                     # container dispatcher (serve/cron/worker/db-init)
-|- tests/                               # 322 test files
+|- tests/                               # 324 test files
 |  `- golden/<agent>/*.json             # frozen agent outputs ({name, input, expected})
 |- docs/
 |  |- platform_data_architecture.md
@@ -1285,6 +1286,14 @@ Environment variables commonly used:
  `PHINS_CUSTOMER_MESSAGING_CONSENT_ENFORCED` (default on; off skips only the
  consent check for relational copy — an explicit opt-out and the cap still
  apply)
+- **MGA book lock:** `PHINS_MGA_BOOK_LOCK_WAIT_SECONDS` (how long a
+  remittance, trust, cession or premium-tax change waits for the lease
+  before 503 `mga_book_busy`, default 10, 0–120),
+  `PHINS_MGA_BOOK_LOCK_TTL_SECONDS` (how long a lease lasts without a book
+  write or renewal before another instance may take it, default 30, 1–600)
+- **Money unit of work (U12):** `PHINS_MONEY_UOW_WAIT_SECONDS` (how long a
+  unit waits for the platform-ledger chain, and on PostgreSQL for a locked
+  row, before 503 `money_unit_failed`; default 10, 1–120)
 - **Wallet withdrawal:** `PHINS_WITHDRAWAL_RETENTION_DAYS` (days a filed
   health wallet withdrawal is held for customer relations before payout,
   default 3, range 0–14)
@@ -1477,7 +1486,9 @@ USE_DATABASE=true USE_SQLITE=true PHINS_FIDUCIARY_MODE=dual pytest \
   tests/test_financial_unification.py tests/test_cashflow_unified_report.py \
   tests/test_balance_sheet_integrity.py tests/test_money_flow_integrity.py \
   tests/test_wallet_withdrawal.py \
-  tests/test_accounting_engine.py tests/test_premium_flow_reconciliation.py -q
+  tests/test_accounting_engine.py tests/test_premium_flow_reconciliation.py \
+  tests/test_mga_books_durable.py tests/test_money_unit_of_work.py \
+  tests/test_money_api_uow.py -q
 ```
 
 Important test harness facts:
@@ -1540,7 +1551,7 @@ Important test harness facts:
   change re-renders them (the page fetches `?charts=1` and swaps the SVG).
   `RESEARCH_SOURCES` must stay identical to the pitch-dashboard
   `sourceRegistry`; the test parses both
-- 322 test files under `tests/`, 11 root-level `test_*.py` files
+- 324 test files under `tests/`, 11 root-level `test_*.py` files
 
 Docs-only changes usually do not need tests, but they do require verifying that
 referenced files, commands, paths, and ports still exist.

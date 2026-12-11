@@ -10,18 +10,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
+import logging
 from calendar import monthrange
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Tuple
+
+from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook, book_unit
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_BINDER_ID = 'PHINS-DEFAULT'
 SCHEMA = 'phins.mga_bordereau.v1'
 
-_LOCK = threading.RLock()
+_LOCK = BOOK_LOCK
 # id -> sealed bordereau
-_STORE: Dict[str, Dict[str, Any]] = {}
+_STORE: MutableMapping[str, Dict[str, Any]] = SealedBook('bordereau')
 
 _CENT = Decimal('0.01')
 
@@ -196,6 +200,7 @@ def build_bordereau(
     commissions: Optional[Sequence[Mapping[str, Any]]] = None,
     currency: str = 'USD',
     actor: str = 'bordereaux',
+    store: bool = True,
 ) -> Dict[str, Any]:
     """Build and seal a binder/period bordereau (AE5).
 
@@ -203,6 +208,9 @@ def build_bordereau(
     policies in the period, split via kernel pins. Claims lines come from
     paid/closed claim records (or ledger claim cash when present). Commission
     lines are optional inbound rows already scoped to the binder.
+
+    ``store=False`` returns the sealed pack without writing it, for a caller
+    that stores it with ``store_bordereau`` inside its own unit of work.
     """
     from services.financial_unification_service import (
         CLAIM_CASH_TYPES,
@@ -385,55 +393,93 @@ def build_bordereau(
     check = verify_bordereau(sealed)
     sealed['ae5_ok'] = bool(check.get('ok'))
     sealed['ae5'] = check
-    with _LOCK:
-        # Never replace a bordereau that a settled remittance still points at —
-        # later cash must not look remitted under a new seal (Bugbot high).
-        protected_ids: set = set()
-        try:
-            from services.mga import remittance as rem_mod
-            for run in rem_mod.list_remittance_runs(
-                binder_id=binder,
-                period_id=str(period_id),
-                status=rem_mod.STATUS_SETTLED,
-            ):
-                bid = str(run.get('bordereau_id') or '').strip()
-                if bid:
-                    protected_ids.add(bid)
-                snap = run.get('bordereau_snapshot')
-                if isinstance(snap, dict) and snap.get('id'):
-                    protected_ids.add(str(snap['id']))
-                    # Keep the remitted seal in the store for AE5 verify.
-                    if str(snap['id']) not in _STORE:
-                        _STORE[str(snap['id'])] = dict(snap)
-        except Exception:
-            protected_ids = set()
-        if protected_ids:
-            for pid in protected_ids:
-                kept = _STORE.get(pid)
-                if kept is not None:
-                    return dict(kept)
-            # Settled period with no recoverable seal — refuse inventing a new one.
-            sealed['ae5_ok'] = False
-            sealed['ae5'] = {
-                'ok': False,
-                'reason': 'bordereau_period_already_settled',
-            }
-            return sealed
-        # One unpaid bordereau per binder/period — drop prior unpaid seals.
-        stale = [
-            rid for rid, row in _STORE.items()
-            if row.get('binder_id') == binder
-            and row.get('period_id') == str(period_id)
-            and rid not in protected_ids
-        ]
-        for rid in stale:
-            _STORE.pop(rid, None)
-        _STORE[str(sealed['id'])] = dict(sealed)
+    if not store:
+        return sealed
+    return store_bordereau(sealed)
+
+
+def store_bordereau(sealed: Dict[str, Any]) -> Dict[str, Any]:
+    """Put a sealed pack in the book in place of the period's unpaid seals.
+
+    The earlier seals are dropped and the new one written in one transaction,
+    so a payable run is never left pointing at a seal that is gone. Returns
+    the bordereau now standing for the period, which is the remitted one when
+    the period is already settled.
+    """
+    binder = str(sealed.get('binder_id') or DEFAULT_BINDER_ID)
+    period_id = str(sealed.get('period_id') or '')
+    try:
+        with book_unit('bordereau.store'):
+            return _store_in_unit(sealed, binder, period_id)
+    except _SettledRunsUnreadable:
+        # Leaving the unit this way rolls it back, so a run or a remitted
+        # seal the scan restored before it failed is not stored either.
+        sealed['ae5_ok'] = False
+        sealed['ae5'] = {'ok': False, 'reason': 'settled_runs_unreadable'}
+        return sealed
+
+
+class _SettledRunsUnreadable(Exception):
+    """The settled runs could not be read; nothing is to be stored."""
+
+
+def _store_in_unit(sealed: Dict[str, Any], binder: str, period_id: str) -> Dict[str, Any]:
+    # Never replace a bordereau that a settled remittance still points at —
+    # later cash must not look remitted under a new seal (Bugbot high).
+    protected_ids: set = set()
+    try:
+        from services.mga import remittance as rem_mod
+        for run in rem_mod.list_remittance_runs(
+            binder_id=binder,
+            period_id=str(period_id),
+            status=rem_mod.STATUS_SETTLED,
+        ):
+            bid = str(run.get('bordereau_id') or '').strip()
+            if bid:
+                protected_ids.add(bid)
+            snap = run.get('bordereau_snapshot')
+            if isinstance(snap, dict) and snap.get('id'):
+                protected_ids.add(str(snap['id']))
+                # Keep the remitted seal in the store for AE5 verify.
+                if str(snap['id']) not in _STORE:
+                    _STORE[str(snap['id'])] = dict(snap)
+    except BOOK_ERRORS:
+        # The settled runs could not be read, so nothing here is known to
+        # be unpaid. Deleting on that basis could remove a remitted seal.
+        raise
+    except Exception as exc:
+        logger.exception(
+            'bordereau build: settled runs not readable binder=%s period=%s; '
+            'stored bordereaux left as they are', binder, period_id,
+        )
+        raise _SettledRunsUnreadable() from exc
+    if protected_ids:
+        for pid in protected_ids:
+            kept = _STORE.get(pid)
+            if kept is not None:
+                return dict(kept)
+        # Settled period with no recoverable seal — refuse inventing a new one.
+        sealed['ae5_ok'] = False
+        sealed['ae5'] = {
+            'ok': False,
+            'reason': 'bordereau_period_already_settled',
+        }
+        return sealed
+    # One unpaid bordereau per binder/period — drop prior unpaid seals.
+    stale = [
+        rid for rid, row in _STORE.items()
+        if row.get('binder_id') == binder
+        and row.get('period_id') == str(period_id)
+        and rid not in protected_ids
+    ]
+    for rid in stale:
+        _STORE.pop(rid, None)
+    _STORE[str(sealed['id'])] = dict(sealed)
     return sealed
 
 
 def get_bordereau(bordereau_id: str) -> Optional[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         row = _STORE.get(str(bordereau_id or '').strip())
         return dict(row) if row else None
 
@@ -443,7 +489,7 @@ def list_bordereaux(
     binder_id: Optional[str] = None,
     period_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         rows = [dict(v) for v in _STORE.values()]
     if binder_id:
         rows = [r for r in rows if r.get('binder_id') == binder_id]
@@ -454,6 +500,7 @@ def list_bordereaux(
 
 __all__ = [
     'DEFAULT_BINDER_ID',
+    'store_bordereau',
     'SCHEMA',
     'binder_of',
     'build_bordereau',

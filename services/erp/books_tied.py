@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Mapping, Optional, Sequence
@@ -25,6 +26,9 @@ ENTITY_TYPE = 'books_tied'
 CERT_MISSING = 'books_tied_certificate_missing'
 CERT_STALE = 'books_tied_certificate_stale'
 CERT_TAMPERED = 'books_tied_certificate_tampered'
+CERT_NOT_DURABLE = 'ledger_not_durable'
+
+logger = logging.getLogger(__name__)
 
 # Operations that need a fresh same-day certificate when the gate is on.
 # Keep in lockstep with ``money_gate`` (single list — remittance settle is a
@@ -299,16 +303,29 @@ def issue_certificate(
         'failed_checks': [],
         'evaluated_at': verdict.evaluated_at or datetime.now(timezone.utc).isoformat(),
     })
-    entry = ledger.append_event(
-        event_type=EVENT_TYPE,
-        entity_type=ENTITY_TYPE,
-        entity_id=target_day,
-        actor=actor or 'books_integrity',
-        status='sealed',
-        payload=payload,
-        entry_id=certificate_entry_id(target_day),
-        ledger_type='event',
-    )
+    # The certificate is evidence other processes read after a restart, so
+    # with the database on it is issued only when its ledger row is stored.
+    from services.erp.unit_of_work import UnitOfWorkError, money_uow
+    from services.platform_event_ledger_service import LedgerPersistError
+    try:
+        with money_uow(label='books_tied.issue'):
+            entry = ledger.append_event(
+                event_type=EVENT_TYPE,
+                entity_type=ENTITY_TYPE,
+                entity_id=target_day,
+                actor=actor or 'books_integrity',
+                status='sealed',
+                payload=payload,
+                entry_id=certificate_entry_id(target_day),
+                ledger_type='event',
+            )
+    except (UnitOfWorkError, LedgerPersistError) as exc:
+        logger.error('books_tied certificate for %s not stored: %s', target_day, exc)
+        return {
+            'issued': False,
+            'reason': CERT_NOT_DURABLE,
+            'error': getattr(exc, 'reason', None) or 'ledger_row_not_written',
+        }
     return {
         'issued': True,
         'reason': 'issued',

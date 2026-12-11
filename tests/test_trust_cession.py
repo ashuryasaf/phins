@@ -152,5 +152,8 @@ def test_cession_cash_diverges_from_expense_weights(monkeypatch):
 def test_scorecard_u10_partial_until_durable_restore():
     report = compute_integrity_scorecard()
     by_id = {u['unit_id']: u for u in report['units']}
-    # Modules exist; durable trust/cession restore not landed yet (#807).
+    # The records are kept as sealed rows across a restart
+    # (tests/test_mga_books_durable.py). The first-class trust tables the plan
+    # names have not landed, so the unit stays partial (#807).
     assert by_id['U10']['status'] == 'partial', by_id['U10']
+    assert 'first-class trust tables not landed' in by_id['U10']['notes']

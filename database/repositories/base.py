@@ -22,6 +22,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 import logging
 
+from database.ambient import note_write_failure
+
 T = TypeVar('T')
 
 logger = logging.getLogger(__name__)
@@ -72,6 +74,7 @@ class BaseRepository(Generic[T]):
         except (SQLAlchemyError, TypeError, ValueError) as e:
             logger.error(f"Error creating {self.model_class.__name__}: {e}")
             self.session.rollback()
+            note_write_failure(f"{self.model_class.__name__} write failed", self.session)
             return None
     
     def get_by_id(self, id_value: Any) -> Optional[T]:
@@ -170,6 +173,7 @@ class BaseRepository(Generic[T]):
         except SQLAlchemyError as e:
             logger.error(f"Error updating {self.model_class.__name__} {id_value}: {e}")
             self.session.rollback()
+            note_write_failure(f"{self.model_class.__name__} write failed", self.session)
             return None
     
     def delete(self, id_value: Any) -> bool:
@@ -193,6 +197,7 @@ class BaseRepository(Generic[T]):
         except SQLAlchemyError as e:
             logger.error(f"Error deleting {self.model_class.__name__} {id_value}: {e}")
             self.session.rollback()
+            note_write_failure(f"{self.model_class.__name__} write failed", self.session)
             return False
     
     def count(self) -> int:
