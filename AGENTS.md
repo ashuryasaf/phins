@@ -24,7 +24,7 @@ PHINS is a Python platform built around:
 - security utilities in `security/`
 - scheduled tasks in `scheduler/`
 - operational scripts in `scripts/`
-- both `tests/test_*.py` (322 files) and root-level `test_*.py` (11 files)
+- both `tests/test_*.py` (323 files) and root-level `test_*.py` (11 files)
 - one generalized job queue (`services/agent_job_queue.py`, table
  `document_processing_jobs`, rows keyed by `subject_type`/`subject_id` and
  `submitted_by`; retries, dead-letter, idempotency keys, handler registry —
@@ -539,6 +539,7 @@ Preferred file-by-task:
 | Remittance + bordereaux (U9) | `services/mga/bordereaux.py`, `services/mga/remittance.py`, `services/jobs/bordereaux_job.py`; sealed binder/period bordereaux from kernel pins + ledger cash (AE5); remittance payable → settle via Money Gate `remittance.settle`; binder default `PHINS-DEFAULT`; never reads `_EXPENSE_WEIGHTS` as cash; `GET`/`POST /api/admin/cashflow/remittance`; badge on `/cashflow-integrity.html` (`remittance-badge.js`); tests in `tests/test_remittance_bordereaux.py` |
 | Trust + RI cession (U10) | `services/mga/trust.py`, `services/mga/cession.py`, `services/jobs/trust_recon_job.py`; trust hold on remittance create / release on settle; Trust Recon flags deficit and never invents cash; treaty cession cash book + `analytical_divergence_report` vs `_EXPENSE_WEIGHTS` (KTD5); `GET /api/admin/cashflow/trust`; badge `trust-badge.js`; tests in `tests/test_trust_cession.py` |
 | Premium tax (U11) | `services/mga/premium_tax.py`; jurisdiction rates; additive accrual on bordereau premium cash; never rewrites billed premium; remittance schedule; `GET /api/admin/cashflow/premium-tax`; tests in `tests/test_premium_tax.py` |
+| MGA book storage (U9–U11 records) | `services/mga/book_store.py` (`SealedBook`), `AgentArtifactRepository.{iter_checked,put_checked,delete_checked}`; payable runs, bordereaux, trust movements, the bank import, treaties, cession entries and premium-tax accruals are one checksummed `agent_artifacts` row each (`agent_id` `mga_books`) when the database is on, and a plain dict otherwise. The table is read on every access, so there is no process copy to go stale. A write that cannot be stored raises and the operation stops. A row whose checksum fails is named in `BookIntegrityError`, is not returned, overwritten or deleted, and closes every listing of that book (409 `mga_book_seal_broken`; 503 `mga_book_unavailable` when the table cannot be reached). A record must be whole-record assigned (`book[key] = record`) and survive a JSON round trip unchanged; editing a fetched record in place stores nothing. `clear()` removes stored rows only under `PHINS_TEST_MODE`. U10 stays `partial` on the scorecard until the first-class trust tables land; tests in `tests/test_mga_books_durable.py` |
 | Money APIs + UoW (U12) | `web_portal/api_finance.py`, `api_fiduciary.py`, `api_mga.py`; `services/erp/unit_of_work.py`; thin strangler dispatch from `server.py`; tests in `tests/test_money_api_uow.py` |
 | Binder / entity tenancy (U13) | `services/mga/tenancy.py`; `binder_id` / `entity_id` on `database/models.py` Policy (default `PHINS-DEFAULT` / `PHINS-PLATFORM`); single ledger chain; tests in `tests/test_tenant_isolation.py` |
 | Snapshot SLOs + Durability Guard (U14) | incremental shards in `services/ledger_snapshot_store.py`; `AgentJobQueue.slo_report` (pending age + DLQ); `services/jobs/durability_guard_job.py`; tests in `tests/test_ledger_snapshot_slos.py` |
@@ -665,7 +666,7 @@ Preferred file-by-task:
 |- scripts/                             # operational utilities
 |  |- run_agent_eval.py                 # golden sets + decision replay CLI
 |  `- entrypoint.sh                     # container dispatcher (serve/cron/worker/db-init)
-|- tests/                               # 322 test files
+|- tests/                               # 323 test files
 |  `- golden/<agent>/*.json             # frozen agent outputs ({name, input, expected})
 |- docs/
 |  |- platform_data_architecture.md
@@ -1540,7 +1541,7 @@ Important test harness facts:
   change re-renders them (the page fetches `?charts=1` and swaps the SVG).
   `RESEARCH_SOURCES` must stay identical to the pitch-dashboard
   `sourceRegistry`; the test parses both
-- 322 test files under `tests/`, 11 root-level `test_*.py` files
+- 323 test files under `tests/`, 11 root-level `test_*.py` files
 
 Docs-only changes usually do not need tests, but they do require verifying that
 referenced files, commands, paths, and ports still exist.
