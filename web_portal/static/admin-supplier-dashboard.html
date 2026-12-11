@@ -1522,13 +1522,20 @@
       return ((parseFloat(value) || 0) * 100).toFixed(0);
     }
 
-    // Supply-chain book stores commission as percent points (11); the legacy
-    // supplier service stores a 0–1 fraction. Show the true percent either way.
-    function formatCommissionPct(rate) {
-      const n = parseFloat(rate);
-      if (!Number.isFinite(n) || n < 0) return '0';
-      const pct = (n > 0 && n <= 1) ? (n * 100) : n;
-      return Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
+    // The server sends the commission rate in percent points (11 is 11%) as
+    // commission_rate_pct, the rate the order pricer charges. The stored
+    // commission_rate has more than one unit and is not rescaled here.
+    function formatCommissionPct(pct) {
+      const n = Number(pct);
+      if (pct === null || pct === undefined || pct === '' || !Number.isFinite(n) || n < 0) return 'N/A';
+      return String(Math.round(n * 100) / 100) + '%';
+    }
+
+    function commissionSourceLabel(supplier) {
+      const source = supplier.commission_rate_source === 'supplier_lock'
+        ? 'Locked for this supplier'
+        : supplier.commission_rate_source === 'fee_schedule' ? 'Category rate from the fee schedule' : '';
+      return supplier.commission_rate_capped ? source + ' (held at the fee cap)' : source;
     }
 
     // Supplier Actions
@@ -1540,7 +1547,6 @@
         const actions = document.getElementById('modal-actions');
         const trust = parseFloat(supplier.ai_trust_score) || 0;
         const risk = parseFloat(supplier.ai_risk_score) || 0;
-        const commission = parseFloat(supplier.commission_rate) || 0;
         const recommendation = (supplier.ai_recommendation || 'review').toLowerCase();
         const status = (supplier.status || '').toLowerCase();
 
@@ -1609,7 +1615,7 @@
               </div>
               <div class="detail-item">
                 <div class="label">Commission Rate</div>
-                <div class="value">${esc(formatCommissionPct(commission))}%</div>
+                <div class="value">${esc(formatCommissionPct(supplier.commission_rate_pct))}<br><small>${esc(commissionSourceLabel(supplier))}</small></div>
               </div>
             </div>
           </section>
@@ -1745,7 +1751,7 @@
             <td>${i.supplier_type ? formatSupplierType(i.supplier_type) : '<span class="muted-text">Any</span>'}</td>
             <td>${i.used_count}/${i.max_uses}</td>
             <td>${formatDate(i.expires_at)}</td>
-            <td>${i.commission_override ? i.commission_override + '%' : '<span class="muted-text">Default</span>'}</td>
+            <td>${i.commission_override != null ? esc(formatCommissionPct(i.commission_override)) : '<span class="muted-text">Default</span>'}</td>
             <td><span class="status-badge ${i.status}">${(i.status || '').toUpperCase()}</span></td>
             <td>
               ${i.status === 'active' ? `
@@ -1800,7 +1806,7 @@
             </div>
             <div>
               <label for="invite-commission">Commission Override % (optional)</label>
-              <input type="number" id="invite-commission" placeholder="e.g., 8 (leave empty for default)" step="0.5">
+              <input type="number" id="invite-commission" placeholder="e.g., 8 for 8% (leave empty for the category rate)" step="0.5">
             </div>
             <div>
               <label for="invite-notes">Notes (optional)</label>
