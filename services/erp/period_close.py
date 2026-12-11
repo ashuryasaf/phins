@@ -560,6 +560,40 @@ def _mirror_pack_to_ledger(pack: Dict[str, Any], *, event_type: str) -> Dict[str
         }
 
 
+class _NotSealed(Exception):
+    def __init__(self, mirrored: Dict[str, Any]):
+        self.mirrored = dict(mirrored)
+        super().__init__(str(mirrored.get('reason') or 'ledger_append_failed'))
+
+
+def _seal_then_apply(pack: Dict[str, Any], *, event_type: str, apply: Any) -> Dict[str, Any]:
+    """Store the ledger seal and move the period, or do neither.
+
+    With the database on the two happen in one unit of work: a seal that
+    cannot be stored leaves the period where it was, and a commit that fails
+    puts the period back. Call with ``_LOCK`` held.
+    """
+    from services.erp.unit_of_work import UnitOfWorkError, current_unit, money_uow
+
+    pid = str(pack.get('period_id') or '')
+    try:
+        with money_uow(label=event_type):
+            mirrored = _mirror_pack_to_ledger(pack, event_type=event_type)
+            if not mirrored.get('ok'):
+                raise _NotSealed(mirrored)
+            unit = current_unit()
+            if unit is not None:
+                unit.restore_on_rollback(_PERIODS, pid)
+                unit.restore_on_rollback(_PACKS, pid)
+            apply()
+    except _NotSealed as refused:
+        return refused.mirrored
+    except UnitOfWorkError as exc:
+        logger.error('period_close %s period=%s not stored: %s', event_type, pid, exc)
+        return {'ok': False, 'reason': 'ledger_append_failed', 'error': str(exc)}
+    return mirrored
+
+
 def soft_close(
     period_id: str,
     *,
@@ -588,23 +622,27 @@ def soft_close(
             'actor': actor,
             'sealed_at': sealed_at,
         })
-        mirrored = _mirror_pack_to_ledger(pack, event_type=EVENT_SOFT)
+        before = dict(period)
+
+        def apply() -> None:
+            period['status'] = STATUS_SOFT
+            period['soft_closed_at'] = sealed_at
+            period['soft_closed_by'] = actor
+            period['pack_id'] = pack['id']
+            period['pack_checksum'] = pack['checksum']
+            period['updated_at'] = sealed_at
+            _PERIODS[period['id']] = period
+            _PACKS[period['id']] = pack
+
+        mirrored = _seal_then_apply(pack, event_type=EVENT_SOFT, apply=apply)
         if not mirrored.get('ok'):
             return {
                 'ok': False,
                 'reason': mirrored.get('reason') or 'ledger_append_failed',
-                'period': dict(period),
+                'period': before,
                 'pack': pack,
                 'ledger': mirrored,
             }
-        period['status'] = STATUS_SOFT
-        period['soft_closed_at'] = sealed_at
-        period['soft_closed_by'] = actor
-        period['pack_id'] = pack['id']
-        period['pack_checksum'] = pack['checksum']
-        period['updated_at'] = sealed_at
-        _PERIODS[period['id']] = period
-        _PACKS[period['id']] = pack
         return {'ok': True, 'period': dict(period), 'pack': pack}
 
 
@@ -646,23 +684,27 @@ def hard_close(
             'prior_pack_id': period.get('pack_id'),
             'prior_pack_checksum': period.get('pack_checksum'),
         })
-        mirrored = _mirror_pack_to_ledger(pack, event_type=EVENT_HARD)
+        before = dict(period)
+
+        def apply() -> None:
+            period['status'] = STATUS_HARD
+            period['hard_closed_at'] = sealed_at
+            period['hard_closed_by'] = actor
+            period['pack_id'] = pack['id']
+            period['pack_checksum'] = pack['checksum']
+            period['updated_at'] = sealed_at
+            _PERIODS[period['id']] = period
+            _PACKS[period['id']] = pack
+
+        mirrored = _seal_then_apply(pack, event_type=EVENT_HARD, apply=apply)
         if not mirrored.get('ok'):
             return {
                 'ok': False,
                 'reason': mirrored.get('reason') or 'ledger_append_failed',
-                'period': dict(period),
+                'period': before,
                 'pack': pack,
                 'ledger': mirrored,
             }
-        period['status'] = STATUS_HARD
-        period['hard_closed_at'] = sealed_at
-        period['hard_closed_by'] = actor
-        period['pack_id'] = pack['id']
-        period['pack_checksum'] = pack['checksum']
-        period['updated_at'] = sealed_at
-        _PERIODS[period['id']] = period
-        _PACKS[period['id']] = pack
         return {'ok': True, 'period': dict(period), 'pack': pack}
 
 
@@ -691,24 +733,28 @@ def reopen_soft(period_id: str, *, actor: str = 'accountant') -> Dict[str, Any]:
             'prior_pack_id': period.get('pack_id') or prior_pack.get('id'),
             'prior_pack_checksum': period.get('pack_checksum') or prior_pack.get('checksum'),
         })
-        mirrored = _mirror_pack_to_ledger(reopen_pack, event_type=EVENT_REOPEN)
+        before = dict(period)
+
+        def apply() -> None:
+            period['status'] = STATUS_OPEN
+            period['soft_closed_at'] = None
+            period['soft_closed_by'] = None
+            period['updated_at'] = reopened_at
+            period['reopened_at'] = reopened_at
+            period['reopened_by'] = actor
+            period['reopen_pack_id'] = reopen_pack['id']
+            period['reopen_pack_checksum'] = reopen_pack['checksum']
+            _PERIODS[period['id']] = period
+
+        mirrored = _seal_then_apply(reopen_pack, event_type=EVENT_REOPEN, apply=apply)
         if not mirrored.get('ok'):
             return {
                 'ok': False,
                 'reason': mirrored.get('reason') or 'ledger_append_failed',
-                'period': dict(period),
+                'period': before,
                 'pack': reopen_pack,
                 'ledger': mirrored,
             }
-        period['status'] = STATUS_OPEN
-        period['soft_closed_at'] = None
-        period['soft_closed_by'] = None
-        period['updated_at'] = reopened_at
-        period['reopened_at'] = reopened_at
-        period['reopened_by'] = actor
-        period['reopen_pack_id'] = reopen_pack['id']
-        period['reopen_pack_checksum'] = reopen_pack['checksum']
-        _PERIODS[period['id']] = period
         return {'ok': True, 'period': dict(period), 'pack': reopen_pack}
 
 
