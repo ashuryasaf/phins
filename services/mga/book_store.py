@@ -171,18 +171,29 @@ class BookLock:
     # -- in-process ------------------------------------------------------------
     def __enter__(self) -> 'BookLock':
         self._refuse_inside_unit()
-        self._process.acquire()
-        try:
-            # The lease is taken before the section reads anything, so what it
-            # reads is still true when it writes.
-            if self._depth == 0 and self._token is None and self._durable():
-                self._acquire()
-        except BaseException:
+        deadline: Optional[float] = None
+        while True:
+            self._process.acquire()
+            try:
+                # The lease is taken before the section reads anything, so
+                # what it reads is still true when it writes.
+                taken = (self._depth > 0 or self._token is not None
+                         or not self._durable() or self._try_acquire())
+            except BaseException:
+                self._process.release()
+                raise
+            if taken:
+                self._depth += 1
+                self._mine.entries = self._entries() + 1
+                return self
+            # Another instance holds the lease. The wait is spent without the
+            # process lock, so a section here that only reads is not held up.
             self._process.release()
-            raise
-        self._depth += 1
-        self._mine.entries = self._entries() + 1
-        return self
+            if deadline is None:
+                deadline = time.monotonic() + lock_wait_seconds()
+            if time.monotonic() >= deadline:
+                raise BookBusyError()
+            time.sleep(0.02 + random.random() * 0.05)
 
     def _entries(self) -> int:
         """How many times this thread is inside the lock or a reading section."""
@@ -295,27 +306,37 @@ class BookLock:
     def _acquire(self) -> None:
         self._acquire_within(lock_wait_seconds())
 
-    def _acquire_within(self, wait: float) -> None:
+    def _try_acquire(self) -> bool:
+        """Take the lease if it is free now; one attempt, no wait."""
         self._enlist()
         token = uuid.uuid4().hex
+        try:
+            checksum, current = self._read()
+            free = (current is None or not current.get('holder')
+                    or float(current.get('expires_at') or 0.0) <= self._clock())
+            if not free:
+                return False
+            self._seq = max(self._seq, int((current or {}).get('seq') or 0))
+            payload = self._payload(token, self._clock() + lock_ttl_seconds())
+            if not self._swap(checksum, payload):
+                return False
+        except BookIntegrityError:
+            raise
+        except Exception as exc:
+            raise BookUnavailableError(LOCK_KIND, 'lease', exc) from exc
+        self._token = token
+        self._held = self._digest(payload)
+        self._renewed_at = self._clock()
+        return True
+
+    def _acquire_within(self, wait: float) -> None:
+        """Wait for the lease with the process lock held.
+
+        For a write made inside a section that is already running; entering a
+        section waits in ``__enter__``, which lets readers through meanwhile.
+        """
         deadline = time.monotonic() + wait
-        while True:
-            try:
-                checksum, current = self._read()
-                free = (current is None or not current.get('holder')
-                        or float(current.get('expires_at') or 0.0) <= self._clock())
-                if free:
-                    self._seq = max(self._seq, int((current or {}).get('seq') or 0))
-                    payload = self._payload(token, self._clock() + lock_ttl_seconds())
-                    if self._swap(checksum, payload):
-                        self._token = token
-                        self._held = self._digest(payload)
-                        self._renewed_at = self._clock()
-                        return
-            except BookIntegrityError:
-                raise
-            except Exception as exc:
-                raise BookUnavailableError(LOCK_KIND, 'lease', exc) from exc
+        while not self._try_acquire():
             if time.monotonic() >= deadline:
                 raise BookBusyError()
             time.sleep(0.02 + random.random() * 0.05)
