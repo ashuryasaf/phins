@@ -80,10 +80,10 @@ def dispatch_post(
     denied = _staff(session)
     if denied:
         return denied
-    from services.erp.unit_of_work import money_uow
     from services.jobs import durability_guard_job
-    with money_uow(label='durability_guard'):
-        report = durability_guard_job.run_once(actor=_actor(session))
+    # Not inside a unit of work: the guard reports what is already stored,
+    # and a write it makes has to be committed for that report to be true.
+    report = durability_guard_job.run_once(actor=_actor(session))
     return 200, {'success': True, 'durability': report}
 
 

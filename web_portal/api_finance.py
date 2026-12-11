@@ -1,8 +1,9 @@
 """Thin finance HTTP surface (ERP/MGA integrity U12 strangler).
 
 Cashflow integrity, period close, books-tied, scorecard, and kernel-pin
-routes. Handlers call ``services.erp.*`` / cashflow services; money writes
-use ``money_uow``.
+routes. Handlers call ``services.erp.*`` / cashflow services. The unit of
+work (``services.erp.unit_of_work.money_uow``) is opened inside those
+services, after their own locks and checks, never around a whole route.
 """
 
 from __future__ import annotations
@@ -132,7 +133,6 @@ def dispatch_post(
         denied = _staff(session)
         if denied:
             return denied
-        from services.erp.unit_of_work import money_uow
         from services.erp import period_close as pc
         period_id = str((body or {}).get('period_id') or '').strip()
         action = str((body or {}).get('action') or 'soft').strip().lower()
@@ -142,14 +142,13 @@ def dispatch_post(
             today = __import__('datetime').date.today()
             period_id = pc.period_id_for(today.year, today.month)
         try:
-            with money_uow(label='period_close'):
-                if action in ('hard', 'hard_close'):
-                    result = pc.hard_close(period_id, actor=actor, engine=engine)
-                elif action in ('reopen', 'reopen_soft'):
-                    result = pc.reopen_soft(period_id, actor=actor)
-                else:
-                    result = pc.soft_close(period_id, actor=actor, engine=engine)
-                status = pc.status_report(engine=engine)
+            if action in ('hard', 'hard_close'):
+                result = pc.hard_close(period_id, actor=actor, engine=engine)
+            elif action in ('reopen', 'reopen_soft'):
+                result = pc.reopen_soft(period_id, actor=actor)
+            else:
+                result = pc.soft_close(period_id, actor=actor, engine=engine)
+            status = pc.status_report(engine=engine)
         except Exception as period_exc:
             if type(period_exc).__name__ == 'PeriodClosedError':
                 return 409, getattr(period_exc, 'as_response', lambda: {'error': str(period_exc)})()
@@ -165,20 +164,18 @@ def dispatch_post(
         denied = _staff(session)
         if denied:
             return denied
-        from services.erp.unit_of_work import money_uow
         from services.erp.books_tied import (
             issue_certificate as books_tied_issue,
             status_report as books_tied_status,
         )
         from services.erp.money_gate import evaluate_money_gate
-        with money_uow(label='books_tied'):
-            verdict = evaluate_money_gate(operation='books_tied.issue')
-            issued = books_tied_issue(
-                _platform_ledger(),
-                verdict=verdict,
-                actor=_actor(session),
-            )
-            status = books_tied_status(_platform_ledger())
+        verdict = evaluate_money_gate(operation='books_tied.issue')
+        issued = books_tied_issue(
+            _platform_ledger(),
+            verdict=verdict,
+            actor=_actor(session),
+        )
+        status = books_tied_status(_platform_ledger())
         return 200, {
             'success': True,
             'certificate': issued,
@@ -189,13 +186,14 @@ def dispatch_post(
         denied = _staff(session, KERNEL_PIN_ROLES)
         if denied:
             return denied
-        from services.erp.unit_of_work import money_uow
         portal = _portal()
         restore = getattr(portal, 'restore_kernel_pins', None)
         if restore is None:
             return 500, {'error': 'kernel pin restore unavailable'}
-        with money_uow(label='kernel_pins'):
-            result = restore(_actor(session), apply=True)
+        # Not one transaction: the repair stores its before/after journal
+        # first and then changes the policies, and the journal has to be
+        # kept when a later step fails.
+        result = restore(_actor(session), apply=True)
         # Journal-first fail-closed: a non-durable restore must not look like success.
         if result.get('success') is False:
             return 503, {
