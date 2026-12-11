@@ -463,8 +463,13 @@ def _shown(text: Any, limit: int) -> str:
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
 
 
-def _is_heading(value: str, line: str) -> bool:
-    return fold(value) == fold(line) and not re.search(r"\d|:", line)
+def _is_heading(value: str, label: str, line: str) -> bool:
+    """The value is the whole of a line that is a heading: no figure and no colon, or the item's own name first."""
+    if fold(value) != fold(line):
+        return False
+    if not re.search(r"\d|:", line):
+        return True
+    return ":" not in line and fold(line).startswith(fold(label))
 
 
 def check_item(item: Dict[str, Any], by_number: Dict[int, str]) -> Tuple[str, int, Optional[Tuple[int, int]]]:
@@ -500,7 +505,7 @@ def check_item(item: Dict[str, Any], by_number: Dict[int, str]) -> Tuple[str, in
     line = by_number[line_number]
     if fold(value) == fold(label):
         return "the value only repeats the name of the item", 0, None
-    if _is_heading(value, line):
+    if _is_heading(value, label, line):
         return "the value is a heading, not a value", 0, None
     for figure in _DIGITS.findall(_BIDI.sub("", label)):
         if not on_line(figure, line):
