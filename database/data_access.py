@@ -46,7 +46,9 @@ DATABASE_DICT_CACHE_TTL_SECONDS: float = _resolve_cache_ttl_seconds()
 # Write listeners: ``fn(repository_name, operation)`` runs after every
 # successful DatabaseDict write ('set' | 'delete' | 'clear'). Used by derived
 # read models (BI dashboards) to learn that their inputs may have changed
-# without polling. A listener that raises never breaks the write.
+# without polling. A listener that raises never breaks the write. A write made
+# inside a money unit of work is announced when the unit commits, and not at
+# all when it does not.
 _WRITE_LISTENERS: List[Any] = []
 
 
@@ -697,7 +699,7 @@ class DatabaseDict:
         ``DATABASE_DICT_CACHE_TTL_SECONDS`` — the same window ``values()``
         honours.
         """
-        if not self._is_cache_fresh():
+        if self._unit() is None and not self._is_cache_fresh():
             self._refresh_cache()
         return self._content_version
 
@@ -719,19 +721,69 @@ class DatabaseDict:
         self._cache_valid = False
         self._cache_loaded_at = 0.0
 
-    def _after_write(self) -> None:
+    @staticmethod
+    def _unit():
+        """The money unit of work open on this thread, or ``None``."""
+        from database.ambient import ambient_unit
+        return ambient_unit()
+
+    def _after_write(self, operation: str) -> None:
         self._cache_valid = False
         self._cache_loaded_at = 0.0
         self._bump_content_version()
-        # A write made inside a money unit of work is not stored until the
-        # unit commits; if it rolls back, what was cached meanwhile is wrong.
-        from database.ambient import ambient_unit
-        unit = ambient_unit()
-        if unit is not None:
-            def forget() -> None:
-                self.invalidate_cache()
-                self._bump_content_version()
-            unit.on_rollback(forget)
+        unit = self._unit()
+        if unit is None:
+            _notify_write(self.repository_name, operation)
+            return
+        # The row is stored only when the unit commits. Until then another
+        # thread reads the rows as they were and may cache them, so the cache
+        # is dropped again when the unit ends, whichever way it ends.
+        unit.scratch.pop(('database_dict', id(self)), None)
+        operations = unit.scratch.get(('database_dict_writes', id(self)))
+        if operations is not None:
+            if operation not in operations:
+                operations.append(operation)
+            return
+        operations = unit.scratch[('database_dict_writes', id(self))] = [operation]
+
+        def ended() -> None:
+            self.invalidate_cache()
+            self._bump_content_version()
+
+        def stored() -> None:
+            ended()
+            for done in operations:
+                _notify_write(self.repository_name, done)
+
+        unit.on_rollback(ended)
+        unit.after_commit(stored)
+
+    def _load_rows(self) -> Dict[str, Dict[str, Any]]:
+        with DatabaseManager() as db:
+            repo = self._get_repository(db)
+            return {self._key_for_item(item): item.to_dict() for item in repo.get_all()}
+
+    def _bulk(self) -> Dict[str, Dict[str, Any]]:
+        """Every row, for ``keys()`` / ``values()`` / ``items()`` / iteration.
+
+        Inside a money unit of work the rows are read in the unit's own
+        transaction, so they include what the unit has written, and they are
+        kept with the unit: the shared cache holds stored rows only. A read
+        that fails there raises, because the shared cache may be older than
+        what the unit has already read.
+        """
+        unit = self._unit()
+        if unit is None:
+            if not self._is_cache_fresh():
+                self._refresh_cache()
+            return self._cache
+        held = unit.scratch.get(('database_dict', id(self)))
+        ttl = DATABASE_DICT_CACHE_TTL_SECONDS
+        if held is not None and ttl > 0 and (time.monotonic() - held[1]) < ttl:
+            return held[0]
+        rows = self._execute_with_retry(self._load_rows)
+        unit.scratch[('database_dict', id(self))] = (rows, time.monotonic())
+        return rows
     
     def _get_repository(self, db: DatabaseManager):
         """Get the appropriate repository from database manager"""
@@ -773,18 +825,20 @@ class DatabaseDict:
     
     def _refresh_cache(self):
         """Refresh cache from database"""
+        if self._unit() is not None:
+            # A unit's own rows are not stored yet and stay out of the cache
+            # every thread reads.
+            return
+
         def _do_refresh():
-            with DatabaseManager() as db:
-                repo = self._get_repository(db)
-                items = repo.get_all()
-                loaded = {self._key_for_item(item): item.to_dict() for item in items}
-                # Only a real content change bumps the version, so a derived
-                # view is not recomputed just because the TTL elapsed.
-                if not self._cache_valid or loaded != self._cache:
-                    self._bump_content_version()
-                self._cache = loaded
-                self._cache_valid = True
-                self._cache_loaded_at = time.monotonic()
+            loaded = self._load_rows()
+            # Only a real content change bumps the version, so a derived
+            # view is not recomputed just because the TTL elapsed.
+            if not self._cache_valid or loaded != self._cache:
+                self._bump_content_version()
+            self._cache = loaded
+            self._cache_valid = True
+            self._cache_loaded_at = time.monotonic()
         
         try:
             self._execute_with_retry(_do_refresh)
@@ -870,8 +924,7 @@ class DatabaseDict:
                         )
         
         self._execute_with_retry(_do_set)
-        self._after_write()
-        _notify_write(self.repository_name, 'set')
+        self._after_write('set')
     
     def __delitem__(self, key: str):
         """Delete item by key with automatic retry"""
@@ -882,8 +935,7 @@ class DatabaseDict:
                     raise KeyError(key)
         
         self._execute_with_retry(_do_delete)
-        self._after_write()
-        _notify_write(self.repository_name, 'delete')
+        self._after_write('delete')
     
     def __contains__(self, key: str) -> bool:
         """Check if key exists with automatic retry"""
@@ -917,27 +969,19 @@ class DatabaseDict:
     
     def __iter__(self):
         """Iterate over keys"""
-        if not self._is_cache_fresh():
-            self._refresh_cache()
-        return iter(self._cache)
+        return iter(self._bulk())
     
     def keys(self):
         """Get all keys"""
-        if not self._is_cache_fresh():
-            self._refresh_cache()
-        return self._cache.keys()
+        return self._bulk().keys()
     
     def values(self):
         """Get all values"""
-        if not self._is_cache_fresh():
-            self._refresh_cache()
-        return self._cache.values()
+        return self._bulk().values()
     
     def items(self):
         """Get all items"""
-        if not self._is_cache_fresh():
-            self._refresh_cache()
-        return self._cache.items()
+        return self._bulk().items()
     
     def get(self, key: str, default=None):
         """Get item with default, with automatic retry on connection errors"""
@@ -1059,8 +1103,7 @@ class DatabaseDict:
                          (item.token if hasattr(item, 'token') else None))
                 if item_id:
                     repo.delete(item_id)
-        self._after_write()
-        _notify_write(self.repository_name, 'clear')
+        self._after_write('clear')
 
 
 # Global database-backed dictionaries (backward compatible with in-memory version)
