@@ -245,14 +245,17 @@ class ModelReaderService:
         self._status: Dict[str, Dict[str, str]] = {}
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
+        self._worker_lock = threading.Lock()
         self._open = 0
         self._worker: Optional[threading.Thread] = None
 
     # -- queue -------------------------------------------------------------
     def _ensure_worker(self) -> None:
-        if self._worker is None or not self._worker.is_alive():
-            self._worker = threading.Thread(target=self._work, name="vault-model-reader", daemon=True)
-            self._worker.start()
+        """Start the one reader thread. Two requests arriving together still share it."""
+        with self._worker_lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._work, name="vault-model-reader", daemon=True)
+                self._worker.start()
 
     def _work(self) -> None:
         while True:
@@ -436,10 +439,9 @@ class ModelReaderService:
         current_key = (reading_key(customer_id, candidate.document_id, candidate.sha256, current_method)
                        if current_method else "")
         chosen = next((item for item in stored if item[0].get("id") == current_key), None)
-        if chosen is None and current_key and current_key in withheld_ids:
-            row["state"] = WITHHELD
-            row["state_reason"] = "the stored reading failed its checksum; it is withheld and was not replaced"
-            return
+        # A broken current reading is not served and not replaced. An earlier intact reading of the
+        # same document still is: one failed checksum does not hide the others.
+        current_withheld = chosen is None and bool(current_key) and current_key in withheld_ids
         if chosen is None and stored:
             chosen = max(stored, key=lambda item: str(item[0].get("read_at") or ""))
         if chosen is not None:
@@ -457,6 +459,14 @@ class ModelReaderService:
                 "dropped": dropped if staff else [], "dropped_count": len(dropped),
                 "coverage": content.get("coverage") or {}, "seconds": content.get("seconds"),
             }
+        if current_withheld:
+            if chosen is None:
+                row["state"] = WITHHELD
+                row["state_reason"] = "the stored reading failed its checksum; it is withheld and was not replaced"
+            else:
+                row["state_reason"] = ("the reading stored for the current model failed its checksum; "
+                                       "it is withheld and was not replaced")
+            return
         if not current_key or row["by_current_model"]:
             return
         running = self.status(current_key)

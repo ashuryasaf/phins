@@ -193,9 +193,21 @@ def test_a_value_must_be_a_whole_figure_or_whole_words_on_its_line():
     assert model_reader.find_on_line("864300", row) and model_reader.find_on_line("864,300", row)
     assert not model_reader.find_on_line("200", row) and not model_reader.find_on_line("64,300", row)
     assert not model_reader.find_on_line("art", "the other party")
-    assert model_reader.find_on_line("אלביט מערכות", 'מעסיק: אלביט מערכות בע"מ')
+    employer = 'מעסיק: אלביט מערכות בע"מ'
+    employer_span = model_reader.find_on_line("אלביט מערכות", employer)
+    assert employer_span and employer[employer_span[0]:employer_span[1]] == "אלביט מערכות"
     assert model_reader.find_on_line("28,900.00", "ברוטו: 28,900.00")
     assert not model_reader.find_on_line("8,900.00", "ברוטו: 28,900.00")
+    # A prefix on the printed word is not part of the value the model named.
+    prefixed = "שולם לעובד ביום"
+    prefixed_span = model_reader.find_on_line("עובד", prefixed)
+    assert prefixed_span and prefixed[prefixed_span[0]:prefixed_span[1]] == "עובד"
+    amounts = "Base premium 612.00 and rider premium 612.00"
+    assert model_reader.spans_on_line("612.00", amounts) == [(13, 19), (38, 44)]
+
+
+def _grouped(number: str, sep: str) -> str:
+    return sep.join((number[:3], number[3:6], number[6:]))
 
 
 def test_identity_numbers_are_hidden_before_a_line_is_sent(customer):
@@ -203,11 +215,29 @@ def test_identity_numbers_are_hidden_before_a_line_is_sent(customer):
         reading = _reading(text)
         masked = "\n".join(model_reader.mask_lines(reading.lines, customer))
         assert NATIONAL_ID not in masked and NATIONAL_ID[-4:] in masked
-    # Written with separators, and another person's number under an ID label, are hidden too.
-    spaced = f"Subject: Daniel Levi, {NATIONAL_ID[:3]}-{NATIONAL_ID[3:6]}-{NATIONAL_ID[6:]}\nSpouse ID: {OTHER_ID}\n"
+    # The customer's number with separators, another person's number under an ID label, and another
+    # person's number written with spaces, hyphens or dots, are hidden too. A case number, a policy
+    # number, an amount, a date and a score range are left as written.
+    spaced = "\n".join([
+        f"Subject: Daniel Levi, {_grouped(NATIONAL_ID, '-')}",
+        f"Spouse ID: {_grouped(OTHER_ID, ' ')}",
+        f"Also {_grouped(OTHER_ID, '-')}",
+        f"File {_grouped(OTHER_ID, '.')}",
+        "Reference 123 456 789",
+        "Civil Case No. 45871-03-26",
+        "Another policy 7741-220915",
+        "Monthly premium: NIS 612.00",
+        "Credit score: 742 (scale 300-1000)",
+        "Outstanding 864,300",
+    ])
     masked = "\n".join(model_reader.mask_lines(_reading(spaced).lines, customer))
-    assert NATIONAL_ID[:3] + "-" not in masked and OTHER_ID not in masked
-    # Amounts, dates and policy numbers are left as written.
+    assert _grouped(NATIONAL_ID, "-") not in masked and NATIONAL_ID[-4:] in masked
+    assert OTHER_ID not in masked
+    for sep in (" ", "-", "."):
+        assert _grouped(OTHER_ID, sep) not in masked
+    assert "123 456 789" not in masked
+    assert "45871-03-26" in masked and "7741-220915" in masked
+    assert "612.00" in masked and "300-1000" in masked and "864,300" in masked
     assert "864,300" in "\n".join(model_reader.mask_lines(_reading(corpus.CREDIT_EN).lines, customer))
 
 
@@ -282,6 +312,33 @@ def test_denied_and_alleged_items_carry_a_caution(customer):
     # A value the model tied to the wrong line is kept on the only line that carries it, and says so.
     case = next(fact for fact in content["facts"] if fact["label"] == "Case number")
     assert case["line"] == 2 and case["cautions"] == [model_reader.TIED.format(cited=4, line=2)]
+
+
+def test_two_equal_amounts_on_one_line_are_both_kept(customer):
+    text = "Premium schedule\nBase premium 612.00 and rider premium 612.00\n"
+    reply = [{"label": "Base premium", "value": "612.00", "line": 2},
+             {"label": "Rider premium", "value": "612.00", "line": 2}]
+    content, _model = _read_text(text, {"Premium schedule": reply}, customer)
+    assert [(fact["label"], fact["value"]) for fact in content["facts"]] == [
+        ("Base premium", "612.00"), ("Rider premium", "612.00")]
+    assert content["dropped"] == []
+
+
+def test_a_hebrew_prefix_is_not_kept_with_the_value(customer):
+    text = "תלוש\nשולם לעובד ביום\n"
+    content, _model = _read_text(text, {"תלוש": [{"label": "נמען", "value": "עובד", "line": 2}]}, customer)
+    assert [fact["value"] for fact in content["facts"]] == ["עובד"]
+
+
+def test_pages_the_text_reader_did_not_read_are_stated(customer):
+    reading = _reading("POLICY SCHEDULE\nSum insured: NIS 1,500,000\n")
+    reading.note = "pages 1 to 50 of 80 were read"
+    model = Scripted({"POLICY": [{"label": "Sum insured", "value": "1,500,000", "line": 2}]})
+    content = model_reader.read(
+        reading, customer, kind={"type": "policy_schedule"}, owner={"status": "unconfirmed"},
+        settings=_settings(), provider=model)
+    assert content["coverage"]["not_read"] == "pages 1 to 50 of 80 were read"
+    assert content["facts"][0]["value"] == "1,500,000"
 
 
 def test_a_hebrew_payslip_is_not_given_false_cautions(customer):
@@ -434,6 +491,49 @@ def test_a_reading_is_stored_encrypted_and_sealed(vault, customer):
     # The customer sees the proposals and how many items were not kept, not the items the model made up.
     own, _view = _row(service, documents, customer, document_id, staff=False)
     assert len(own["reading"]["facts"]) == 4 and own["reading"]["dropped"] == [] and own["reading"]["dropped_count"] == 7
+
+
+def test_a_withheld_current_reading_still_shows_an_earlier_one(vault, customer):
+    documents, upload, service, _model, state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    _read(service, documents, customer, document_id)
+    state["settings"] = _settings(model="newer-model")
+    _read(service, documents, customer, document_id)
+    current = _row(service, documents, customer, document_id)[0]["reading"]["id"]
+
+    def change(customer_id, text, checksum):
+        return customer_id, text.replace('"proposed": 4', '"proposed": 7'), checksum
+
+    _tamper(current, change)
+    row, view = _row(service, documents, customer, document_id)
+    assert row["state"] == "read" and row["reading"]["method"]["model"] == "test-model"
+    assert len(row["reading"]["facts"]) == 4 and not row["by_current_model"] and not row["can_request"]
+    assert "not replaced" in row["state_reason"]
+    assert view["summary"]["proposals"] == 4 and view["summary"]["readings_withheld"] == 1
+    own, _own_view = _row(service, documents, customer, document_id, staff=False)
+    assert len(own["reading"]["facts"]) == 4
+    status, body = service.request_read(CUSTOMER, customer, documents, document_id)
+    assert status == 409 and "withheld" in body["error"]
+
+
+def test_one_reader_thread_serves_the_queue(monkeypatch):
+    started = []
+    real = threading.Thread
+
+    def wrapped(*args, **kwargs):
+        thread = real(*args, **kwargs)
+        if kwargs.get("name") == "vault-model-reader":
+            started.append(thread)
+        return thread
+
+    monkeypatch.setattr(model_reader_store.threading, "Thread", wrapped)
+    service = model_reader_store.ModelReaderService()
+    callers = [real(target=service._ensure_worker) for _ in range(8)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join()
+    assert len(started) == 1 and service._worker is started[0] and service._worker.is_alive()
 
 
 def test_a_reading_is_written_once(vault, customer):
@@ -866,5 +966,110 @@ def test_the_page_shows_the_readings_as_proposals():
     assert "doc.state === 'not_read' && reader.enabled && !isStaff()" in html
     # The medical report is sized again when its tab is shown: it may have loaded while hidden.
     assert "frame.onload = fitFrame;" in html and "if (name === 'medical') fitFrame();" in html
+    # Pages the text reader skipped are named with the other coverage notes.
+    assert "coverage.not_read" in html and "Part of this file was not read:" in html
     served = requests.get(f"{BASE_URL}/vault-report.html")
     assert served.status_code == 200 and 'id="tab-model"' in served.text
+
+
+def _page_function(name: str) -> str:
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    start = html.index(f"  function {name}(")
+    depth = 0
+    for position in range(html.index("{", start), len(html)):
+        depth += {"{": 1, "}": -1}.get(html[position], 0)
+        if depth == 0:
+            return html[start:position + 1]
+    raise AssertionError(f"{name} is not closed")
+
+
+def test_the_model_tab_resumes_a_waiting_reading_and_drops_a_stale_answer():
+    import subprocess
+
+    names = ("esc", "isStaff", "reportKey", "tile", "chip", "when", "proposalRows", "modelDocument",
+             "renderModel", "fitFrame", "showTab", "modelTarget", "loadModel", "watchModel", "modelChanged")
+    script = "\n".join([
+        r"""
+const elements = {};
+function $(id) {
+  return elements[id] || (elements[id] = {
+    hidden: false, textContent: '', innerHTML: '', className: '', disabled: false, value: '',
+    classList: { toggle() {} }, setAttribute() {}, style: {}, contentDocument: null
+  });
+}
+const waiting = [];
+function api() { return new Promise((resolve) => waiting.push(resolve)); }
+function setStatus() {}
+const realSetTimeout = setTimeout;
+const timers = [];
+globalThis.setTimeout = (fn) => { const handle = { fn }; timers.push(handle); return handle; };
+globalThis.clearTimeout = (handle) => { const index = timers.indexOf(handle); if (index >= 0) timers.splice(index, 1); };
+const settle = () => new Promise((resolve) => realSetTimeout(resolve, 0));
+function answer(body) {
+  waiting.shift()({ ok: true, status: 200, json: () => Promise.resolve(body) });
+}
+var STAFF_ROLES = ['admin'];
+var role = 'admin';
+var customerId = 'CUST-A';
+var activeTab = 'model';
+var modelRequests = 0;
+var modelShownFor = null;
+var modelTimer = null;
+var modelWatchPaused = false;
+var MODEL_STATES = {
+  read: ['ok', 'Read'], not_read: ['plain', 'Not read'], queued: ['review', 'Waiting to be read'],
+  reading: ['review', 'Being read'], failed: ['alert', 'Reading failed'], withheld: ['alert', 'Withheld']
+};
+var OWNER_STATES = { confirmed: ['ok', 'Customer confirmed'], held: ['alert', 'Held'], unconfirmed: ['review', 'Owner not confirmed'] };
+var UPLOAD_COPY = {
+  medical: ['Upload medical documents', 'Discharge summary, visit summary, laboratory report or prescription.'],
+  model: ['Upload documents', 'Statement of claim, credit report, payslip or policy schedule.']
+};
+function view(file, state) {
+  return {
+    customer_id: 'CUST-A',
+    reader: { enabled: true, model: 'local', where: 'this machine' },
+    summary: { documents_the_model_may_read: 1, documents: 1, documents_read: state === 'read' ? 1 : 0, proposals: 0, readings_withheld: 0 },
+    documents: [{
+      eligible: true, state: state, owner: { status: 'confirmed' }, reading: null, file_name: file,
+      sha256: 'abc', type_label: 'Credit report', type_evidence: '', state_reason: '', by_current_model: false,
+      other_readings: 0, progress: '', progress_reason: '', can_request: false, document_id: 'DOC-1'
+    }]
+  };
+}
+""",
+        *(_page_function(name) for name in names),
+        r"""
+const first = loadModel();
+answer(view('waiting.txt', 'reading'));
+await settle();
+activeTab = 'medical';
+timers.shift().fn();
+const paused = modelWatchPaused;
+showTab('model');
+answer(view('done.txt', 'read'));
+await first;
+await settle();
+const resumed = $('model-documents').innerHTML.includes('done.txt');
+
+modelShownFor = 'CUST-A';
+modelRequests = 1;
+activeTab = 'model';
+const stale = loadModel();
+activeTab = 'medical';
+modelChanged();
+answer(view('old.txt', 'read'));
+await stale;
+await settle();
+const ignored = modelShownFor === null && !$('model-documents').innerHTML.includes('old.txt');
+showTab('model');
+answer(view('new.txt', 'read'));
+await settle();
+const fresh = $('model-documents').innerHTML.includes('new.txt');
+console.log(JSON.stringify({ paused, resumed, ignored, fresh, requests: modelRequests }));
+""",
+    ])
+    completed = subprocess.run(["node", "--input-type=module", "-e", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+    assert result == {"paused": True, "resumed": True, "ignored": True, "fresh": True, "requests": 4}

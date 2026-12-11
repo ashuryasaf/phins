@@ -226,6 +226,7 @@
   var modelRequests = 0;
   var modelShownFor = null;
   var modelTimer = null;
+  var modelWatchPaused = false;
 
   if (!TOKEN) { window.location.href = '/login.html'; return; }
 
@@ -377,7 +378,7 @@
     $('doc-card').hidden = name !== 'medical';
     $('upload-title').textContent = UPLOAD_COPY[name][0];
     $('upload-kinds').textContent = UPLOAD_COPY[name][1];
-    if (name === 'model' && modelShownFor !== reportKey()) loadModel();
+    if (name === 'model' && (modelShownFor !== reportKey() || modelWatchPaused)) loadModel();
     if (name === 'medical') fitFrame();
   }
 
@@ -420,6 +421,7 @@
         notes.push('Lines ' + esc(part.from) + ' to ' + esc(part.to) + ' were not read: ' + esc(part.reason) + '.');
       });
       if (coverage.lines_cut) notes.push(esc(coverage.lines_cut) + ' long lines were sent in part.');
+      if (coverage.not_read) notes.push('Part of this file was not read: ' + esc(coverage.not_read) + '.');
       html += reading.facts.length
         ? '<div class="model-table-wrap"><table class="model-table"><thead><tr><th>Item (model\'s wording)</th><th>Value</th>' +
           '<th>Where it is written</th><th>Read with care</th><th>Status</th></tr></thead><tbody>' +
@@ -479,6 +481,7 @@
       return ['queued', 'reading'].indexOf(doc.state) !== -1 || ['queued', 'reading'].indexOf(doc.progress) !== -1;
     });
     if (waiting) watchModel(view.customer_id);
+    else modelWatchPaused = false;
   }
 
   function modelTarget(asked) { return isStaff() ? encodeURIComponent(asked) : 'me'; }
@@ -487,6 +490,7 @@
     if (!customerId && isStaff()) { setStatus('model-status', 'Choose a customer first.', 'error'); return Promise.resolve(); }
     if (!isStaff() && role !== 'customer') return Promise.resolve();
     var asked = reportKey(), request = ++modelRequests;
+    modelWatchPaused = false;
     clearTimeout(modelTimer);
     setStatus('model-status', 'Loading what was read…');
     return api('/api/vault/customer/' + modelTarget(asked) + '/model-reader').then(function (response) {
@@ -509,15 +513,22 @@
   // Waits for the readings in progress, then loads the stored result once.
   function watchModel(asked) {
     clearTimeout(modelTimer);
+    modelWatchPaused = false;
     modelTimer = setTimeout(function () {
-      if (activeTab !== 'model' || modelShownFor !== reportKey()) return;
+      if (modelShownFor !== reportKey()) return;
+      // Leaving the tab stops this check. Opening the tab again loads the reading and resumes it.
+      if (activeTab !== 'model') { modelWatchPaused = true; return; }
       api('/api/vault/customer/' + modelTarget(reportKey()) + '/model-reader/status').then(function (response) {
         return response.ok ? response.json() : null;
       }).then(function (body) {
         if (!body || modelShownFor !== reportKey()) return;
+        if (activeTab !== 'model') { modelWatchPaused = true; return; }
         var busy = (body.documents || []).some(function (doc) { return doc.state === 'queued' || doc.state === 'reading'; });
         if (busy) watchModel(asked); else loadModel();
-      }).catch(function () { watchModel(asked); });
+      }).catch(function () {
+        if (activeTab !== 'model') { modelWatchPaused = true; return; }
+        if (modelShownFor === reportKey()) watchModel(asked);
+      });
     }, 4000);
   }
 
@@ -546,6 +557,9 @@
   // A different customer, or new files: what the tab shows is no longer theirs or no longer whole.
   function modelChanged() {
     modelShownFor = null;
+    modelWatchPaused = false;
+    // An answer already on its way is for the documents from before this change, so it is not shown.
+    modelRequests += 1;
     clearTimeout(modelTimer);
     $('model-documents').innerHTML = '';
     $('model-tiles').innerHTML = '';
