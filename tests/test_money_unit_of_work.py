@@ -1159,3 +1159,41 @@ def test_an_undisturbed_refresh_is_kept(customers, monkeypatch):
     monkeypatch.setattr(customers, '_load_rows', counting)
     assert _name(customers) == 'Before'
     assert loads == []
+
+
+# --------------------------------------------------------------------------
+# An open that is interrupted
+# --------------------------------------------------------------------------
+class _Interrupt(BaseException):
+    """Stands in for KeyboardInterrupt / SystemExit arriving mid-open."""
+
+
+def test_an_open_that_is_interrupted_gives_the_chain_and_the_connection_back(db_mode, monkeypatch):
+    from sqlalchemy.engine import Connection
+
+    released = []
+    real_release = uow._release_connection
+
+    def release(connection, restore_isolation):
+        released.append(connection)
+        return real_release(connection, restore_isolation)
+
+    def interrupted(self, *args, **kwargs):
+        raise _Interrupt()
+
+    ran = []
+    with monkeypatch.context() as patch:
+        patch.setattr(uow, '_release_connection', release)
+        patch.setattr(Connection, 'begin', interrupted)
+        with pytest.raises(_Interrupt):
+            with money_uow(label='test'):
+                ran.append(True)
+    assert ran == []
+    assert len(released) == 1 and released[0].closed
+    assert current_unit() is None
+    assert CHAIN_LOCK.acquire(timeout=1)
+    CHAIN_LOCK.release()
+    # The next unit opens and stores as usual.
+    with money_uow(label='test'):
+        _put('uow-1', {'n': 1})
+    assert set(_artifacts()) == {'uow-1'}
