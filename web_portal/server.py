@@ -9537,6 +9537,11 @@ def _post_claim_payment_to_wallet(
             platform_ledger=platform_event_ledger,
         )
     except MoneyGateError as gate_exc:
+        # The gate stops new cash. A claim another process has already paid
+        # moves none: it is marked paid, as one this process paid would be.
+        already = _claim_posted_on_stored_books(claim_id, customer_id, amount, mark_paid)
+        if already is not None:
+            return already
         return {
             'success': False,
             'error': GATE_REFUSED_ERROR,
@@ -9560,6 +9565,38 @@ def _post_claim_payment_to_wallet(
         if failed is None:
             raise
         return failed
+
+
+def _claim_posted_on_stored_books(
+    claim_id: str,
+    customer_id: str,
+    amount: float,
+    mark_paid: Optional[Callable[[Dict[str, Any]], None]],
+) -> Optional[Dict[str, Any]]:
+    """The already-posted result when the stored books carry every leg.
+
+    ``None`` when a leg is missing or the books could not be read; the caller
+    then keeps its own refusal. Nothing is posted here.
+    """
+    from services.erp.unit_of_work import money_uow
+
+    try:
+        with money_uow(label='claim_payout.mark_paid') as unit_session:
+            if unit_session is None:
+                # No stored books to read: the process's own were just checked.
+                return None
+            legs = _posted_claim_legs(claim_id, customer_id)
+            if min(legs['sheet'], legs['wallet'], legs['ledger']) < amount:
+                return None
+            result = _claim_already_posted(claim_id, customer_id, amount)
+            if mark_paid is not None:
+                result['posted'] = _posted_claim_references(claim_id, customer_id)
+                mark_paid(result)
+            return result
+    except Exception as exc:
+        if _money_unit_failed(exc, claim_id=claim_id, customer_id=customer_id) is None:
+            raise
+        return None
 
 
 def _post_claim_legs(
