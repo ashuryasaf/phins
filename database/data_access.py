@@ -758,6 +758,20 @@ class DatabaseDict:
         unit.on_rollback(ended)
         unit.after_commit(stored)
 
+    def _refuse_cache_in_unit(self, operation: str) -> None:
+        """Inside a unit a read that failed is not answered from the cache.
+
+        Called while the read's error is being handled. The shared cache
+        holds stored rows only, never what the unit has written, so it could
+        show a row the unit deleted or miss one it created. The unit is
+        marked so that it does not commit, and the error is raised again.
+        """
+        if self._unit() is None:
+            return
+        from database.ambient import note_read_failure
+        note_read_failure(f'{self.repository_name} {operation} failed')
+        raise
+
     def _load_rows(self) -> Dict[str, Dict[str, Any]]:
         with DatabaseManager() as db:
             repo = self._get_repository(db)
@@ -947,6 +961,7 @@ class DatabaseDict:
         try:
             return self._execute_with_retry(_do_contains)
         except Exception:
+            self._refuse_cache_in_unit('contains')
             # On failure, fall back to cache if available
             if self._cache_valid:
                 return key in self._cache
@@ -962,6 +977,7 @@ class DatabaseDict:
         try:
             return self._execute_with_retry(_do_len)
         except Exception:
+            self._refuse_cache_in_unit('len')
             # On failure, fall back to cache if available
             if self._cache_valid:
                 return len(self._cache)
@@ -990,6 +1006,7 @@ class DatabaseDict:
         except KeyError:
             return default
         except (OperationalError, DatabaseError, DisconnectionError) as e:
+            self._refuse_cache_in_unit('get')
             logger.warning(f"Database error getting {self.repository_name}[{key}], returning default: {e}")
             # Try from cache if available
             if self._cache_valid and key in self._cache:

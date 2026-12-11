@@ -982,3 +982,103 @@ def test_write_listeners_hear_of_a_unit_write_when_it_is_stored(customers):
         assert heard == [('customers', 'set'), ('customers', 'set')]
     finally:
         data_access.remove_write_listener(listener)
+
+
+# --------------------------------------------------------------------------
+# A read that fails inside a unit
+# --------------------------------------------------------------------------
+def _database_down():
+    from sqlalchemy.exc import OperationalError
+    return OperationalError('SELECT 1', {}, Exception('database unreachable'))
+
+
+def _fail_session_reads(monkeypatch):
+    """Every primary-key read fails the way a lost connection fails it."""
+    from sqlalchemy.orm import Session
+
+    def failing(self, *args, **kwargs):
+        raise _database_down()
+
+    monkeypatch.setattr(Session, 'get', failing)
+
+
+def _fail_dict_reads(monkeypatch, store):
+    """The store cannot reach its repository at all."""
+    from database import data_access
+
+    def failing(db):
+        raise _database_down()
+
+    monkeypatch.setattr(store, '_get_repository', failing)
+    monkeypatch.setattr(data_access, 'RETRY_DELAY', 0)
+
+
+def test_outside_a_unit_a_failed_read_is_still_answered_from_the_cache(customers, monkeypatch):
+    assert _name(customers) == 'Before'
+    with monkeypatch.context() as patch:
+        _fail_dict_reads(patch, customers)
+        assert customers.get(CUSTOMER_ID)['name'] == 'Before'
+        assert CUSTOMER_ID in customers
+        assert len(customers) >= 1
+
+
+@pytest.mark.parametrize('read', [
+    lambda store: store.get(CUSTOMER_ID),
+    lambda store: CUSTOMER_ID in store,
+    lambda store: len(store),
+], ids=['get', 'contains', 'len'])
+def test_inside_a_unit_a_failed_read_is_not_answered_from_the_cache(customers, monkeypatch, read):
+    from sqlalchemy.exc import OperationalError
+
+    assert _name(customers) == 'Before'
+    with pytest.raises(OperationalError):
+        with money_uow(label='test'):
+            _put('uow-1', {'n': 1})
+            with monkeypatch.context() as patch:
+                _fail_dict_reads(patch, customers)
+                read(customers)
+    assert _artifacts() == {}
+
+
+def test_a_unit_that_caught_a_failed_read_does_not_commit(customers, monkeypatch):
+    """The caller swallowed the error; the unit still refuses to store its rows."""
+    assert _name(customers) == 'Before'
+    with pytest.raises(UnitOfWorkError) as raised:
+        with money_uow(label='test'):
+            _put('uow-1', {'n': 1})
+            with monkeypatch.context() as patch:
+                _fail_dict_reads(patch, customers)
+                try:
+                    customers.get(CUSTOMER_ID)
+                except Exception:
+                    pass
+            _put('uow-2', {'n': 2})
+    assert raised.value.reason == 'doomed'
+    assert _artifacts() == {}
+
+
+def test_a_read_the_repository_swallowed_stops_the_commit(customers, monkeypatch):
+    """A repository logs a failed read and answers None; the unit does not decide on that."""
+    with pytest.raises(UnitOfWorkError) as raised:
+        with money_uow(label='test'):
+            _put('uow-1', {'n': 1})
+            with monkeypatch.context() as patch:
+                _fail_session_reads(patch)
+                # "Not there" is what the repository answered for a row that is there.
+                assert customers.get(CUSTOMER_ID) is None
+                assert CUSTOMER_ID not in customers
+    assert raised.value.reason == 'doomed'
+    assert _artifacts() == {}
+    assert _name(customers) == 'Before'
+
+
+def test_a_read_the_repository_swallowed_outside_a_unit_changes_nothing(customers, monkeypatch):
+    from database.ambient import write_failure
+
+    with monkeypatch.context() as patch:
+        _fail_session_reads(patch)
+        assert customers.get(CUSTOMER_ID) is None
+    assert write_failure() is None
+    with money_uow(label='test'):
+        _put('uow-1', {'n': 1})
+    assert set(_artifacts()) == {'uow-1'}
