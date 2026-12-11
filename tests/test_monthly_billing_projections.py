@@ -783,8 +783,10 @@ class TestProjectionRouteEmptyState:
     @staticmethod
     def _session(portal, role, username, customer_id=None):
         token = f'phins_projection-{role}-{customer_id or "staff"}'
-        portal.SESSIONS[token] = {'username': username, 'role': role, 'customer_id': customer_id,
-                                  'expires': '2099-01-01T00:00:00'}
+        # Stamped as a login is, so the session holds after an earlier test's crisis drop.
+        portal.SESSIONS[token] = portal._stamp_session_payload(
+            {'username': username, 'role': role, 'customer_id': customer_id,
+             'expires': '2099-01-01T00:00:00'})
         if role == 'customer':
             portal.USERS[username] = {**portal.hash_password('does-not-matter'), 'role': 'customer',
                                       'name': 'Noa Empty', 'customer_id': customer_id}

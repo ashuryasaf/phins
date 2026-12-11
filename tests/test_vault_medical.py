@@ -659,8 +659,10 @@ def _keep_sessions() -> None:
 
 def _session(role: str, username: str, customer_id=None) -> dict:
     token = f"phins_vault-{role}-{customer_id or 'staff'}"
-    portal.SESSIONS[token] = {"username": username, "role": role, "customer_id": customer_id,
-                              "expires": "2099-01-01T00:00:00"}
+    # Stamped as a login is, so the session holds after an earlier test's crisis drop.
+    portal.SESSIONS[token] = portal._stamp_session_payload(
+        {"username": username, "role": role, "customer_id": customer_id,
+         "expires": "2099-01-01T00:00:00"})
     if role == "customer":
         portal.USERS[username] = {**portal.hash_password("does-not-matter"), "role": "customer",
                                   "name": "Daniel Levi", "customer_id": customer_id}
