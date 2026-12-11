@@ -33,7 +33,7 @@ from services.mga.book_store import (
     AGENT_ID, BOOK_LOCK, LOCK_ROW_ID, SealedBook, book_unit,
 )
 from services.platform_event_ledger_service import (
-    CHAIN_LOCK, LedgerPersistError, PlatformEventLedgerService,
+    CHAIN_LOCK, LedgerPersistError, PlatformEventLedgerService, compute_entry_hash,
 )
 
 BINDER = 'BINDER-UOW'
@@ -173,6 +173,31 @@ def _refuse_commit(monkeypatch, only_label=None):
         return real_commit(unit)
 
     monkeypatch.setattr(uow, '_commit', failing)
+
+
+def _peer(read):
+    """What another thread reads at this moment."""
+    seen = []
+    thread = threading.Thread(target=lambda: seen.append(read()))
+    thread.start()
+    thread.join(10)
+    assert seen, 'the peer did not finish reading'
+    return seen[0]
+
+
+def _refuse_commit_after_a_peer_reads(monkeypatch, label, read):
+    """Refuse the commit of ``label``; return what a peer read just before it."""
+    seen = []
+    real_commit = uow._commit
+
+    def failing(unit):
+        if unit.label == label:
+            seen.append(_peer(read))
+            unit.transaction = _FailingCommit(unit.transaction)
+        return real_commit(unit)
+
+    monkeypatch.setattr(uow, '_commit', failing)
+    return seen
 
 
 def _green_books():
@@ -405,6 +430,29 @@ def test_a_rolled_back_unit_leaves_no_event_in_memory_or_in_the_table(ledger):
     following = _event(ledger, 'UOW-EVT-3')
     assert following['sequence_no'] == first['sequence_no'] + 1
     assert following['previous_hash'] == first['entry_hash']
+
+
+def test_an_event_joins_the_shared_chain_only_when_the_unit_commits(ledger):
+    """A reader on another thread never sees an event that may be rolled back."""
+    base = _event(ledger, 'UOW-EVT-BASE')
+    with money_uow(label='test'):
+        first = _event(ledger, 'UOW-EVT-A')
+        assert _peer(lambda: sorted(ledger.transaction_ledger)) == ['UOW-EVT-BASE']
+        # The unit itself chains onto its own events and finds them again.
+        second = _event(ledger, 'UOW-EVT-B')
+        assert second['sequence_no'] == first['sequence_no'] + 1
+        assert second['previous_hash'] == first['entry_hash']
+        assert _event(ledger, 'UOW-EVT-A')['entry_hash'] == first['entry_hash']
+        assert _peer(lambda: sorted(ledger.transaction_ledger)) == ['UOW-EVT-BASE']
+    assert sorted(ledger.transaction_ledger) == ['UOW-EVT-A', 'UOW-EVT-B', 'UOW-EVT-BASE']
+    # The three links hold. The table may carry rows of earlier tests, so the
+    # links are checked one by one and not from sequence 1.
+    assert first['sequence_no'] == base['sequence_no'] + 1
+    assert first['previous_hash'] == base['entry_hash']
+    assert compute_entry_hash(first, base['entry_hash']) == first['entry_hash']
+    assert compute_entry_hash(second, first['entry_hash']) == second['entry_hash']
+    stored = _ledger_rows()
+    assert 'UOW-EVT-A' in stored and 'UOW-EVT-B' in stored
 
 
 def test_inside_a_unit_an_event_that_cannot_be_stored_is_refused(db_mode):
@@ -657,6 +705,50 @@ def test_a_settle_whose_ledger_seal_cannot_be_stored_changes_no_book(ledger, mon
     assert rem.get_remittance_run(run_id)['status'] == rem.STATUS_PAYABLE
 
 
+def test_a_settle_that_is_not_stored_was_never_readable_as_settled(ledger, monkeypatch):
+    """A list or a get must not copy a settle seal the unit then rolls back."""
+    built = _build('2033-08')
+    run_id = built['run']['id']
+
+    def settle_seals():
+        return [
+            entry['id'] for entry in rem._iter_platform_ledger_entries(ledger)
+            if entry.get('event_type') == rem.EVENT_SETTLED
+        ]
+
+    seen = _refuse_commit_after_a_peer_reads(monkeypatch, 'remittance.settle', settle_seals)
+    with pytest.raises(UnitOfWorkError):
+        rem.settle_remittance_run(
+            run_id, actor='accountant', role='accountant', books=_green_books())
+    assert seen == [[]]
+    assert settle_seals() == []
+    assert rem.get_remittance_run(run_id)['status'] == rem.STATUS_PAYABLE
+    assert SealedBook('remittance_run')[run_id]['status'] == rem.STATUS_PAYABLE
+
+
+def test_a_store_that_cannot_read_the_settled_runs_stores_nothing(ledger, monkeypatch):
+    """The scan may restore a run before it fails; that write goes with the unit."""
+    policies, cash, claims = _inputs('2033-09')
+    sealed = brd.build_bordereau(
+        binder_id=BINDER, period_id='2033-09', policies=policies,
+        ledger_transactions=cash, claims=claims, actor='accountant', store=False)
+    books_before = _book_rows()
+
+    def restores_then_fails(**_kwargs):
+        rem._RUNS['RUN-RESTORED-BY-THE-SCAN'] = {
+            'id': 'RUN-RESTORED-BY-THE-SCAN', 'status': rem.STATUS_SETTLED,
+            'binder_id': BINDER, 'period_id': '2033-09',
+        }
+        raise RuntimeError('settled runs not listed')
+
+    monkeypatch.setattr(rem, 'list_remittance_runs', restores_then_fails)
+    result = brd.store_bordereau(dict(sealed))
+    assert result['ae5_ok'] is False
+    assert result['ae5'] == {'ok': False, 'reason': 'settled_runs_unreadable'}
+    assert _book_rows() == books_before
+    assert _lease_free()
+
+
 def test_a_break_glass_record_is_kept_when_the_settle_is_not(ledger, monkeypatch):
     monkeypatch.setenv('PHINS_MONEY_GATE', '1')
     monkeypatch.setenv('PHINS_BOOKS_TIED_REQUIRE', '0')
@@ -793,3 +885,100 @@ def test_a_certificate_whose_row_cannot_be_written_is_not_issued(db_mode):
     assert refused['issued'] is False
     assert refused['reason'] == books_tied.CERT_NOT_DURABLE
     assert service.transaction_ledger == {}
+
+
+def test_a_certificate_cannot_be_read_before_it_is_stored(ledger, monkeypatch):
+    """A payout on another thread must not count a certificate still in its unit."""
+    day = '2034-04-07'
+    seen = _refuse_commit_after_a_peer_reads(
+        monkeypatch, 'books_tied.issue',
+        lambda: books_tied.find_certificate(ledger, day=day))
+    refused = books_tied.issue_certificate(ledger, verdict=_green_verdict(), day=day)
+    assert refused['issued'] is False
+    assert seen == [None]
+    assert books_tied.find_certificate(ledger, day=day) is None
+
+
+def test_a_hard_close_cannot_be_read_before_it_is_stored(ledger, periods, monkeypatch):
+    assert pc.soft_close('2034-05', actor='accountant')['ok'] is True
+
+    def hard_seals():
+        return [
+            entry['id'] for entry in pc._iter_platform_ledger_entries(ledger)
+            if entry.get('event_type') == pc.EVENT_HARD
+        ]
+
+    seen = _refuse_commit_after_a_peer_reads(monkeypatch, pc.EVENT_HARD, hard_seals)
+    refused = pc.hard_close('2034-05', actor='accountant')
+    assert refused['ok'] is False
+    assert seen == [[]]
+    assert pc.get_period('2034-05')['status'] == pc.STATUS_SOFT
+
+
+# --------------------------------------------------------------------------
+# DatabaseDict stores inside a unit
+# --------------------------------------------------------------------------
+CUSTOMER_ID = 'CUST-UOW-DICT-1'
+
+
+@pytest.fixture
+def customers(db_mode):
+    from database.data_access import DatabaseDict
+    store = DatabaseDict('customers')
+    store[CUSTOMER_ID] = {
+        'id': CUSTOMER_ID, 'name': 'Before', 'email': 'uow-dict-1@example.com'}
+    yield store
+    store.pop(CUSTOMER_ID, None)
+
+
+def _name(store):
+    """The name as a bulk read gives it (``values()`` reads the cached rows)."""
+    return {row['id']: row['name'] for row in store.values()}.get(CUSTOMER_ID)
+
+
+def test_a_committed_write_is_read_even_when_a_peer_cached_the_rows_meanwhile(customers):
+    assert _name(customers) == 'Before'
+    with money_uow(label='test'):
+        customers[CUSTOMER_ID] = {'name': 'After'}
+        # The peer reads the stored rows, and that read fills the shared cache.
+        assert _peer(lambda: _name(customers)) == 'Before'
+    assert _name(customers) == 'After'
+    assert _peer(lambda: _name(customers)) == 'After'
+
+
+def test_a_unit_reads_its_own_rows_and_no_other_thread_does(customers):
+    assert _name(customers) == 'Before'
+    with pytest.raises(RuntimeError, match='boom'):
+        with money_uow(label='test'):
+            customers[CUSTOMER_ID] = {'name': 'Never stored'}
+            assert _name(customers) == 'Never stored'
+            assert _peer(lambda: _name(customers)) == 'Before'
+            raise RuntimeError('boom')
+    assert _name(customers) == 'Before'
+    assert _peer(lambda: _name(customers)) == 'Before'
+
+
+def test_write_listeners_hear_of_a_unit_write_when_it_is_stored(customers):
+    from database import data_access
+
+    heard = []
+
+    def listener(repository_name, operation):
+        heard.append((repository_name, operation))
+
+    data_access.add_write_listener(listener)
+    try:
+        with money_uow(label='test'):
+            customers[CUSTOMER_ID] = {'name': 'After'}
+            customers[CUSTOMER_ID] = {'name': 'After again'}
+            assert heard == []
+        assert heard == [('customers', 'set')]
+        with pytest.raises(RuntimeError, match='boom'):
+            with money_uow(label='test'):
+                customers[CUSTOMER_ID] = {'name': 'Never stored'}
+                raise RuntimeError('boom')
+        assert heard == [('customers', 'set')]
+        customers[CUSTOMER_ID] = {'name': 'Outside a unit'}
+        assert heard == [('customers', 'set'), ('customers', 'set')]
+    finally:
+        data_access.remove_write_listener(listener)
