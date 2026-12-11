@@ -36915,12 +36915,13 @@ For claims or questions, please contact:
                     projection_months=projection_months
                 )
                 
-                # A signed-in caller reading a customer on record who has no policy
-                # gets an empty schedule (200). 404 stays for a customer or a named
-                # policy that is not there, and for a caller with no session, who
-                # must not learn from this route whether a customer is on record.
-                if not projections and (not session or policy_id or not billing_projection_service.resolve_customer_id(
-                        requested_customer_id, customer_email)):
+                # A customer who has no policy yet reads their own schedule as an
+                # empty one (200). Every other empty answer stays 404, so no other
+                # caller learns from this route whether a customer is on record.
+                own_empty_schedule = bool(
+                    role == 'customer' and session_customer_id and not policy_id
+                    and billing_projection_service.resolve_customer_id(session_customer_id) == session_customer_id)
+                if not projections and not own_empty_schedule:
                     self._set_json_headers(404)
                     self.wfile.write(json.dumps({
                         'error': 'No projections found for customer',
@@ -68606,8 +68607,12 @@ For claims or questions, please contact:
                     include_all_policies=include_all_policies
                 )
                 
-                if not projections and (not session or policy_id or not billing_projection_service.resolve_customer_id(
-                        requested_customer_id, customer_email)):
+                # Same rule as the GET: only a customer reading their own schedule
+                # gets an empty one; every other empty answer stays 404.
+                own_empty_schedule = bool(
+                    role == 'customer' and session_customer_id and not policy_id
+                    and billing_projection_service.resolve_customer_id(session_customer_id) == session_customer_id)
+                if not projections and not own_empty_schedule:
                     self._set_json_headers(404)
                     self.wfile.write(json.dumps({
                         'error': 'No projections found for customer',

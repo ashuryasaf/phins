@@ -843,9 +843,25 @@ class TestProjectionRouteEmptyState:
         policy = requests.get(self.URL, headers=admin,
                               params={'customer_id': 'CUST-PROJ-EMPTY', 'policy_id': 'POL-PROJ-NOPE'})
         assert policy.status_code == 404 and 'error' in policy.json()
-        on_record = requests.get(self.URL, headers=admin, params={'customer_id': 'CUST-PROJ-EMPTY'})
-        assert on_record.status_code == 200 and on_record.json()['projections'] == []
         assert requests.get(self.URL, headers=admin).status_code == 400
+
+        customer = self._session(portal, 'customer', 'noa.empty@example.com', 'CUST-PROJ-EMPTY')
+        own_policy = requests.get(self.URL, headers=customer, params={'policy_id': 'POL-PROJ-NOPE'})
+        assert own_policy.status_code == 404 and 'error' in own_policy.json()
+
+    @pytest.mark.parametrize('role', ['admin', 'accountant', 'agent', 'supplier'])
+    def test_only_the_customer_can_tell_their_empty_schedule_from_an_unknown_customer(self, portal, role):
+        """Another signed-in role gets the same 404 for a customer on record with no policy and for nobody."""
+        import requests
+        headers = self._session(portal, role, f'projection-{role}')
+        for method, by in (('get', 'params'), ('post', 'json')):
+            call = getattr(requests, method)
+            on_record = call(self.URL, headers=headers, **{by: {'customer_id': 'CUST-PROJ-EMPTY'}})
+            unknown = call(self.URL, headers=headers, **{by: {'customer_id': 'CUST-PROJ-NOBODY'}})
+            assert on_record.status_code == unknown.status_code == 404, (method, on_record.text)
+            assert set(on_record.json()) == set(unknown.json())
+            by_email = call(self.URL, headers=headers, **{by: {'customer_email': 'noa.empty@example.com'}})
+            assert by_email.status_code == 404, (method, by_email.text)
 
     def test_a_caller_with_no_session_cannot_tell_a_customer_on_record_from_an_unknown_one(self, portal):
         import requests
