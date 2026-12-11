@@ -243,8 +243,9 @@ class TestBaseRepositoryNullGuard:
         mock_session = MagicMock()
         mock_model = MagicMock()
         repo = BaseRepository(mock_model, mock_session)
-        repo.get_by_id('some-id')
-        mock_session.query.assert_called_once_with(mock_model)
+        result = repo.get_by_id('some-id')
+        mock_session.get.assert_called_once_with(mock_model, 'some-id')
+        assert result is mock_session.get.return_value
 
 
 # ---------------------------------------------------------------------------
