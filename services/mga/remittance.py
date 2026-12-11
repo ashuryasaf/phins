@@ -16,7 +16,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional
 
 from services.mga import bordereaux as brd
-from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook
+from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook, book_unit
 
 logger = logging.getLogger(__name__)
 
@@ -473,7 +473,8 @@ def create_remittance_run(
     )
     if prior_settled is not None:
         return {'ok': True, 'already_settled': True, 'run': prior_settled}
-    with _LOCK:
+    # The ledger row, the trust movement and the run are stored together.
+    with book_unit('remittance.create'):
         existing = _RUNS.get(run_id)
         if existing is not None:
             if existing.get('status') == STATUS_SETTLED:
@@ -697,7 +698,10 @@ def settle_remittance_run(
             },
         ) from gate_exc
 
-    with _LOCK:
+    # The unit opens after the Money Gate: a break-glass event it appended is
+    # kept even when the settle is not. The trust release, the cession, the
+    # ledger seal and the settled run are stored together or not at all.
+    with book_unit('remittance.settle'):
         run = _RUNS.get(str(run_id or '').strip())
         if run is None:
             raise RemittanceError('remittance_not_found')
@@ -777,7 +781,9 @@ def build_and_create(
             'bordereau': board,
             'run': settled,
         }
-    bordereau = brd.build_bordereau(
+    # The figures are worked out first; the transaction covers only the
+    # writes, so the new seal and the run that points at it land together.
+    sealed = brd.build_bordereau(
         binder_id=binder_id,
         period_id=period_id,
         policies=policies,
@@ -785,8 +791,11 @@ def build_and_create(
         claims=claims,
         billing=billing,
         actor=actor,
+        store=False,
     )
-    created = create_remittance_run(bordereau=bordereau, actor=actor)
+    with book_unit('remittance.build'):
+        bordereau = brd.store_bordereau(sealed)
+        created = create_remittance_run(bordereau=bordereau, actor=actor)
     return {
         'ok': True,
         'bordereau': bordereau,
