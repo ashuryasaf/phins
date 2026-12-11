@@ -874,7 +874,8 @@ def test_the_page_says_a_checksum_matches_only_when_it_compared_it():
 
 
 _PAGE_STATE = """
-    var customerId = 'CUST-A', uploading = false, lateFiles = [], staff = true, reportRequests = 0;
+    var customerId = 'CUST-A', uploading = false, lateFiles = [], staff = true, reportRequests = 0,
+        reportShown = { key: null, request: 0 };
     const elements = {}, statuses = {}, rendered = [], renderedDocuments = [], posts = [], reportCalls = [], waiting = [];
     function $(id) { return elements[id] || (elements[id] = { disabled: false, value: '' }); }
     function isStaff() { return staff; }
@@ -1003,6 +1004,48 @@ def test_an_earlier_report_request_that_answers_late_does_not_replace_the_newer_
     assert result["unchanged"] is True and result["kind"] == "ok"
     # The caller still gets its own answer, so an upload can be compared with the report it asked for.
     assert result["earlyReport"] == ([] if late_status == 200 else None)
+
+
+@pytest.mark.parametrize("failure_first", [True, False])
+def test_a_report_newer_than_the_one_on_the_page_is_shown_even_when_a_later_request_fails(failure_first):
+    result = _run_page_script(_PAGE_STATE + """
+        staff = false;
+        const report = (documents) => ({ report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents } });
+        const first = loadReport();
+        (await next()).resolve(answer(200, report([])));
+        await first;
+        const second = loadReport(), secondRequest = await next();
+        const third = loadReport(), thirdRequest = await next();
+        const succeed = () => secondRequest.resolve(answer(200, report([{ document_id: 'DOC-new' }])));
+        const fail = () => thirdRequest.resolve(answer(500, { error: 'later failure' }));
+        if (FAILURE_FIRST) { fail(); await third; succeed(); await second; }
+        else { succeed(); await second; fail(); await third; }
+        console.log(JSON.stringify({ renderedDocuments, status: statuses['report-status'] }));
+    """.replace("FAILURE_FIRST", "true" if failure_first else "false"), functions=("reportKey", "loadReport"))
+
+    assert result["renderedDocuments"] == [[], ["DOC-new"]]
+    # The line under the report is about whichever answer came last.
+    assert result["status"]["kind"] == ("ok" if failure_first else "error")
+
+
+def test_a_report_for_the_customer_staff_went_back_to_is_shown_after_another_customers_report():
+    result = _run_page_script(_PAGE_STATE + """
+        const report = (id) => ({ report: { customer_id: id, generated_at: '2026-12-11T09:00:00Z', documents: [] } });
+        const firstA = loadReport(), requestA = await next();
+        customerId = 'CUST-B';
+        const forB = loadReport();
+        (await next()).resolve(answer(200, report('CUST-B')));
+        await forB;
+        customerId = 'CUST-A';
+        const secondA = loadReport(), failing = await next();
+        requestA.resolve(answer(200, report('CUST-A')));
+        await firstA;
+        failing.resolve(answer(500, { error: 'later failure' }));
+        await secondA;
+        console.log(JSON.stringify({ rendered }));
+    """, functions=("reportKey", "loadReport"))
+
+    assert result["rendered"] == ["CUST-B", "CUST-A"]
 
 
 def test_the_address_the_page_was_opened_with_does_not_replace_a_customer_staff_chose_meanwhile():
