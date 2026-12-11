@@ -2,7 +2,7 @@
 
 Routes under ``/api/admin/cashflow/{remittance,trust,premium-tax}`` and
 related MGA reads. Handlers stay thin: session + role check, then call
-``services.mga.*``. Money writes go through ``money_uow``.
+``services.mga.*``, which open their own unit of work (``book_unit``).
 """
 
 from __future__ import annotations
@@ -61,6 +61,10 @@ def _book_refusal(exc: Exception) -> Result:
     if isinstance(exc, BookIntegrityError):
         return 409, exc.as_response()
     if isinstance(exc, (BookUnavailableError, BookBusyError)):
+        return 503, exc.as_response()
+    from services.erp.unit_of_work import UnitOfWorkError
+    if isinstance(exc, UnitOfWorkError):
+        # The transaction was not stored, so nothing the request wrote is.
         return 503, exc.as_response()
     return None
 
@@ -180,7 +184,6 @@ def dispatch_post(
     if denied:
         return denied
 
-    from services.erp.unit_of_work import money_uow
     from services.mga import remittance as rem
     from services.mga import bordereaux as brd
     from services.mga.remittance import RemittanceError
@@ -193,31 +196,30 @@ def dispatch_post(
         period_id = datetime.now(timezone.utc).strftime('%Y-%m')
 
     try:
-        with money_uow(label='remittance'):
-            if action in ('settle', 'settle_run'):
-                run_id = str((body or {}).get('run_id') or '').strip()
-                if not run_id:
-                    return 400, {'error': 'run_id required'}
-                result = rem.settle_remittance_run(
-                    run_id,
-                    actor=_actor(session),
-                    role=_role(session),
-                    break_glass=bool((body or {}).get('break_glass')),
-                    break_glass_reason=str((body or {}).get('break_glass_reason') or ''),
-                )
-            else:
-                result = bordereaux_job.run_once(
-                    binder_id=binder_id,
-                    period_id=period_id,
-                    create_remittance=True,
-                    actor=_actor(session),
-                )
-            status = {
-                'binder_id': binder_id,
-                'period_id': period_id,
-                'bordereaux': brd.list_bordereaux(binder_id=binder_id, period_id=period_id),
-                'runs': rem.list_remittance_runs(binder_id=binder_id, period_id=period_id),
-            }
+        if action in ('settle', 'settle_run'):
+            run_id = str((body or {}).get('run_id') or '').strip()
+            if not run_id:
+                return 400, {'error': 'run_id required'}
+            result = rem.settle_remittance_run(
+                run_id,
+                actor=_actor(session),
+                role=_role(session),
+                break_glass=bool((body or {}).get('break_glass')),
+                break_glass_reason=str((body or {}).get('break_glass_reason') or ''),
+            )
+        else:
+            result = bordereaux_job.run_once(
+                binder_id=binder_id,
+                period_id=period_id,
+                create_remittance=True,
+                actor=_actor(session),
+            )
+        status = {
+            'binder_id': binder_id,
+            'period_id': period_id,
+            'bordereaux': brd.list_bordereaux(binder_id=binder_id, period_id=period_id),
+            'runs': rem.list_remittance_runs(binder_id=binder_id, period_id=period_id),
+        }
         if not result.get('ok'):
             return 409, {
                 'error': result.get('reason') or 'remittance_refused',

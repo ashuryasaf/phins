@@ -16,7 +16,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
-from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook
+from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook, book_unit
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +200,7 @@ def build_bordereau(
     commissions: Optional[Sequence[Mapping[str, Any]]] = None,
     currency: str = 'USD',
     actor: str = 'bordereaux',
+    store: bool = True,
 ) -> Dict[str, Any]:
     """Build and seal a binder/period bordereau (AE5).
 
@@ -207,6 +208,9 @@ def build_bordereau(
     policies in the period, split via kernel pins. Claims lines come from
     paid/closed claim records (or ledger claim cash when present). Commission
     lines are optional inbound rows already scoped to the binder.
+
+    ``store=False`` returns the sealed pack without writing it, for a caller
+    that stores it with ``store_bordereau`` inside its own unit of work.
     """
     from services.financial_unification_service import (
         CLAIM_CASH_TYPES,
@@ -389,7 +393,22 @@ def build_bordereau(
     check = verify_bordereau(sealed)
     sealed['ae5_ok'] = bool(check.get('ok'))
     sealed['ae5'] = check
-    with _LOCK:
+    if not store:
+        return sealed
+    return store_bordereau(sealed)
+
+
+def store_bordereau(sealed: Dict[str, Any]) -> Dict[str, Any]:
+    """Put a sealed pack in the book in place of the period's unpaid seals.
+
+    The earlier seals are dropped and the new one written in one transaction,
+    so a payable run is never left pointing at a seal that is gone. Returns
+    the bordereau now standing for the period, which is the remitted one when
+    the period is already settled.
+    """
+    binder = str(sealed.get('binder_id') or DEFAULT_BINDER_ID)
+    period_id = str(sealed.get('period_id') or '')
+    with book_unit('bordereau.store'):
         # Never replace a bordereau that a settled remittance still points at —
         # later cash must not look remitted under a new seal (Bugbot high).
         protected_ids: set = set()
@@ -468,6 +487,7 @@ def list_bordereaux(
 
 __all__ = [
     'DEFAULT_BINDER_ID',
+    'store_bordereau',
     'SCHEMA',
     'binder_of',
     'build_bordereau',

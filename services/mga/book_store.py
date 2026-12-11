@@ -124,6 +124,11 @@ def _db_manager():
     return DatabaseManager()
 
 
+def _current_unit() -> Any:
+    from database.ambient import ambient_unit
+    return ambient_unit()
+
+
 def _test_mode() -> bool:
     return os.environ.get('PHINS_TEST_MODE', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
@@ -153,6 +158,8 @@ class BookLock:
         self.row_id = row_id
         self._clock = clock
         self._process = threading.RLock()
+        self._mine = threading.local()
+        self._unit: Any = None
         self._depth = 0
         self._token: Optional[str] = None
         self._held: Optional[str] = None
@@ -163,6 +170,7 @@ class BookLock:
 
     # -- in-process ------------------------------------------------------------
     def __enter__(self) -> 'BookLock':
+        self._refuse_inside_unit()
         self._process.acquire()
         try:
             # The lease is taken before the section reads anything, so what it
@@ -173,7 +181,24 @@ class BookLock:
             self._process.release()
             raise
         self._depth += 1
+        self._mine.entries = self._entries() + 1
         return self
+
+    def _entries(self) -> int:
+        """How many times this thread is inside the lock or a reading section."""
+        return getattr(self._mine, 'entries', 0)
+
+    def _refuse_inside_unit(self) -> None:
+        """The lock comes before the unit of work, never inside it.
+
+        A unit holds the platform-ledger chain. A thread that holds this lock
+        and is appending a ledger event waits for the chain, so a unit that
+        waited for this lock would wait for ever.
+        """
+        if self._entries() == 0 and _current_unit() is not None:
+            raise RuntimeError(
+                'BookLock entered inside a money unit of work; take the lock first '
+                '(services.mga.book_store.book_unit)')
 
     def _durable(self) -> bool:
         try:
@@ -187,6 +212,7 @@ class BookLock:
                 self._release()
         finally:
             self._depth -= 1
+            self._mine.entries = self._entries() - 1
             if self._depth == 0:
                 self._broken = False
             self._process.release()
@@ -194,8 +220,36 @@ class BookLock:
     @property
     @contextmanager
     def reading(self):
+        self._refuse_inside_unit()
         with self._process:
-            yield self
+            self._mine.entries = self._entries() + 1
+            try:
+                yield self
+            finally:
+                self._mine.entries = self._entries() - 1
+
+    def _enlist(self) -> None:
+        """Remember the lease as it is stored before a unit of work changes it.
+
+        Inside a unit the lease row is renewed in the unit's transaction. If
+        the unit rolls back, the row is what it was before, so this lock goes
+        back to that too and can still release or renew the lease.
+        """
+        unit = _current_unit()
+        if unit is None or unit is self._unit:
+            return
+        before = (self._token, self._held, self._renewed_at)
+        self._unit = unit
+
+        def restore() -> None:
+            self._token, self._held, self._renewed_at = before
+            self._unit = None
+
+        def settled() -> None:
+            self._unit = None
+
+        unit.on_rollback(restore)
+        unit.after_commit(settled)
 
     @property
     def leased(self) -> bool:
@@ -242,6 +296,7 @@ class BookLock:
         self._acquire_within(lock_wait_seconds())
 
     def _acquire_within(self, wait: float) -> None:
+        self._enlist()
         token = uuid.uuid4().hex
         deadline = time.monotonic() + wait
         while True:
@@ -294,6 +349,7 @@ class BookLock:
             raise RuntimeError('BookLock.guard() needs the lock held')
         if self._broken:
             raise self.lost()
+        self._enlist()
         if self._token is None:
             self._acquire()
         renewed = self._payload(self._token, self._clock() + lock_ttl_seconds())
@@ -327,6 +383,7 @@ class BookLock:
             raise RuntimeError('BookLock.confirm() needs the lock held')
         if self._broken:
             raise self.lost()
+        self._enlist()
         if self._token is None:
             if self._durable():
                 self._acquire()
@@ -351,6 +408,19 @@ class BookLock:
 
 
 BOOK_LOCK = BookLock()
+
+
+@contextmanager
+def book_unit(label: str, lock: Optional[BookLock] = None):
+    """Change the books in one transaction: the lock first, then the unit.
+
+    Every book row and platform-ledger row written inside is stored together
+    or not at all. With the database off it is the lock alone.
+    """
+    from services.erp.unit_of_work import money_uow
+    with (lock or BOOK_LOCK):
+        with money_uow(label=label) as session:
+            yield session
 
 
 class SealedBook(MutableMapping):
