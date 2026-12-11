@@ -86,6 +86,8 @@ def run_once(
         billing=billing,
         actor=actor,
     )
+    if bordereau.get('ae5_ok') is False:
+        return {'ok': False, 'reason': 'bordereau_not_stored', 'bordereau': bordereau, 'run': None}
     return {'ok': True, 'bordereau': bordereau, 'run': None}
 
 

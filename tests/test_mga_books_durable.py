@@ -612,6 +612,47 @@ def test_a_rebuild_deletes_nothing_when_the_settled_lookup_fails(db_mode, monkey
     assert _rows() == before
 
 
+def _settled_lookup_fails_inside_the_build(monkeypatch):
+    """The first lookup (is the period settled?) answers; the build's does not."""
+    real = rem.list_remittance_runs
+    calls = []
+
+    def lookup(**kwargs):
+        calls.append(kwargs)
+        if len(calls) > 1:
+            raise RuntimeError('ledger offline')
+        return real(**kwargs)
+
+    monkeypatch.setattr(rem, 'list_remittance_runs', lookup)
+
+
+def test_no_run_is_opened_on_a_bordereau_the_build_did_not_store(db_mode, monkeypatch):
+    _settled_lookup_fails_inside_the_build(monkeypatch)
+    with pytest.raises(rem.RemittanceError) as raised:
+        _build(period_id='2031-11')
+    assert raised.value.as_response() == {
+        'error': 'bordereau_not_stored',
+        'ae5': {'ok': False, 'reason': 'settled_runs_unreadable'},
+    }
+    assert _rows() == {}
+
+
+def test_the_job_does_not_report_an_unstored_bordereau_as_built(db_mode, monkeypatch):
+    from services.jobs import bordereaux_job
+
+    def unreadable(**_kwargs):
+        raise RuntimeError('ledger offline')
+
+    monkeypatch.setattr(rem, 'list_remittance_runs', unreadable)
+    policies, ledger, claims = _inputs('2031-12')
+    result = bordereaux_job.run_once(
+        binder_id=BINDER, period_id='2031-12', create_remittance=False,
+        policies=policies, ledger_transactions=ledger, claims=claims, billing={})
+    assert result['ok'] is False and result['reason'] == 'bordereau_not_stored'
+    assert result['run'] is None
+    assert _rows() == {}
+
+
 def test_a_book_refusal_on_settle_is_answered_as_one(db_mode):
     from web_portal import api_mga
 
@@ -744,6 +785,44 @@ def test_a_reader_is_not_held_up_while_a_writer_waits_for_the_lease(db_mode, mon
     assert waited < 1.5
     assert outcome == {'wrote': True}
     assert mine_book['R-2'] == {'id': 'R-2'}
+
+
+def test_a_create_that_lost_its_lease_writes_no_ledger_event(db_mode, monkeypatch):
+    policies, ledger, claims = _inputs('2032-02')
+    bordereau = brd.build_bordereau(
+        binder_id=BINDER, period_id='2032-02', policies=policies,
+        ledger_transactions=ledger, claims=claims, actor='accountant')
+    stored = _rows()
+    mirrored = []
+    real_mirror = rem._mirror
+
+    def mirror(event_type, run, **kwargs):
+        mirrored.append(event_type)
+        return real_mirror(event_type, run, **kwargs)
+
+    from contextlib import contextmanager
+    from services.erp import unit_of_work as uow
+
+    late = BookLock(enabled=lambda: True,
+                    clock=lambda: time.time() + book_store.lock_ttl_seconds() + 5)
+    real_unit = uow.money_uow
+
+    @contextmanager
+    def unit_after_the_lease_went(**kwargs):
+        # Another instance takes the lease once this create holds the lock
+        # and before its transaction opens.
+        with late:
+            pass
+        with real_unit(**kwargs) as session:
+            yield session
+
+    monkeypatch.setattr(rem, '_mirror', mirror)
+    monkeypatch.setattr(uow, 'money_uow', unit_after_the_lease_went)
+    with pytest.raises(BookBusyError) as raised:
+        rem.create_remittance_run(bordereau=bordereau, actor='accountant')
+    assert raised.value.reason == 'lease_lost'
+    assert mirrored == []
+    assert _rows() == stored
 
 
 def test_reading_takes_no_lease(db_mode):

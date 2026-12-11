@@ -566,6 +566,7 @@ def create_remittance_run(
             'claims_paid': bordereau.get('claims_paid'),
             'streams': bordereau.get('streams') or {},
         }
+        _LOCK.confirm()
         mirrored = _mirror(EVENT_CREATED, run)
         if not mirrored.get('ok'):
             raise RemittanceError(
@@ -795,6 +796,9 @@ def build_and_create(
     )
     with book_unit('remittance.build'):
         bordereau = brd.store_bordereau(sealed)
+        if bordereau.get('ae5_ok') is False:
+            # The seal was not stored; a run must not point at it.
+            raise RemittanceError('bordereau_not_stored', detail={'ae5': bordereau.get('ae5')})
         created = create_remittance_run(bordereau=bordereau, actor=actor)
     return {
         'ok': True,
