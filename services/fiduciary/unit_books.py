@@ -181,10 +181,10 @@ def three_way(target: Any, loaded: Any, final: Any, path: str = '') -> Any:
         if _same(target, loaded):
             return final
         raise MergeConflict(path, 'list_shortened')
-    if _same(target, loaded) or _same(target, final):
+    if _same(target, loaded):
         return final
-    if loaded is _ABSENT:
-        raise MergeConflict(path, 'set_on_both_sides')
+    # A number is a counter: two writers that each moved it by the same
+    # amount leave it equal on both sides, and that is two movements.
     if _is_number(target) and _is_number(loaded) and _is_number(final):
         if isinstance(target, int) and isinstance(loaded, int) and isinstance(final, int):
             merged_number: Any = target + (final - loaded)
@@ -193,6 +193,10 @@ def three_way(target: Any, loaded: Any, final: Any, path: str = '') -> Any:
         if merged_number < 0 <= target and final >= 0:
             raise MergeConflict(path, 'below_zero')
         return merged_number
+    if _same(target, final):
+        return final
+    if loaded is _ABSENT:
+        raise MergeConflict(path, 'set_on_both_sides')
     raise MergeConflict(path)
 
 

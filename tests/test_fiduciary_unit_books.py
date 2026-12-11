@@ -205,6 +205,28 @@ def test_a_field_both_sides_set_the_same_is_accepted():
     assert three_way({'status': 'paid'}, {'status': 'held'}, {'status': 'paid'}) == {'status': 'paid'}
 
 
+def test_two_movements_of_the_same_size_are_both_counted():
+    """Equal on both sides is two movements of a counter, not one."""
+    loaded = {'claims_reserve': 1000.0, 'count': 3, 'transactions': []}
+    target = {'claims_reserve': 900.0, 'count': 4, 'transactions': [{'id': 'PEER'}]}
+    final = {'claims_reserve': 900.0, 'count': 4, 'transactions': [{'id': 'MINE'}]}
+
+    merged = three_way(target, loaded, final)
+
+    assert merged == {
+        'claims_reserve': 800.0,
+        'count': 5,
+        'transactions': [{'id': 'PEER'}, {'id': 'MINE'}],
+    }
+    assert isinstance(merged['count'], int)
+
+
+def test_two_debits_of_the_same_size_that_empty_a_balance_twice_are_a_conflict():
+    with pytest.raises(MergeConflict) as refused:
+        three_way({'balance': 0.0}, {'balance': 100.0}, {'balance': 0.0})
+    assert refused.value.why == 'below_zero'
+
+
 def test_a_merge_that_takes_a_balance_below_zero_is_a_conflict():
     with pytest.raises(MergeConflict) as refused:
         three_way({'balance': 50.0}, {'balance': 100.0}, {'balance': 0.0})
@@ -471,6 +493,47 @@ def test_the_sheet_another_process_moved_is_what_the_unit_reads(sheet):
     assert _stored('balance_sheet', BALANCE_SHEET_ID)['claims_reserve'] == 700.0
     assert dict.__getitem__(sheet, 'claims_reserve') == 700.0
     assert [tx['tx_id'] for tx in dict.__getitem__(sheet, 'transactions')] == ['PEER']
+
+
+def test_a_peers_payout_of_the_same_amount_is_not_taken_for_the_units_own(sheet):
+    """The row moved by the same amount after the unit read it: both payouts leave the reserve."""
+    _seal('balance_sheet', BALANCE_SHEET_ID, dict(sheet))
+    peer = copy.deepcopy(dict(sheet))
+    peer['claims_reserve'] = 900.0
+    peer['total_expenses'] = 100.0
+    peer['expense_breakdown']['claims_paid'] = 100.0
+    peer['transactions'].append({'tx_id': 'PEER', 'category': 'claims_paid', 'amount': 100.0})
+
+    with money_uow(label='test'):
+        sheet['claims_reserve'] -= 100.0
+        sheet['total_expenses'] += 100.0
+        sheet['expense_breakdown']['claims_paid'] += 100.0
+        sheet['transactions'].append({'tx_id': 'MINE', 'category': 'claims_paid', 'amount': 100.0})
+        # Stored in this transaction: SQLite lets no other connection write during a unit.
+        _seal('balance_sheet', BALANCE_SHEET_ID, peer, remember=False)
+
+    stored = _stored('balance_sheet', BALANCE_SHEET_ID)
+    assert stored['claims_reserve'] == 800.0
+    assert stored['total_expenses'] == 200.0
+    assert stored['expense_breakdown']['claims_paid'] == 200.0
+    assert [tx['tx_id'] for tx in stored['transactions']] == ['PEER', 'MINE']
+    assert dict(sheet) == stored
+
+
+def test_a_debit_of_the_same_amount_by_another_thread_during_the_unit_is_kept(sheet):
+    def pay_another_claim():
+        sheet['claims_reserve'] -= 250.0
+        sheet['transactions'].append({'tx_id': 'BS-OTHER'})
+        return True
+
+    with money_uow(label='test'):
+        sheet['claims_reserve'] -= 250.0
+        sheet['transactions'].append({'tx_id': 'BS-CLAIM'})
+        assert _peer(pay_another_claim)
+
+    assert sheet['claims_reserve'] == 500.0
+    assert sheet['transactions'] == [{'tx_id': 'BS-OTHER'}, {'tx_id': 'BS-CLAIM'}]
+    assert _stored('balance_sheet', BALANCE_SHEET_ID) == dict(sheet)
 
 
 class _MovesTheBookBeforeCommit:
