@@ -188,9 +188,10 @@ def get_db_session(max_retries: int = 3, retry_delay: float = 0.5) -> Session:
             session_factory = get_session_factory()
             session = session_factory()
             
-            # Test the session with a simple query to ensure connection is valid
-            from sqlalchemy import text
-            session.execute(text("SELECT 1"))
+            # Checking a connection out is the liveness test: the pool pings it
+            # (pool_pre_ping) and a dead database raises here, inside the retry
+            # loop. A second "SELECT 1" on top doubled every read's round trips.
+            session.connection()
             
             return session
             

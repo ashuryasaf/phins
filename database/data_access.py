@@ -763,21 +763,7 @@ class DatabaseDict:
             with DatabaseManager() as db:
                 repo = self._get_repository(db)
                 items = repo.get_all()
-                def _key_for_item(item):
-                    # Use correct primary key per repository (prevents subtle bugs like sessions keyed by username)
-                    if self.repository_name == 'sessions' and hasattr(item, 'token'):
-                        return item.token
-                    if self.repository_name == 'users' and hasattr(item, 'username'):
-                        return item.username
-                    if hasattr(item, 'id'):
-                        return item.id
-                    if hasattr(item, 'username'):
-                        return item.username
-                    if hasattr(item, 'token'):
-                        return item.token
-                    return str(item)
-
-                loaded = {_key_for_item(item): item.to_dict() for item in items}
+                loaded = {self._key_for_item(item): item.to_dict() for item in items}
                 # Only a real content change bumps the version, so a derived
                 # view is not recomputed just because the TTL elapsed.
                 if not self._cache_valid or loaded != self._cache:
@@ -956,6 +942,61 @@ class DatabaseDict:
                 return self._cache[key]
             return default
     
+    def _key_for_item(self, item) -> Any:
+        """Primary key of a row, per repository (users by username, sessions by token)."""
+        if self.repository_name == 'sessions' and hasattr(item, 'token'):
+            return item.token
+        if self.repository_name == 'users' and hasattr(item, 'username'):
+            return item.username
+        if hasattr(item, 'id'):
+            return item.id
+        if hasattr(item, 'username'):
+            return item.username
+        if hasattr(item, 'token'):
+            return item.token
+        return str(item)
+
+    def get_many(self, keys) -> Dict[Any, Dict[str, Any]]:
+        """Read several rows in one session: ``{key: row}`` for the keys that exist.
+
+        The rows are as fresh as ``self[key]`` (read from the database now, not
+        from the bulk cache) and are plain dicts: assigning into one does not
+        write the row back. Use ``self[key]`` when the record is to be changed.
+        A batch that fails is read again one key at a time, so an error is
+        handled exactly as ``get()`` handles it.
+        """
+        wanted = []
+        seen = set()
+        for key in keys:
+            try:
+                if key is None or key in seen:
+                    continue
+                seen.add(key)
+            except TypeError:
+                continue
+            wanted.append(key)
+        if not wanted:
+            return {}
+
+        def _do_get_many():
+            with DatabaseManager() as db:
+                repo = self._get_repository(db)
+                rows = repo.get_many_by_id(wanted)
+                return {self._key_for_item(row): row.to_dict() for row in rows}
+
+        try:
+            return self._execute_with_retry(_do_get_many)
+        except Exception as e:
+            logger.warning(
+                f"Batch read of {self.repository_name} failed, reading key by key: {e}"
+            )
+        found: Dict[Any, Dict[str, Any]] = {}
+        for key in wanted:
+            row = self.get(key)
+            if row is not None:
+                found[key] = dict(row)
+        return found
+
     def pop(self, key: str, *args):
         """
         Remove and return item by key.
@@ -1024,6 +1065,31 @@ BILLING = DatabaseDict('billing')
 USERS_DB = DatabaseDict('users')
 
 
+def fetch_many(store, keys) -> Dict[Any, Any]:
+    """``{key: record}`` for the keys present in ``store``, read in one batch.
+
+    ``store`` is a ``DatabaseDict`` or the plain dict the in-memory mode uses,
+    so a loop that looked each row's customer or policy up one at a time can
+    read them all first and behave the same in both modes.
+    """
+    getter = getattr(store, 'get_many', None)
+    if callable(getter):
+        return getter(keys)
+    found: Dict[Any, Any] = {}
+    if not store:
+        return found
+    for key in keys:
+        try:
+            if key is None or key in found:
+                continue
+            record = store.get(key)
+        except TypeError:
+            continue
+        if record is not None:
+            found[key] = record
+    return found
+
+
 def get_db_backed_dicts():
     """Get all database-backed dictionaries"""
     return {
@@ -1047,6 +1113,7 @@ __all__ = [
     'BILLING',
     'USERS_DB',
     'get_db_backed_dicts',
+    'fetch_many',
     'add_write_listener',
     'remove_write_listener',
 ]
