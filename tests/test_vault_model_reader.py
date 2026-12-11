@@ -52,6 +52,8 @@ CREDIT_REPLY = [
     {"label": "Heading", "value": "ACTIVE FACILITIES", "line": 5},
     {"label": "Negative events", "value": "NEGATIVE EVENTS (LAST 36 MONTHS)", "line": 12},
     {"label": "Credit score", "value": "742", "line": 3},
+    # A dash in an empty table cell is not a value.
+    {"label": "Monthly payment", "value": "-", "line": 9},
 ]
 LEGAL_REPLY = [
     {"label": "Amount of claim", "value": "NIS 486,000", "line": 9},
@@ -254,7 +256,8 @@ def test_only_values_written_on_their_line_are_kept(customer):
     assert reasons[("Heading", "ACTIVE FACILITIES")] == "the value is a heading, not a value"
     assert reasons[("Negative events", "NEGATIVE EVENTS (LAST 36 MONTHS)")] == "the value is a heading, not a value"
     assert reasons[("Credit score", "742")] == "repeats an item already kept"
-    assert len(content["dropped"]) == 6
+    assert reasons[("Monthly payment", "-")] == "the value is empty"
+    assert len(content["dropped"]) == 7
 
     # Every kept item is a proposal that names the model, and carries the line it was read from.
     for fact in content["facts"]:
@@ -389,7 +392,7 @@ def test_a_reading_is_stored_encrypted_and_sealed(vault, customer):
 
     [(key, state, record)] = service.store.for_customer(CUSTOMER)
     assert state == "ok" and key == body["reading_id"] and record["id"] == key
-    assert record["document_id"] == document_id and record["proposed"] == 4 and record["not_kept"] == 6
+    assert record["document_id"] == document_id and record["proposed"] == 4 and record["not_kept"] == 7
     stored = json.dumps(record)
     # What was read is not in the stored record in the clear.
     assert "864,300" not in stored and "Credit score" not in stored and NATIONAL_ID not in stored
@@ -403,7 +406,7 @@ def test_a_reading_is_stored_encrypted_and_sealed(vault, customer):
     assert NATIONAL_ID not in json.dumps(view)
     # The customer sees the proposals and how many items were not kept, not the items the model made up.
     own, _view = _row(service, documents, customer, document_id, staff=False)
-    assert len(own["reading"]["facts"]) == 4 and own["reading"]["dropped"] == [] and own["reading"]["dropped_count"] == 6
+    assert len(own["reading"]["facts"]) == 4 and own["reading"]["dropped"] == [] and own["reading"]["dropped_count"] == 7
 
 
 def test_a_reading_is_written_once(vault, customer):

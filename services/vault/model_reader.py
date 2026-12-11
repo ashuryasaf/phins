@@ -477,7 +477,7 @@ def check_item(item: Dict[str, Any], by_number: Dict[int, str]) -> Tuple[str, in
     value = str(item.get("value") or "")
     label = str(item.get("label") or "")
     cited = item.get("line")
-    if not fold(value):
+    if not re.sub(r"[\W_]", "", fold(value)):
         return "the value is empty", 0, None
     if not fold(label):
         return "the item has no name", 0, None
