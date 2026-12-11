@@ -11,13 +11,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional
 
 from services.mga import bordereaux as brd
-from services.mga.book_store import SealedBook
+from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +28,7 @@ EVENT_REFRESHED = 'mga.remittance_refreshed'
 EVENT_SETTLED = 'mga.remittance_settled'
 OP_SETTLE = 'remittance.settle'
 
-_LOCK = threading.RLock()
+_LOCK = BOOK_LOCK
 _RUNS: MutableMapping[str, Dict[str, Any]] = SealedBook('remittance_run')
 
 _CENT = Decimal('0.01')
@@ -313,6 +312,8 @@ def _run_from_settled_entry(entry: Mapping[str, Any]) -> Optional[Dict[str, Any]
                 bid = str(snap.get('id') or run.get('bordereau_id') or '')
                 if bid and bid not in brd._STORE:
                     brd._STORE[bid] = dict(snap)
+        except BOOK_ERRORS:
+            raise
         except Exception:
             logger.exception('remittance restore: bordereau rehydrate failed run=%s', run_id)
     return run
@@ -343,7 +344,7 @@ def _restore_settled_run_from_ledger(
     if not rid and binder and period:
         rid = _run_id(binder, period)
     # Fast path: already in process memory as settled.
-    with _LOCK:
+    with _LOCK.reading:
         if rid and rid in _RUNS and _RUNS[rid].get('status') == STATUS_SETTLED:
             return dict(_RUNS[rid])
         if binder and period:
@@ -500,6 +501,7 @@ def create_remittance_run(
                 refreshed['updated_at'] = _now_iso()
                 refreshed['updated_by'] = actor
                 sha = str(bordereau.get('bordereau_sha256') or '')[:12] or 'refresh'
+                _LOCK.confirm()
                 mirrored = _mirror(
                     EVENT_REFRESHED,
                     refreshed,
@@ -532,6 +534,8 @@ def create_remittance_run(
                             note='payable refresh trust delta',
                         )
                         refreshed['trust_adjust_id'] = (adj.get('movement') or {}).get('id')
+                    except BOOK_ERRORS:
+                        raise
                     except Exception as trust_exc:
                         raise RemittanceError(
                             'trust_adjust_failed',
@@ -574,7 +578,7 @@ def create_remittance_run(
             if not held.get('ok') and not held.get('already'):
                 raise RemittanceError('trust_hold_failed', detail={'trust': held})
             run['trust_movement_id'] = (held.get('movement') or {}).get('id')
-        except RemittanceError:
+        except (RemittanceError,) + BOOK_ERRORS:
             raise
         except Exception as trust_exc:
             raise RemittanceError(
@@ -593,14 +597,14 @@ def get_remittance_run(run_id: str) -> Optional[Dict[str, Any]]:
     a non-settled local row so API status and the cash seal agree.
     """
     rid = str(run_id or '').strip()
-    with _LOCK:
+    with _LOCK.reading:
         row = _RUNS.get(rid)
         if row is not None and row.get('status') == STATUS_SETTLED:
             return dict(row)
     restored = _restore_settled_run_from_ledger(run_id=rid)
     if restored is not None:
         return restored
-    with _LOCK:
+    with _LOCK.reading:
         row = _RUNS.get(rid)
         if row is not None:
             return dict(row)
@@ -625,7 +629,7 @@ def list_remittance_runs(
                 'remittance list restore failed binder=%s period=%s',
                 binder_id, period_id,
             )
-    with _LOCK:
+    with _LOCK.reading:
         rows = [dict(v) for v in _RUNS.values()]
     if binder_id:
         rows = [r for r in rows if r.get('binder_id') == binder_id]
@@ -732,13 +736,14 @@ def settle_remittance_run(
                 raise RemittanceError('cession_post_failed', detail={'cession': ceded})
             run['trust_release_id'] = (released.get('movement') or {}).get('id')
             run['cession_entry_id'] = (ceded.get('entry') or {}).get('id')
-        except RemittanceError:
+        except (RemittanceError,) + BOOK_ERRORS:
             raise
         except Exception as u10_exc:
             raise RemittanceError(
                 'trust_or_cession_failed',
                 detail={'error': str(u10_exc)},
             ) from u10_exc
+        _LOCK.confirm()
         mirrored = _mirror(EVENT_SETTLED, run)
         if not mirrored.get('ok'):
             raise RemittanceError('ledger_append_failed', detail={'ledger': mirrored})

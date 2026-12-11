@@ -53,10 +53,14 @@ def _qs_first(qs: Dict[str, List[str]], key: str, default: str = '') -> str:
 
 def _book_refusal(exc: Exception) -> Result:
     """A book that cannot be trusted or reached is named, never read around."""
-    from services.mga.book_store import BookIntegrityError, BookUnavailableError
+    from services.mga.book_store import (
+        BookBusyError,
+        BookIntegrityError,
+        BookUnavailableError,
+    )
     if isinstance(exc, BookIntegrityError):
         return 409, exc.as_response()
-    if isinstance(exc, BookUnavailableError):
+    if isinstance(exc, (BookUnavailableError, BookBusyError)):
         return 503, exc.as_response()
     return None
 

@@ -10,18 +10,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence
 
 from services.mga import bordereaux as brd
-from services.mga.book_store import SealedBook
+from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook
 
 SCHEMA = 'phins.mga_cession.v1'
 DEFAULT_TREATY_ID = 'TRTY-DEFAULT'
 
-_LOCK = threading.RLock()
+_LOCK = BOOK_LOCK
 _TREATIES: MutableMapping[str, Dict[str, Any]] = SealedBook('cession_treaty')
 _ENTRIES: MutableMapping[str, Dict[str, Any]] = SealedBook('cession_entry')
 
@@ -91,13 +90,13 @@ def register_treaty(
 
 
 def get_treaty(treaty_id: str = DEFAULT_TREATY_ID) -> Optional[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         row = _TREATIES.get(str(treaty_id or DEFAULT_TREATY_ID))
         return dict(row) if row else None
 
 
 def list_treaties() -> List[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         return sorted((dict(v) for v in _TREATIES.values()), key=lambda r: str(r.get('id') or ''))
 
 
@@ -199,7 +198,7 @@ def list_entries(
     period_id: Optional[str] = None,
     treaty_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         rows = [dict(v) for v in _ENTRIES.values()]
     if binder_id:
         rows = [r for r in rows if r.get('binder_id') == binder_id]

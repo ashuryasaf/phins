@@ -10,20 +10,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence
 
 from services.mga import bordereaux as brd
-from services.mga.book_store import SealedBook
+from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook
 
 SCHEMA = 'phins.mga_trust.v1'
 KIND_PREMIUM_HELD = 'premium_held'
 KIND_REMITTANCE_RELEASED = 'remittance_released'
 KIND_ADJUSTMENT = 'adjustment'  # audited only; never silent fill
 
-_LOCK = threading.RLock()
+_LOCK = BOOK_LOCK
 # movement_id -> sealed movement
 _MOVEMENTS: MutableMapping[str, Dict[str, Any]] = SealedBook('trust_movement')
 # binder_id -> last bank import snapshot (optional)
@@ -187,7 +186,7 @@ def list_movements(
     binder_id: Optional[str] = None,
     period_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         rows = [dict(v) for v in _MOVEMENTS.values()]
     if binder_id:
         rows = [r for r in rows if r.get('binder_id') == binder_id]
@@ -254,7 +253,7 @@ def record_bank_import(
 
 
 def get_bank_import(binder_id: str = brd.DEFAULT_BINDER_ID) -> Optional[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         row = _BANK.get(str(binder_id or brd.DEFAULT_BINDER_ID))
         return dict(row) if row else None
 
