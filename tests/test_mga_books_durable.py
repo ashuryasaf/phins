@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from decimal import Decimal
 
 import pytest
@@ -708,6 +709,41 @@ def test_a_second_instance_waits_and_is_refused_with_nothing_written(db_mode, mo
     with second:
         second_book['R-1'] = {'id': 'R-1', 'n': 2}
     assert first_book['R-1'] == {'id': 'R-1', 'n': 2}
+
+
+def test_a_reader_is_not_held_up_while_a_writer_waits_for_the_lease(db_mode, monkeypatch):
+    """Waiting for another instance's lease does not hold the process lock."""
+    monkeypatch.setenv('PHINS_MGA_BOOK_LOCK_WAIT_SECONDS', '4')
+    other, other_book = _instance()
+    mine, mine_book = _instance()
+    started = threading.Event()
+    outcome = {}
+
+    def writer():
+        started.set()
+        try:
+            with mine:
+                mine_book['R-2'] = {'id': 'R-2'}
+            outcome['wrote'] = True
+        except Exception as exc:  # reported by the assertion below
+            outcome['error'] = repr(exc)
+
+    thread = threading.Thread(target=writer)
+    with other:
+        other_book['R-1'] = {'id': 'R-1'}
+        thread.start()
+        assert started.wait(2)
+        time.sleep(0.3)
+        assert thread.is_alive() and outcome == {}
+        began = time.monotonic()
+        with mine.reading:
+            seen = mine_book.get('R-1')
+        waited = time.monotonic() - began
+    thread.join(6)
+    assert seen == {'id': 'R-1'}
+    assert waited < 1.5
+    assert outcome == {'wrote': True}
+    assert mine_book['R-2'] == {'id': 'R-2'}
 
 
 def test_reading_takes_no_lease(db_mode):
