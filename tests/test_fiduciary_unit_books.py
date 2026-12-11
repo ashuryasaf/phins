@@ -536,6 +536,40 @@ def test_a_debit_of_the_same_amount_by_another_thread_during_the_unit_is_kept(sh
     assert _stored('balance_sheet', BALANCE_SHEET_ID) == dict(sheet)
 
 
+def test_a_wallet_row_stored_after_the_unit_read_it_refuses_the_unit(wallets):
+    """What the unit decided on the wallet (is this claim on it?) was decided on an older record."""
+    record = _wallet(100.0)
+    wallets['C1'] = record
+    sealed = _seal('health_wallets', 'C1', record)
+    peer = {'balance': 140.0, 'transactions': [{'id': 'PEER', 'amount': 40.0}], 'last_updated': 'peer'}
+
+    with pytest.raises(UnitOfWorkError) as refused:
+        with money_uow(label='test'):
+            wallets['C1']['balance'] -= 30.0
+            wallets['C1']['transactions'].append({'id': 'MINE', 'amount': -30.0})
+            # Stored in this transaction: SQLite lets no other connection write during a unit.
+            _seal('health_wallets', 'C1', peer, remember=False)
+
+    assert refused.value.reason == 'conflict'
+    assert 'moved after the unit read it' in str(refused.value)
+    assert record == _wallet(100.0)
+    assert _row('health_wallets', 'C1') == (_wallet(100.0), sealed)
+
+
+def test_a_wallet_another_process_made_while_the_unit_was_making_it_refuses_the_unit(wallets):
+    peer = {'balance': 250.0, 'transactions': [{'id': 'PEER', 'amount': 250.0}], 'last_updated': 'peer'}
+
+    with pytest.raises(UnitOfWorkError) as refused:
+        with money_uow(label='test'):
+            assert 'C1' not in wallets
+            wallets['C1'] = {'balance': 250.0, 'transactions': [{'id': 'MINE', 'amount': 250.0}], 'last_updated': 'unit'}
+            _seal('health_wallets', 'C1', peer, remember=False)
+
+    assert refused.value.reason == 'conflict'
+    assert 'C1' not in wallets
+    assert _row('health_wallets', 'C1') is None
+
+
 class _MovesTheBookBeforeCommit:
     """Runs ``move`` once the unit's rows are written and before they are stored."""
 
