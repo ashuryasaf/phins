@@ -24,7 +24,7 @@ PHINS is a Python platform built around:
 - security utilities in `security/`
 - scheduled tasks in `scheduler/`
 - operational scripts in `scripts/`
-- both `tests/test_*.py` (296 files) and root-level `test_*.py` (11 files)
+- both `tests/test_*.py` (322 files) and root-level `test_*.py` (11 files)
 - one generalized job queue (`services/agent_job_queue.py`, table
  `document_processing_jobs`, rows keyed by `subject_type`/`subject_id` and
  `submitted_by`; retries, dead-letter, idempotency keys, handler registry —
@@ -665,7 +665,7 @@ Preferred file-by-task:
 |- scripts/                             # operational utilities
 |  |- run_agent_eval.py                 # golden sets + decision replay CLI
 |  `- entrypoint.sh                     # container dispatcher (serve/cron/worker/db-init)
-|- tests/                               # 296 test files
+|- tests/                               # 322 test files
 |  `- golden/<agent>/*.json             # frozen agent outputs ({name, input, expected})
 |- docs/
 |  |- platform_data_architecture.md
@@ -719,6 +719,19 @@ Database patterns:
   multiple repository operations.
 - `database/config.py` resolves `DATABASE_URL` first, then SQLite settings such
   as `USE_SQLITE` and `SQLITE_PATH`.
+- A loop that looks up each row's customer or policy reads them first with
+  `fetch_many(store, keys)` (`database/data_access.py`; one `IN` query on a
+  `DatabaseDict` via `get_many`, a plain lookup on the in-memory dict). The
+  rows are plain dicts read from the database at that moment, not the 5 s
+  bulk cache, and assigning into one does not write it back; use `store[key]`
+  for a record that is to be changed. A failed batch is read key by key.
+  `store.get(key)` inside a loop over `store.items()` is one round trip per
+  row. Tests in `tests/test_read_path_batching.py`.
+- A sealed fiduciary flush (`replace_mapping`, `missing_ids`,
+  `fill_missing_mapping`) reads its rows in one batch (`_preload`). That read
+  is trusted only to say an intact row has nothing to write. Before any
+  write, and on a broken seal, `upsert` reads the row again, so the seal
+  check and the compare-and-swap decide on the row as it is at that moment.
 
 `DatabaseManager` repositories (as properties):
 
@@ -1527,7 +1540,7 @@ Important test harness facts:
   change re-renders them (the page fetches `?charts=1` and swaps the SVG).
   `RESEARCH_SOURCES` must stay identical to the pitch-dashboard
   `sourceRegistry`; the test parses both
-- 296 test files under `tests/`, 11 root-level `test_*.py` files
+- 322 test files under `tests/`, 11 root-level `test_*.py` files
 
 Docs-only changes usually do not need tests, but they do require verifying that
 referenced files, commands, paths, and ports still exist.
@@ -1575,6 +1588,15 @@ referenced files, commands, paths, and ports still exist.
   Never replace an existing ring key, never log material (fingerprints only),
   and route new encryption through `security.vault` so every vaulted dataset
   shares the same key ring.
+- Public static files are sent through `_send_static_body`
+  (`web_portal/static_delivery.py`): `Content-Length`, an `ETag` taken from
+  the bytes (`If-None-Match` answers 304), and gzip for text when the client
+  accepts it. Scripts, styles and JSON are `no-cache` (revalidated on every
+  load); pictures and fonts are `public, max-age=3600`; HTML keeps the
+  directives it had. A confidential path, a share viewer's page and
+  `/media-files/` get `Content-Length` only: no validator, no compression,
+  no new cache directive. The body is never altered. Tests in
+  `tests/test_static_delivery.py`.
 - Static files under `web_portal/static/` are served with path-traversal
   protection only — they are **public** unless gated. Confidential material
   (`/internal/` investor plans, `/legal/` corporate instruments) goes through
