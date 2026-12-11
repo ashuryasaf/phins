@@ -874,12 +874,15 @@ def test_the_page_says_a_checksum_matches_only_when_it_compared_it():
 
 
 _PAGE_STATE = """
-    var customerId = 'CUST-A', uploading = false, lateFiles = [], staff = true;
-    const elements = {}, statuses = {}, rendered = [], posts = [], reportCalls = [], waiting = [];
+    var customerId = 'CUST-A', uploading = false, lateFiles = [], staff = true, reportRequests = 0;
+    const elements = {}, statuses = {}, rendered = [], renderedDocuments = [], posts = [], reportCalls = [], waiting = [];
     function $(id) { return elements[id] || (elements[id] = { disabled: false, value: '' }); }
     function isStaff() { return staff; }
     function setStatus(id, text, kind) { statuses[id] = { text, kind: kind || '' }; }
-    function render(body) { rendered.push(body.report.customer_id); }
+    function render(body) {
+      rendered.push(body.report.customer_id);
+      renderedDocuments.push((body.report.documents || []).map((row) => row.document_id));
+    }
     function readBytes(file) { return Promise.resolve(file.name); }
     function sha256Hex(name) { return Promise.resolve('sha-' + name); }
     function toBase64(name) { return 'b64-' + name; }
@@ -976,6 +979,30 @@ def test_a_customers_own_report_is_shown_when_their_id_arrives_while_it_loads():
     """, functions=("reportKey", "loadReport"))
 
     assert result == {"path": "/api/vault/customer/me/reports/medical", "rendered": ["CUST-A"], "shown": "CUST-A"}
+
+
+@pytest.mark.parametrize("late_status", [200, 500])
+def test_an_earlier_report_request_that_answers_late_does_not_replace_the_newer_report(late_status):
+    result = _run_page_script(_PAGE_STATE + """
+        staff = false; customerId = '';
+        const report = (documents) => ({ report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents } });
+        const early = loadReport();
+        const earlyRequest = await next();
+        customerId = 'CUST-A';
+        const newer = loadReport();
+        (await next()).resolve(answer(200, report([{ document_id: 'DOC-new' }])));
+        await newer;
+        const statusAfterNewer = statuses['report-status'];
+        earlyRequest.resolve(answer(LATE, LATE === 200 ? report([]) : { error: 'late failure' }));
+        const earlyReport = await early;
+        console.log(JSON.stringify({ renderedDocuments, unchanged: statuses['report-status'] === statusAfterNewer,
+          kind: statuses['report-status'].kind, earlyReport: earlyReport && earlyReport.documents }));
+    """.replace("LATE", str(late_status)), functions=("reportKey", "loadReport"))
+
+    assert result["renderedDocuments"] == [["DOC-new"]]
+    assert result["unchanged"] is True and result["kind"] == "ok"
+    # The caller still gets its own answer, so an upload can be compared with the report it asked for.
+    assert result["earlyReport"] == ([] if late_status == 200 else None)
 
 
 def test_the_address_the_page_was_opened_with_does_not_replace_a_customer_staff_chose_meanwhile():

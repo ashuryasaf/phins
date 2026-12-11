@@ -171,6 +171,7 @@
   var STAFF_ROLES = ['admin', 'underwriter', 'underwriting_admin', 'claims', 'claims_adjuster', 'claims_agent', 'claims_manager'];
   var role = String(STORED.role || '').toLowerCase();
   var customerId = '';
+  var reportRequests = 0;
   var uploading = false;
   var lateFiles = [];
   var documentHtml = '';
@@ -260,15 +261,24 @@
     if (!customerId && isStaff()) { setStatus('report-status', 'Choose a customer first.', 'error'); return Promise.resolve(null); }
     setStatus('report-status', 'Reading the stored documents…');
     // The report this request is for. An answer that arrives after another
-    // customer was chosen is not shown under that customer.
+    // customer was chosen is not shown under that customer, and only the answer
+    // to the latest request is shown, so an earlier one that arrives late does
+    // not replace a newer report.
     var asked = reportKey();
+    var request = ++reportRequests;
     var target = isStaff() ? encodeURIComponent(asked) : 'me';
     return api('/api/vault/customer/' + target + '/reports/medical').then(function (response) {
       return response.json().then(function (body) { return { ok: response.ok, status: response.status, body: body }; });
     }).then(function (reply) {
       if (reply.status === 401) { window.location.href = '/login.html'; return null; }
       if (asked !== reportKey()) return null;
-      if (!reply.ok) { setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error'); return null; }
+      var latest = request === reportRequests;
+      if (!reply.ok) {
+        if (latest) setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error');
+        return null;
+      }
+      // Still this customer's report, so the caller may compare an upload with it.
+      if (!latest) return reply.body.report;
       render(reply.body);
       var when = new Date(reply.body.report.generated_at);
       setStatus('report-status', 'Assembled ' + (isNaN(when) ? reply.body.report.generated_at : when.toLocaleString()) +
@@ -280,7 +290,7 @@
       }
       return reply.body.report;
     }).catch(function () {
-      if (asked === reportKey()) setStatus('report-status', 'The report could not be assembled.', 'error');
+      if (asked === reportKey() && request === reportRequests) setStatus('report-status', 'The report could not be assembled.', 'error');
       return null;
     });
   }
