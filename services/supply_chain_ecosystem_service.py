@@ -44,6 +44,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import random
 import secrets
@@ -176,6 +177,51 @@ class SupplierInvitation:
     
     def to_dict(self) -> Dict:
         return asdict(self)
+
+
+def _finite_number(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def commission_rate_percent(raw: Any) -> Optional[float]:
+    """Read a stored supplier ``commission_rate`` as percent points.
+
+    The supplier store holds two spellings of one rate. The supply-chain book
+    writes percent points (11.0 is 11%); the public registration form and the
+    database default write a fraction (0.11 is 11%). A value in (0, 1) is the
+    fraction and 1 or more is percent points, so a 1% lock is never read as
+    100%. Blank, zero, negative, and non-finite values are not a lock.
+    """
+    number = _finite_number(raw)
+    if number is None or number <= 0.0:
+        return None
+    if number < 1.0:
+        number *= 100.0
+    return round(number, 6)
+
+
+def commission_rate_for_storage(percent: float) -> float:
+    """Percent points in the form ``commission_rate_percent`` reads back.
+
+    A lock under 1% is stored as its fraction. Stored as percent points it
+    would be read as a fraction, a hundred times the agreed rate.
+    """
+    percent = float(percent)
+    return round(percent / 100.0, 8) if 0.0 < percent < 1.0 else percent
+
+
+def _schedule_number(name: str, value: Any, upper: Optional[float] = None) -> float:
+    number = _finite_number(value)
+    if number is None or number < 0.0 or (upper is not None and number > upper):
+        limit = f" from 0 to {upper:g}" if upper is not None else " of 0 or more"
+        raise ValueError(f"{name} must be a number{limit}")
+    return number
 
 
 @dataclass
@@ -2457,7 +2503,24 @@ class SupplyChainEcosystemService:
     # =========================================================================
     # INVITATION MANAGEMENT
     # =========================================================================
-    
+
+    def _validated_commission_override(self, value: Any) -> Optional[float]:
+        """An invitation's commission override in percent points, or None.
+
+        A value the order pricer would not charge as written is refused here,
+        so the invitation never promises a rate the supplier does not get.
+        """
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        cap = float(self.fee_schedule.maximum_fee_pct)
+        percent = _finite_number(value)
+        if percent is None or percent <= 0.0 or percent > cap:
+            raise ValueError(
+                f"Commission override must be a percent above 0 and at most {cap:g} "
+                "(the fee cap), for example 8 for 8%. Leave it empty for the category rate."
+            )
+        return percent
+
     def generate_invitation_code(self,
                                 created_by: str,
                                 supplier_type: str = None,
@@ -2475,12 +2538,15 @@ class SupplyChainEcosystemService:
             max_uses: Maximum number of registrations allowed
             expires_days: Days until expiration
             referrer_id: If referred by existing supplier
-            commission_override: Special commission rate for this invite
+            commission_override: Special commission rate for this invite,
+                in percent points (8 is 8%). Empty is the category rate.
             notes: Internal notes
         
         Returns:
             Invitation details with code
         """
+        commission_override = self._validated_commission_override(commission_override)
+
         # Generate unique code
         code = f"PHINS-SUP-{datetime.now().strftime('%Y%m')}-{secrets.token_hex(4).upper()}"
         
@@ -2657,12 +2723,13 @@ class SupplyChainEcosystemService:
         salt = secrets.token_hex(32)
         password_hash = hashlib.sha256(f"{data['password']}{salt}".encode()).hexdigest()
         
-        # Get commission rate (use override if specified)
-        commission_rate = invitation_data.get("commission_override")
-        if commission_rate is None:
-            commission_rate = self.fee_schedule.category_adjustments.get(
+        # The invitation override and the fee schedule are both percent points.
+        commission_pct = _finite_number(invitation_data.get("commission_override"))
+        if commission_pct is None or commission_pct <= 0.0:
+            commission_pct = float(self.fee_schedule.category_adjustments.get(
                 supplier_type, self.fee_schedule.base_commission_pct
-            )
+            ))
+        commission_rate = commission_rate_for_storage(commission_pct)
         
         now = datetime.now(timezone.utc)
         
@@ -2783,6 +2850,7 @@ class SupplyChainEcosystemService:
             "status": supplier["status"],
             "ai_recommendation": ai_assessment["recommendation"],
             "commission_rate": commission_rate,
+            **self.supplier_commission_terms(supplier),
             "message": f"Application submitted successfully. ID: {supplier_id}"
         }
     
@@ -3237,25 +3305,68 @@ class SupplyChainEcosystemService:
         - category_adjustments: Dict of supplier_type -> commission %
         - volume_discounts: List of volume tier discounts
         - promotional_rates: List of promo codes
+
+        Every rate is percent points (11 is 11%). The whole update is checked
+        before any field is changed, so a refused update changes nothing.
         """
+        if not isinstance(updates, dict):
+            raise ValueError("Fee schedule update must be an object")
+        staged: Dict[str, Any] = {}
+
         if "base_commission_pct" in updates:
-            self.fee_schedule.base_commission_pct = float(updates["base_commission_pct"])
-        
+            staged["base_commission_pct"] = _schedule_number(
+                "base_commission_pct", updates["base_commission_pct"], 100.0)
+
         if "category_adjustments" in updates:
-            self.fee_schedule.category_adjustments.update(updates["category_adjustments"])
-        
+            categories = updates["category_adjustments"]
+            if not isinstance(categories, dict):
+                raise ValueError("category_adjustments must be an object of supplier type to percent")
+            staged["category_adjustments"] = {
+                str(supplier_type): _schedule_number(f"category_adjustments.{supplier_type}", rate, 100.0)
+                for supplier_type, rate in categories.items()
+            }
+
         if "volume_discounts" in updates:
-            self.fee_schedule.volume_discounts = updates["volume_discounts"]
-        
+            tiers = updates["volume_discounts"]
+            if not isinstance(tiers, list) or not all(isinstance(tier, dict) for tier in tiers):
+                raise ValueError("volume_discounts must be a list of tiers")
+            staged["volume_discounts"] = [
+                {
+                    **tier,
+                    "monthly_volume_min": _schedule_number(
+                        "volume_discounts.monthly_volume_min", tier.get("monthly_volume_min")),
+                    "discount_pct": _schedule_number(
+                        "volume_discounts.discount_pct", tier.get("discount_pct"), 100.0),
+                }
+                for tier in tiers
+            ]
+
         if "promotional_rates" in updates:
-            self.fee_schedule.promotional_rates = updates["promotional_rates"]
-        
+            promos = updates["promotional_rates"]
+            if not isinstance(promos, list) or not all(isinstance(promo, dict) for promo in promos):
+                raise ValueError("promotional_rates must be a list of promo codes")
+            staged["promotional_rates"] = [
+                {
+                    **promo,
+                    "discount_pct": _schedule_number(
+                        "promotional_rates.discount_pct", promo.get("discount_pct", 0), 100.0),
+                }
+                for promo in promos
+            ]
+
         if "minimum_fee" in updates:
-            self.fee_schedule.minimum_fee = float(updates["minimum_fee"])
-        
+            staged["minimum_fee"] = _schedule_number("minimum_fee", updates["minimum_fee"])
+
         if "maximum_fee_pct" in updates:
-            self.fee_schedule.maximum_fee_pct = float(updates["maximum_fee_pct"])
-        
+            staged["maximum_fee_pct"] = _schedule_number(
+                "maximum_fee_pct", updates["maximum_fee_pct"], 100.0)
+
+        for name, value in staged.items():
+            if name == "category_adjustments":
+                self.fee_schedule.category_adjustments.update(value)
+            else:
+                setattr(self.fee_schedule, name, value)
+
         # Record change
         self._record_ledger_entry(
             entry_type="fee_schedule_update",
@@ -3275,9 +3386,9 @@ class SupplyChainEcosystemService:
                             promo_code: str = None) -> Dict:
         """Calculate fees for an order.
 
-        Honours a supplier locked ``commission_rate`` percent when present
-        (invitation / approval snapshot). Legacy fraction rates (0–1] are
-        normalised to percent so both books stay on the same scale.
+        Honours a supplier locked ``commission_rate`` when present (invitation
+        / approval snapshot), read through ``commission_rate_percent`` so the
+        supply-chain book and the legacy fraction rows are on one scale.
         """
         supplier = self.suppliers.get(supplier_id)
         if not supplier:
@@ -3295,30 +3406,69 @@ class SupplyChainEcosystemService:
         days_active = max(1, (now_dt - created_dt).days)
         monthly_volume = self._safe_float(supplier.get("total_revenue"), 0.0) / max(1, days_active / 30)
 
-        rate_override = None
-        raw_rate = supplier.get("commission_rate")
-        if raw_rate is None:
-            raw_rate = supplier.get("commission_override")
-        if raw_rate is not None and str(raw_rate).strip() != "":
-            try:
-                rate_f = float(raw_rate)
-            except (TypeError, ValueError):
-                rate_f = None
-            if rate_f is not None and rate_f > 0:
-                # Supply-chain locks are percents (8.0 = 8%). Legacy fraction
-                # rows are (0, 1) exclusive — never rescale exactly 1.0, or a
-                # deliberate 1% lock would become a 100% fee.
-                if 0.0 < rate_f < 1.0:
-                    rate_f = rate_f * 100.0
-                rate_override = rate_f
-        
         return self.fee_schedule.calculate_commission(
             amount=amount,
             supplier_type=supplier_type,
             monthly_volume=monthly_volume,
             promo_code=promo_code,
-            rate_override=rate_override,
+            rate_override=self._locked_commission_percent(supplier),
         )
+
+    def _invitation_override_percent(self, supplier: Dict) -> Optional[float]:
+        """The percent typed on the invitation this supplier registered with."""
+        invitation = self.invitations.get(supplier.get("invitation_code") or "")
+        supplier_id = supplier.get("id")
+        if invitation is None and supplier_id:
+            # A supplier reloaded from the database does not carry its code.
+            for candidate in self.invitations.values():
+                used_by = (candidate.get("used_by") if isinstance(candidate, dict)
+                           else getattr(candidate, "used_by", None))
+                if isinstance(used_by, (list, tuple)) and supplier_id in used_by:
+                    invitation = candidate
+                    break
+        if invitation is None:
+            return None
+        if isinstance(invitation, dict):
+            return _finite_number(invitation.get("commission_override"))
+        return _finite_number(getattr(invitation, "commission_override", None))
+
+    def _locked_commission_percent(self, supplier: Dict) -> Optional[float]:
+        """The supplier's own commission lock in percent points, or None."""
+        raw_rate = supplier.get("commission_rate")
+        if raw_rate is None or str(raw_rate).strip() == "":
+            raw_rate = supplier.get("commission_override")
+        stored = _finite_number(raw_rate)
+        if stored is not None and 0.0 < stored < 1.0:
+            # Before sub-1% locks were stored as a fraction, registration
+            # copied the invitation's percent as typed. The invitation is the
+            # record of that unit: an equal stored value is that percent.
+            typed = self._invitation_override_percent(supplier)
+            if typed is not None and abs(typed - stored) < 1e-9:
+                return round(stored, 6)
+        return commission_rate_percent(raw_rate)
+
+    def supplier_commission_terms(self, supplier: Dict) -> Dict[str, Any]:
+        """The commission rate this supplier's orders start from, in percent points.
+
+        It is the rate ``calculate_order_fees`` charges before a volume or
+        promotional discount: the supplier's own lock when one is stored,
+        else the fee schedule's rate for the supplier type, and never above
+        the fee cap. Nothing is written.
+        """
+        locked = self._locked_commission_percent(supplier)
+        if locked is not None:
+            rate, source = locked, "supplier_lock"
+        else:
+            rate = _finite_number(self.fee_schedule.category_adjustments.get(
+                supplier.get("supplier_type", "other"), self.fee_schedule.base_commission_pct
+            )) or 0.0
+            source = "fee_schedule"
+        charged = min(max(rate, 0.0), float(self.fee_schedule.maximum_fee_pct))
+        return {
+            "commission_rate_pct": round(charged, 6),
+            "commission_rate_source": source,
+            "commission_rate_capped": charged < rate,
+        }
     
     # =========================================================================
     # ORDER PROCESSING WITH HEALTH WALLET INTEGRATION
@@ -4788,6 +4938,7 @@ class SupplyChainEcosystemService:
             "supplier_type": supplier.get("supplier_type"),
             "status": supplier.get("status"),
             "commission_rate": supplier.get("commission_rate"),
+            **self.supplier_commission_terms(supplier),
             
             # Totals
             "total_orders": len(all_orders),

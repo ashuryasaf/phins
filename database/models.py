@@ -1581,7 +1581,11 @@ class Supplier(Base):
     payment_methods = Column(Text, nullable=True)  # JSON array: ["wallet", "bank_transfer", "crypto"]
     bank_details = Column(Text, nullable=True)  # Encrypted JSON: {bank_name, account_number, routing_number}
     crypto_wallet = Column(String(200), nullable=True)  # Crypto wallet address if supported
-    commission_rate = Column(Float, default=0.10)  # Platform commission rate (0.0 - 0.30)
+    # Platform commission. Two spellings are stored: a fraction below 1 (0.10 is
+    # 10%, the default and the public registration form) and percent points of
+    # 1 or more (11.0 is 11%, the supply-chain book). Read it only through
+    # commission_rate_percent in services/supply_chain_ecosystem_service.py.
+    commission_rate = Column(Float, default=0.10)
     settlement_frequency = Column(String(50), default='weekly')  # daily, weekly, monthly
     
     # Performance Metrics (updated by triggers/jobs)

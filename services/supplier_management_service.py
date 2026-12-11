@@ -871,8 +871,12 @@ class SupplierManagementService:
         quantity = int(data.get('quantity', 1))
         unit_price = float(offer['price'])
         total_amount = unit_price * quantity
-        commission_rate = supplier.get('commission_rate', 0.10)
-        platform_fee = round(total_amount * commission_rate, 2)
+        # The shared supplier store also holds percent-point rates written by
+        # the supply-chain book, so the rate is read in one unit, never
+        # multiplied as stored.
+        from services.supply_chain_ecosystem_service import commission_rate_percent
+        commission_pct = commission_rate_percent(supplier.get('commission_rate', 0.10)) or 0.0
+        platform_fee = round(min(total_amount * commission_pct / 100.0, total_amount), 2)
         supplier_payout = round(total_amount - platform_fee, 2)
         
         order_id = self.generate_order_id()
