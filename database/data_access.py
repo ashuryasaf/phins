@@ -718,6 +718,20 @@ class DatabaseDict:
         """Public hook to force the next bulk read to refresh from the DB."""
         self._cache_valid = False
         self._cache_loaded_at = 0.0
+
+    def _after_write(self) -> None:
+        self._cache_valid = False
+        self._cache_loaded_at = 0.0
+        self._bump_content_version()
+        # A write made inside a money unit of work is not stored until the
+        # unit commits; if it rolls back, what was cached meanwhile is wrong.
+        from database.ambient import ambient_unit
+        unit = ambient_unit()
+        if unit is not None:
+            def forget() -> None:
+                self.invalidate_cache()
+                self._bump_content_version()
+            unit.on_rollback(forget)
     
     def _get_repository(self, db: DatabaseManager):
         """Get the appropriate repository from database manager"""
@@ -856,9 +870,7 @@ class DatabaseDict:
                         )
         
         self._execute_with_retry(_do_set)
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
-        self._bump_content_version()
+        self._after_write()
         _notify_write(self.repository_name, 'set')
     
     def __delitem__(self, key: str):
@@ -870,9 +882,7 @@ class DatabaseDict:
                     raise KeyError(key)
         
         self._execute_with_retry(_do_delete)
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
-        self._bump_content_version()
+        self._after_write()
         _notify_write(self.repository_name, 'delete')
     
     def __contains__(self, key: str) -> bool:
@@ -1049,9 +1059,7 @@ class DatabaseDict:
                          (item.token if hasattr(item, 'token') else None))
                 if item_id:
                     repo.delete(item_id)
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
-        self._bump_content_version()
+        self._after_write()
         _notify_write(self.repository_name, 'clear')
 
 

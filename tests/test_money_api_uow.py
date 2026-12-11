@@ -10,7 +10,9 @@ from services.erp.integrity_scorecard import compute_integrity_scorecard
 from services.erp.unit_of_work import money_uow, UnitOfWorkError
 
 
-def test_money_uow_yields_without_db():
+def test_money_uow_yields_without_db(monkeypatch):
+    import services.hydrated_store as hs
+    monkeypatch.setattr(hs, 'db_mode_enabled', lambda: False)
     with money_uow(label='test') as session:
         assert session is None
 
