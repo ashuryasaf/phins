@@ -570,6 +570,51 @@ def test_a_wallet_another_process_made_while_the_unit_was_making_it_refuses_the_
     assert _row('health_wallets', 'C1') is None
 
 
+def _another_connection_stores(label, record_id, payload):
+    """Commit ``payload`` to the row from a connection of its own, as another process does."""
+    from database import get_engine
+    if get_engine().dialect.name != 'postgresql':
+        pytest.skip('SQLite lets no other connection write while a unit is open')
+    payload_json, checksum = canonical_payload(payload)
+    _execute(
+        f'UPDATE {_table(label)} SET payload_json = :payload, checksum = :checksum WHERE id = :id',
+        payload=payload_json, checksum=checksum, id=str(record_id),
+    )
+
+
+def test_a_payout_of_the_same_amount_committed_by_another_connection_is_counted(sheet):
+    _seal('balance_sheet', BALANCE_SHEET_ID, dict(sheet))
+    peer = copy.deepcopy(dict(sheet))
+    peer['claims_reserve'] = 900.0
+    peer['transactions'].append({'tx_id': 'PEER', 'category': 'claims_paid', 'amount': 100.0})
+
+    with money_uow(label='test'):
+        sheet['claims_reserve'] -= 100.0
+        sheet['transactions'].append({'tx_id': 'MINE', 'category': 'claims_paid', 'amount': 100.0})
+        _another_connection_stores('balance_sheet', BALANCE_SHEET_ID, peer)
+
+    stored = _stored('balance_sheet', BALANCE_SHEET_ID)
+    assert stored['claims_reserve'] == 800.0
+    assert [tx['tx_id'] for tx in stored['transactions']] == ['PEER', 'MINE']
+    assert dict(sheet) == stored
+
+
+def test_a_wallet_committed_by_another_connection_during_the_unit_refuses_it(wallets):
+    record = _wallet(100.0)
+    wallets['C1'] = record
+    _seal('health_wallets', 'C1', record)
+    peer = {'balance': 140.0, 'transactions': [{'id': 'PEER', 'amount': 40.0}], 'last_updated': 'peer'}
+
+    with pytest.raises(UnitOfWorkError) as refused:
+        with money_uow(label='test'):
+            wallets['C1']['balance'] -= 30.0
+            _another_connection_stores('health_wallets', 'C1', peer)
+
+    assert refused.value.reason == 'conflict'
+    assert record == _wallet(100.0)
+    assert _stored('health_wallets', 'C1') == peer
+
+
 class _MovesTheBookBeforeCommit:
     """Runs ``move`` once the unit's rows are written and before they are stored."""
 
