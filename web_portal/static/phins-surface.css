@@ -64,13 +64,14 @@ body.phins-unified .phins-nav {
 }
 
 /* Pill navigation, the customer dashboard's header language.
-   Opt in with <nav class="phins-nav phins-nav-pills">. */
+   Opt in with <nav class="phins-nav phins-nav-pills">. Only the nav's own links and the
+   Assessments toggle are pills; the links inside the Assessments menu keep the menu's style. */
 body.phins-unified .phins-nav.phins-nav-pills {
   justify-content: flex-end;
   gap: 0.35rem 0.45rem;
 }
 
-body.phins-unified .phins-nav.phins-nav-pills a,
+body.phins-unified .phins-nav.phins-nav-pills > a,
 body.phins-unified .phins-nav.phins-nav-pills .assessments-nav-toggle {
   padding: 0.4rem 0.8rem;
   text-decoration: none;
@@ -85,18 +86,18 @@ body.phins-unified .phins-nav.phins-nav-pills .assessments-nav-toggle {
   transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
-body.phins-unified .phins-nav.phins-nav-pills a:hover,
+body.phins-unified .phins-nav.phins-nav-pills > a:hover,
 body.phins-unified .phins-nav.phins-nav-pills .assessments-nav-toggle:hover {
   border-color: rgba(127, 178, 255, 0.28);
 }
 
-body.phins-unified .phins-nav.phins-nav-pills a.active,
+body.phins-unified .phins-nav.phins-nav-pills > a.active,
 body.phins-unified .phins-nav.phins-nav-pills .assessments-nav-toggle.active,
 body.phins-unified .phins-nav.phins-nav-pills .assessments-nav.open .assessments-nav-toggle {
   border-color: transparent;
 }
 
-body.phins-unified .phins-nav.phins-nav-pills a.btn-logout {
+body.phins-unified .phins-nav.phins-nav-pills > a.btn-logout {
   padding: 0.4rem 0.95rem;
   font-weight: 600;
 }
