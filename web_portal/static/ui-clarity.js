@@ -612,6 +612,10 @@
         padding: 8px 10px;
         font-size: 0.84rem;
         outline: none;
+        /* Lets the field shrink, so Ask and Mic stay inside the panel on a phone. */
+        min-width: 0;
+        width: 100%;
+        box-sizing: border-box;
       }
       .phins-vqa-ask,
       #${VQA_VOICE_BTN_ID} {
@@ -660,10 +664,38 @@
       .phins-vqa-action-btn:hover {
         background: rgba(255,255,255,0.26);
       }
+      /* Docked in the header (body[data-phins-vqa="header"]): the button sits in the
+         navigation and the panel hangs under the header, so neither covers the page. */
+      #${FLOATING_BAR_ID}.phins-vqa-docked {
+        position: static;
+        display: inline-flex;
+        align-items: center;
+      }
+      #${FLOATING_BAR_ID}.phins-vqa-docked #${VQA_TOGGLE_ID} {
+        padding: 0.4rem 0.95rem;
+        font-size: 0.82rem;
+        font-weight: 600;
+        letter-spacing: 0;
+        line-height: 1.2;
+        white-space: nowrap;
+        box-shadow: none !important;
+      }
+      #${FLOATING_BAR_ID}.phins-vqa-docked.open #${VQA_TOGGLE_ID} {
+        display: inline-block;
+      }
+      #${FLOATING_BAR_ID}.phins-vqa-docked #${VQA_PANEL_ID} {
+        position: absolute;
+        top: calc(100% + 8px);
+        right: 16px;
+        z-index: 2140;
+      }
       @media (max-width: 768px) {
         #${FLOATING_BAR_ID} {
           right: 10px;
           bottom: 10px;
+        }
+        #${FLOATING_BAR_ID}.phins-vqa-docked #${VQA_PANEL_ID} {
+          right: 8px;
         }
         #${VQA_PANEL_ID} {
           width: min(310px, calc(100vw - 16px));
@@ -1224,6 +1256,34 @@
     }
   }
 
+  // A page whose content runs to the bottom-right corner (a report, a table)
+  // opts in with <body data-phins-vqa="header">. The header must be the
+  // positioned ancestor the panel hangs from; without one the bar floats.
+  function headerDockForVoiceBar() {
+    if (!document.body || document.body.getAttribute("data-phins-vqa") !== "header") return null;
+    const nav = document.querySelector(".phins-header .phins-nav");
+    if (!nav) return null;
+    const header = nav.closest(".phins-header");
+    const position = header ? window.getComputedStyle(header).position : "static";
+    return position === "static" ? null : nav;
+  }
+
+  function placeVoiceBar(container) {
+    const nav = headerDockForVoiceBar();
+    if (!nav) {
+      container.classList.remove("phins-vqa-docked");
+      if (container.parentElement !== document.body) document.body.appendChild(container);
+      return;
+    }
+    container.classList.add("phins-vqa-docked");
+    const logout = nav.querySelector(".btn-logout");
+    if (logout && logout.parentElement === nav) {
+      if (container.nextElementSibling !== logout || container.parentElement !== nav) nav.insertBefore(container, logout);
+    } else if (container.parentElement !== nav) {
+      nav.appendChild(container);
+    }
+  }
+
   function ensureFloatingBar() {
     if (isEmbeddedFrame()) {
       removeFloatingBar();
@@ -1276,7 +1336,7 @@
         <div id="${VQA_ACTIONS_ID}" class="phins-vqa-actions"></div>
       </div>
     `;
-    document.body.appendChild(container);
+    placeVoiceBar(container);
 
     const toggle = document.getElementById(VQA_TOGGLE_ID);
     const minimize = document.getElementById("phins-vqa-minimize");
@@ -1284,10 +1344,16 @@
     const voiceBtn = document.getElementById(VQA_VOICE_BTN_ID);
     const input = document.getElementById(VQA_INPUT_ID);
 
-    const openBar = () => container.classList.add("open");
-    const closeBar = () => container.classList.remove("open");
-    toggle?.addEventListener("click", openBar);
-    minimize?.addEventListener("click", closeBar);
+    const setOpen = (open) => {
+      container.classList.toggle("open", open);
+      toggle?.setAttribute("aria-expanded", open ? "true" : "false");
+    };
+    toggle?.setAttribute("aria-expanded", "false");
+    toggle?.setAttribute("aria-controls", VQA_PANEL_ID);
+    // Floating, the toggle is hidden while the panel is open. Docked it stays in
+    // the navigation, so a second press closes the panel.
+    toggle?.addEventListener("click", () => setOpen(!container.classList.contains("open")));
+    minimize?.addEventListener("click", () => setOpen(false));
     askBtn?.addEventListener("click", () => dispatchFloatingQuery(input?.value || ""));
     voiceBtn?.addEventListener("click", startFloatingVoiceInput);
     input?.addEventListener("keypress", (event) => {

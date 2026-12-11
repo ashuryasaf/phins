@@ -71,7 +71,7 @@
   <link rel="stylesheet" href="/phins-theme.css">
   <link rel="stylesheet" href="/phins-surface.css">
 </head>
-<body class="phins-unified">
+<body class="phins-unified" data-phins-vqa="header">
 
 <header class="phins-header">
   <div class="phins-header-inner">
@@ -79,7 +79,7 @@
       <div class="phins-logo-icon"><img src="/phins-logo.svg" alt="PHINS emblem" style="width:78%;height:78%;object-fit:contain;display:block;"></div>
       <span class="phins-logo-text">PHINS</span>
     </a>
-    <nav class="phins-nav">
+    <nav class="phins-nav phins-nav-pills">
       <a href="/dashboard.html" data-phins-role-home="dashboard">Dashboard</a>
       <a href="/assessment-center.html">Assessment Center</a>
       <a href="/documents.html#archive">Document archive</a>
@@ -128,8 +128,9 @@
           </div>
         </div>
         <div class="vault-status" id="upload-status" role="status"></div>
-        <p class="vault-hint">A file is stored once with its SHA-256 through the Assessment Center upload. The report reads
-          the stored bytes and withholds a file whose checksum no longer matches.</p>
+        <p class="vault-hint">A file is stored once with its SHA-256 through the Assessment Center upload. After an upload
+          this page compares that stored checksum with the file you chose. The report reads the stored bytes and
+          withholds a file whose checksum no longer matches.</p>
       </div>
 
       <div class="vault-card">
@@ -170,6 +171,10 @@
   var STAFF_ROLES = ['admin', 'underwriter', 'underwriting_admin', 'claims', 'claims_adjuster', 'claims_agent', 'claims_manager'];
   var role = String(STORED.role || '').toLowerCase();
   var customerId = '';
+  var reportRequests = 0;
+  var reportShown = { key: null, request: 0 };
+  var uploading = false;
+  var lateFiles = [];
   var documentHtml = '';
 
   if (!TOKEN) { window.location.href = '/login.html'; return; }
@@ -250,59 +255,153 @@
     $('open-document').disabled = false;
   }
 
+  // Whose report the page is showing: the chosen customer for staff, the caller's own otherwise.
+  function reportKey() { return isStaff() ? customerId : 'me'; }
+
   function loadReport() {
-    if (!customerId && isStaff()) { setStatus('report-status', 'Choose a customer first.', 'error'); return Promise.resolve(); }
+    if (!customerId && isStaff()) { setStatus('report-status', 'Choose a customer first.', 'error'); return Promise.resolve(null); }
     setStatus('report-status', 'Reading the stored documents…');
-    var target = isStaff() ? encodeURIComponent(customerId) : 'me';
+    // The report this request is for. An answer that arrives after another
+    // customer was chosen is not shown under that customer. A report is shown
+    // unless a later request's report for the same reader is already on the
+    // page, so the page never goes back to an earlier report and never drops
+    // one that is newer than what it shows. Only the latest request reports a failure.
+    var asked = reportKey();
+    var request = ++reportRequests;
+    var target = isStaff() ? encodeURIComponent(asked) : 'me';
     return api('/api/vault/customer/' + target + '/reports/medical').then(function (response) {
       return response.json().then(function (body) { return { ok: response.ok, status: response.status, body: body }; });
     }).then(function (reply) {
-      if (reply.status === 401) { window.location.href = '/login.html'; return; }
-      if (!reply.ok) { setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error'); return; }
+      if (reply.status === 401) { window.location.href = '/login.html'; return null; }
+      if (asked !== reportKey()) return null;
+      if (!reply.ok) {
+        if (request === reportRequests) setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error');
+        return null;
+      }
+      // Still this customer's report, so the caller may compare an upload with it.
+      if (reportShown.key === asked && request < reportShown.request) return reply.body.report;
+      reportShown = { key: asked, request: request };
       render(reply.body);
       var when = new Date(reply.body.report.generated_at);
       setStatus('report-status', 'Assembled ' + (isNaN(when) ? reply.body.report.generated_at : when.toLocaleString()) +
         ' from the stored documents.', 'ok');
       if (isStaff()) {
         var url = new URL(window.location.href);
-        url.searchParams.set('customer_id', customerId);
+        url.searchParams.set('customer_id', asked);
         window.history.replaceState({}, '', url);
       }
-    }).catch(function () { setStatus('report-status', 'The report could not be assembled.', 'error'); });
+      return reply.body.report;
+    }).catch(function () {
+      if (asked === reportKey() && request === reportRequests) setStatus('report-status', 'The report could not be assembled.', 'error');
+      return null;
+    });
   }
 
-  function readBase64(file) {
+  function readBytes(file) {
     return new Promise(function (resolve, reject) {
       var reader = new FileReader();
-      reader.onload = function () { resolve(String(reader.result).split(',')[1] || ''); };
+      reader.onload = function () { resolve(reader.result); };
       reader.onerror = reject;
-      reader.readAsDataURL(file);
+      reader.readAsArrayBuffer(file);
     });
+  }
+
+  function toBase64(buffer) {
+    var bytes = new Uint8Array(buffer), parts = [], step = 0x8000;
+    for (var i = 0; i < bytes.length; i += step) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  // SHA-256 of the bytes that are sent. '' where the browser has no Web Crypto (a page not on https).
+  function sha256Hex(buffer) {
+    var subtle = window.crypto && window.crypto.subtle;
+    if (!subtle || !subtle.digest) return Promise.resolve('');
+    return subtle.digest('SHA-256', buffer).then(function (digest) {
+      return Array.prototype.map.call(new Uint8Array(digest), function (byte) {
+        return ('0' + byte.toString(16)).slice(-2);
+      }).join('');
+    }).catch(function () { return ''; });
+  }
+
+  // Compares each stored copy with the file that was chosen. Nothing is written or repaired here.
+  function compareStored(stored, report) {
+    var rows = {}, result = { matched: [], differs: [], notCompared: [] };
+    ((report && report.documents) || []).forEach(function (doc) { rows[doc.document_id] = doc; });
+    stored.forEach(function (item) {
+      var row = rows[item.documentId];
+      if (!item.sha256) result.notCompared.push(item.name + ' (this browser could not compute its checksum)');
+      else if (!row || !row.sha256) result.notCompared.push(item.name + ' (not listed in this report)');
+      else if (String(row.sha256).toLowerCase() !== item.sha256) result.differs.push(item.name + ' (stored checksum differs from your file)');
+      else if (row.integrity !== 'verified') result.differs.push(item.name + ' (stored bytes no longer match their checksum)');
+      else result.matched.push(item.name);
+    });
+    return result;
+  }
+
+  function uploadSummary(stored, failed, report) {
+    var check = compareStored(stored, report), parts = [stored.length + ' stored.'];
+    if (stored.length && check.matched.length === stored.length) {
+      parts.push(stored.length === 1 ? 'The stored checksum matches the file you chose.'
+        : 'Each stored checksum matches the file you chose.');
+    } else if (check.matched.length) {
+      parts.push(check.matched.length + ' stored checksums match the files you chose.');
+    }
+    if (check.differs.length) parts.push('Do not rely on: ' + check.differs.join('; ') + '. Nothing was overwritten.');
+    if (check.notCompared.length) parts.push('Not compared with your file: ' + check.notCompared.join('; ') + '.');
+    if (failed.length) parts.push('Not stored: ' + failed.join('; ') + '.');
+    var kind = (failed.length || check.differs.length) ? 'error' : (check.notCompared.length ? '' : 'ok');
+    return { message: parts.join(' '), kind: kind };
+  }
+
+  // While files are being stored and compared, the customer cannot be changed and
+  // a second set of files cannot be started.
+  function holdCustomer(held) {
+    uploading = held;
+    ['customer-select', 'customer-id', 'open-customer', 'choose-files'].forEach(function (id) { $(id).disabled = held; });
   }
 
   function upload(files) {
     files = Array.prototype.slice.call(files || []);
-    if (!files.length) return;
-    if (isStaff() && !customerId) { setStatus('upload-status', 'Choose a customer first.', 'error'); return; }
-    var done = 0, failed = [];
+    if (!files.length) return Promise.resolve();
+    if (uploading) {
+      // Reported with the upload that is running, so a file that was not sent is never passed over in silence.
+      files.forEach(function (file) { lateFiles.push(file.name + ': added while another upload was running, not sent'); });
+      return Promise.resolve();
+    }
+    if (isStaff() && !customerId) { setStatus('upload-status', 'Choose a customer first.', 'error'); return Promise.resolve(); }
+    // Every file of this upload is stored for, and compared with the report of, the customer chosen now.
+    var owner = customerId, stored = [], failed = [];
+    lateFiles = [];
+    holdCustomer(true);
     setStatus('upload-status', 'Storing 0 of ' + files.length + '…');
-    files.reduce(function (chain, file) {
-      return chain.then(function () { return readBase64(file); }).then(function (data) {
+    return files.reduce(function (chain, file) {
+      var chosen = '';
+      return chain.then(function () { return readBytes(file); }).then(function (buffer) {
+        return sha256Hex(buffer).then(function (digest) { chosen = digest; return toBase64(buffer); });
+      }).then(function (data) {
         return api('/api/assessment-center/upload', { method: 'POST', body: JSON.stringify({
-          file_name: file.name, file_data_b64: data, mime_type: file.type || '', category: 'medical', customer_id: customerId
+          file_name: file.name, file_data_b64: data, mime_type: file.type || '', category: 'medical', customer_id: owner
         }) });
       }).then(function (response) {
-        if (response.ok) { done += 1; return null; }
-        return response.json().catch(function () { return {}; }).then(function (body) { failed.push(file.name + ': ' + (body.error || response.status)); });
+        // The answer is always read to its end: it names the stored document, and a
+        // response left unread is cancelled by the browser.
+        return response.json().catch(function () { return {}; }).then(function (body) {
+          if (response.ok && body.document_id) stored.push({ name: file.name, documentId: body.document_id, sha256: chosen });
+          else failed.push(file.name + ': ' + (body.error || (response.ok ? 'no document id returned' : response.status)));
+        });
       }).catch(function () { failed.push(file.name + ': not sent'); }).then(function () {
-        setStatus('upload-status', 'Storing ' + (done + failed.length) + ' of ' + files.length + '…');
+        setStatus('upload-status', 'Storing ' + (stored.length + failed.length) + ' of ' + files.length + '…');
       });
     }, Promise.resolve()).then(function () {
-      if (failed.length) setStatus('upload-status', done + ' stored. Not stored: ' + failed.join('; '), 'error');
-      else setStatus('upload-status', done + ' stored with their checksums.', 'ok');
       $('file-input').value = '';
+      setStatus('upload-status', 'Comparing the stored copies with your files…');
       return loadReport();
-    });
+    }).then(function (report) {
+      var summary = uploadSummary(stored, failed.concat(lateFiles), report);
+      setStatus('upload-status', summary.message, summary.kind);
+    }).then(function () { holdCustomer(false); }, function () { holdCustomer(false); });
   }
 
   $('choose-files').addEventListener('click', function () { $('file-input').click(); });
@@ -328,10 +427,12 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
   });
   $('open-customer').addEventListener('click', function () {
+    if (uploading) return;
     customerId = $('customer-id').value.trim() || $('customer-select').value;
     loadReport();
   });
   $('customer-select').addEventListener('change', function () {
+    if (uploading) { this.value = customerId; return; }
     $('customer-id').value = '';
     customerId = this.value;
     loadReport();
@@ -367,7 +468,12 @@
           select.innerHTML = '<option value="">— choose —</option>' + items.map(function (item) {
             return '<option value="' + esc(item.customer_id) + '">' + esc(item.customer_id) + '</option>';
           }).join('');
-          if (wanted) {
+          // A customer staff opened while this list was loading stays chosen: the
+          // address the page was opened with does not replace it, least of all mid-upload.
+          if (customerId) {
+            select.value = customerId;
+            if (select.value !== customerId) select.value = '';
+          } else if (wanted) {
             customerId = wanted;
             select.value = wanted;
             if (select.value !== wanted) $('customer-id').value = wanted;

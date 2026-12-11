@@ -28075,6 +28075,17 @@ For claims or questions, please contact:
             marketing_state = marketing_state_dict()
             requested_campaign_id = str(qs.get('campaign_id', [''])[0]).strip()
             latest_campaign = get_marketing_campaign_entry(requested_campaign_id)
+            if not latest_campaign and not requested_campaign_id:
+                # Nothing generated yet is an empty answer. 404 is for a named campaign that is not there.
+                self._set_json_headers(200)
+                self.wfile.write(json.dumps({
+                    'success': True,
+                    'latest_campaign': None,
+                    'published_count': len(marketing_state.get('published_campaigns', [])),
+                    'social_connections': marketing_state.get('social_connections', {}),
+                    'video_job_summary': {'total': 0, 'completed': 0, 'active': 0, 'failed': 0},
+                }, default=str).encode('utf-8'))
+                return
             if not latest_campaign:
                 self._set_json_headers(404)
                 self.wfile.write(json.dumps({'error': 'No generated campaign found'}).encode('utf-8'))
@@ -36930,7 +36941,13 @@ For claims or questions, please contact:
                     projection_months=projection_months
                 )
                 
-                if not projections:
+                # A customer who has no policy yet reads their own schedule as an
+                # empty one (200). Every other empty answer stays 404, so no other
+                # caller learns from this route whether a customer is on record.
+                own_empty_schedule = bool(
+                    role == 'customer' and session_customer_id and not policy_id
+                    and billing_projection_service.resolve_customer_id(session_customer_id) == session_customer_id)
+                if not projections and not own_empty_schedule:
                     self._set_json_headers(404)
                     self.wfile.write(json.dumps({
                         'error': 'No projections found for customer',
@@ -68616,7 +68633,12 @@ For claims or questions, please contact:
                     include_all_policies=include_all_policies
                 )
                 
-                if not projections:
+                # Same rule as the GET: only a customer reading their own schedule
+                # gets an empty one; every other empty answer stays 404.
+                own_empty_schedule = bool(
+                    role == 'customer' and session_customer_id and not policy_id
+                    and billing_projection_service.resolve_customer_id(session_customer_id) == session_customer_id)
+                if not projections and not own_empty_schedule:
                     self._set_json_headers(404)
                     self.wfile.write(json.dumps({
                         'error': 'No projections found for customer',

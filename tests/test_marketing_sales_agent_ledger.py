@@ -399,6 +399,31 @@ class TestHttpWiring:
         assert third['latest_campaign']['lifecycle_status'] == 'published'
         assert third['latest_campaign']['integrity']['ledger_anchor']['entry_id'] == anchor['entry_id']
 
+    def test_latest_with_nothing_generated_is_an_empty_answer_not_an_error(self, admin_token, portal):
+        base = self._base()
+        state = portal.marketing_state_dict()
+        kept = copy.deepcopy(state)
+        try:
+            for key in ('latest_campaign', 'campaign_store', 'campaign_order', 'published_campaigns'):
+                state.pop(key, None)
+            status, empty = _http(f'{base}/api/admin/marketing-sales-agent/latest', token=admin_token)
+            assert status == 200, empty
+            assert empty['success'] is True and empty['latest_campaign'] is None
+            assert empty['published_count'] == 0
+            assert empty['video_job_summary'] == {'total': 0, 'completed': 0, 'active': 0, 'failed': 0}
+            assert not state.get('latest_campaign') and not state.get('campaign_store')
+
+            # A campaign asked for by name that is not there is still not found.
+            status, missing = _http(f'{base}/api/admin/marketing-sales-agent/latest?campaign_id=MKT-NOT-THERE',
+                                    token=admin_token)
+            assert status == 404 and missing == {'error': 'No generated campaign found'}
+
+            status, refused = _http(f'{base}/api/admin/marketing-sales-agent/latest')
+            assert status in (401, 403) and 'error' in refused
+        finally:
+            state.clear()
+            state.update(kept)
+
     def test_publish_of_a_tampered_stored_plan_is_refused_with_no_side_effects(self, admin_token, portal):
         base = self._base()
         q = 'vertical=investments&objective=cross_sell&persona=founders&networks=youtube'

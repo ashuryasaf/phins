@@ -3656,7 +3656,7 @@ Notes:
                 if (data?.latest_campaign?.campaign) {
                     renderGrowthBridgeCampaign(data.latest_campaign, data.video_job_summary || null);
                 } else {
-                    setGrowthStatus('No campaign payload returned by server.');
+                    setGrowthStatus('No campaign found yet. Go to Admin \u2192 Growth/Media \u2192 "Generate Agent Plan" to create one.');
                 }
             } catch (e) {
                 setGrowthStatus('Error loading campaign: ' + e.message);

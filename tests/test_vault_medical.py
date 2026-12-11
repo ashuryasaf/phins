@@ -659,8 +659,10 @@ def _keep_sessions() -> None:
 
 def _session(role: str, username: str, customer_id=None) -> dict:
     token = f"phins_vault-{role}-{customer_id or 'staff'}"
-    portal.SESSIONS[token] = {"username": username, "role": role, "customer_id": customer_id,
-                              "expires": "2099-01-01T00:00:00"}
+    # Stamped as a login is, so the session holds after an earlier test's crisis drop.
+    portal.SESSIONS[token] = portal._stamp_session_payload(
+        {"username": username, "role": role, "customer_id": customer_id,
+         "expires": "2099-01-01T00:00:00"})
     if role == "customer":
         portal.USERS[username] = {**portal.hash_password("does-not-matter"), "role": "customer",
                                   "name": "Daniel Levi", "customer_id": customer_id}
@@ -760,12 +762,23 @@ def test_the_page_is_served_in_the_unified_shell_and_linked():
     page = requests.get(f"{BASE_URL}/vault-report.html")
     assert page.status_code == 200
     html = page.text
-    assert '<body class="phins-unified">' in html
+    assert '<body class="phins-unified" data-phins-vqa="header">' in html
     for asset in ("/phins-theme.css", "/phins-surface.css", "/ui-clarity.js", "/assessments-nav.js", "/phins-logo.svg"):
         assert asset in html
     assert "/api/vault/customer/" in html and "/api/assessment-center/upload" in html
     assert "mislaka" not in html.lower()
-    assert 'href="/vault-report.html"' in requests.get(f"{BASE_URL}/assessment-center.html").text
+    assessment_center = requests.get(f"{BASE_URL}/assessment-center.html").text
+    assert 'href="/vault-report.html"' in assessment_center
+
+    # Both headers use the dashboard's pill navigation, from the shared surface stylesheet.
+    for served in (html, assessment_center):
+        assert '<nav class="phins-nav phins-nav-pills">' in served
+    surface = requests.get(f"{BASE_URL}/phins-surface.css").text
+    # Only the nav's own links are pills: the Assessments menu inside the nav keeps its own links.
+    assert ".phins-nav-pills a" not in surface
+    pills = surface[surface.index("body.phins-unified .phins-nav.phins-nav-pills > a,"):]
+    assert "text-decoration: none;" in pills[:pills.index("}")]
+    assert "border-radius: 8px;" in pills[:pills.index("}")]
 
     from security import access_hierarchy
     assert "/vault-report.html" in access_hierarchy.SHARED_OPERATIONAL_PAGES
@@ -778,6 +791,325 @@ def test_the_page_offers_the_staff_view_to_every_role_the_api_serves():
     listed = re.search(r"var STAFF_ROLES = \[([^\]]*)\];", html)
     assert listed, "the page no longer lists its staff roles"
     assert set(re.findall(r"'([a-z_]+)'", listed.group(1))) == set(api_customer_vault.MEDICAL_STAFF_ROLES)
+
+
+def _page_function(html: str, name: str) -> str:
+    """The source of one top-level function of the page script."""
+    start = html.index(f"  function {name}(")
+    depth = 0
+    for position in range(html.index("{", start), len(html)):
+        depth += {"{": 1, "}": -1}.get(html[position], 0)
+        if depth == 0:
+            return html[start:position + 1]
+    raise AssertionError(f"{name} is not closed")
+
+
+def _run_page_script(body: str, functions=("toBase64", "sha256Hex", "compareStored", "uploadSummary")):
+    import subprocess
+
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    script = "\n".join([_page_function(html, name) for name in functions] + [body])
+    completed = subprocess.run(["node", "--input-type=module", "-e", script], check=False,
+                               capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def test_the_page_hashes_and_sends_the_same_bytes():
+    import hashlib
+
+    payload = bytes(range(256)) * 400  # crosses the base64 chunk boundary
+    result = _run_page_script(f"""
+        const bytes = new Uint8Array({len(payload)});
+        for (let i = 0; i < bytes.length; i++) bytes[i] = i % 256;
+        global.window = {{ crypto: globalThis.crypto }};
+        const withCrypto = await sha256Hex(bytes.buffer);
+        global.window = {{}};
+        const withoutCrypto = await sha256Hex(bytes.buffer);
+        console.log(JSON.stringify({{ sha: withCrypto, none: withoutCrypto, b64: toBase64(bytes.buffer) }}));
+    """)
+    assert result["sha"] == hashlib.sha256(payload).hexdigest()
+    assert result["b64"] == base64.b64encode(payload).decode("ascii")
+    assert result["none"] == ""
+
+
+def test_the_page_says_a_checksum_matches_only_when_it_compared_it():
+    good, other = "a" * 64, "b" * 64
+    result = _run_page_script(f"""
+        const report = {{ documents: [
+          {{ document_id: 'DOC-1', sha256: '{good.upper()}', integrity: 'verified' }},
+          {{ document_id: 'DOC-2', sha256: '{other}', integrity: 'verified' }},
+          {{ document_id: 'DOC-3', sha256: '{good}', integrity: 'checksum_mismatch' }},
+        ] }};
+        const file = (name, id, sha) => ({{ name, documentId: id, sha256: sha }});
+        console.log(JSON.stringify({{
+          matched: uploadSummary([file('a.pdf', 'DOC-1', '{good}')], [], report),
+          differs: uploadSummary([file('a.pdf', 'DOC-1', '{good}'), file('b.pdf', 'DOC-2', '{good}')], [], report),
+          withheld: uploadSummary([file('c.pdf', 'DOC-3', '{good}')], [], report),
+          noCrypto: uploadSummary([file('a.pdf', 'DOC-1', '')], [], report),
+          notListed: uploadSummary([file('d.pdf', 'DOC-9', '{good}')], [], report),
+          noReport: uploadSummary([file('a.pdf', 'DOC-1', '{good}')], [], null),
+          failed: uploadSummary([file('a.pdf', 'DOC-1', '{good}')], ['e.pdf: 400'], report),
+          nothing: uploadSummary([], ['e.pdf: not sent'], report),
+        }}));
+    """)
+    assert result["matched"] == {"message": "1 stored. The stored checksum matches the file you chose.", "kind": "ok"}
+
+    differs = result["differs"]
+    assert differs["kind"] == "error"
+    assert "b.pdf (stored checksum differs from your file)" in differs["message"]
+    assert "1 stored checksums match" in differs["message"] and "Nothing was overwritten" in differs["message"]
+
+    assert result["withheld"]["kind"] == "error"
+    assert "c.pdf (stored bytes no longer match their checksum)" in result["withheld"]["message"]
+
+    for case in ("noCrypto", "notListed", "noReport"):
+        assert result[case]["kind"] == "", case
+        assert "match" not in result[case]["message"], case
+        assert "Not compared with your file" in result[case]["message"], case
+
+    assert result["failed"]["kind"] == "error" and "Not stored: e.pdf: 400." in result["failed"]["message"]
+    assert "The stored checksum matches" in result["failed"]["message"]
+    assert result["nothing"] == {"message": "0 stored. Not stored: e.pdf: not sent.", "kind": "error"}
+
+
+_PAGE_STATE = """
+    var customerId = 'CUST-A', uploading = false, lateFiles = [], staff = true, reportRequests = 0,
+        reportShown = { key: null, request: 0 };
+    const elements = {}, statuses = {}, rendered = [], renderedDocuments = [], posts = [], reportCalls = [], waiting = [];
+    function $(id) { return elements[id] || (elements[id] = { disabled: false, value: '' }); }
+    function isStaff() { return staff; }
+    function setStatus(id, text, kind) { statuses[id] = { text, kind: kind || '' }; }
+    function render(body) {
+      rendered.push(body.report.customer_id);
+      renderedDocuments.push((body.report.documents || []).map((row) => row.document_id));
+    }
+    function readBytes(file) { return Promise.resolve(file.name); }
+    function sha256Hex(name) { return Promise.resolve('sha-' + name); }
+    function toBase64(name) { return 'b64-' + name; }
+    global.window = { location: { href: 'http://phins.test/vault-report.html' }, history: { replaceState() {} } };
+    const answer = (status, body) => ({ ok: status < 400, status, json: () => Promise.resolve(body) });
+    // Each request waits until the test lets it through, so the test decides what happens in between.
+    function api(path, options) {
+      return new Promise((resolve) => waiting.push({ path, body: options && JSON.parse(options.body), resolve }));
+    }
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    async function next() { await settle(); return waiting.shift(); }
+"""
+
+
+def test_an_upload_stays_with_the_customer_chosen_when_it_started():
+    result = _run_page_script(_PAGE_STATE + """
+        const locks = () => ['customer-select', 'customer-id', 'open-customer', 'choose-files'].map((id) => $(id).disabled);
+        const done = upload([{ name: 'a.pdf', type: 'application/pdf' }, { name: 'b.pdf', type: 'application/pdf' }]);
+        const first = await next();
+        const lockedDuring = locks(), uploadingDuring = uploading;
+        // Files dropped while the upload runs are not sent, and are reported.
+        await upload([{ name: 'late.pdf', type: 'application/pdf' }]);
+        // Even if the selection moved, the remaining files go to the first customer.
+        customerId = 'CUST-B';
+        first.resolve(answer(201, { document_id: 'DOC-a' }));
+        const second = await next();
+        customerId = 'CUST-A';
+        second.resolve(answer(201, { document_id: 'DOC-b' }));
+        const report = await next();
+        report.resolve(answer(200, { report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents: [
+          { document_id: 'DOC-a', sha256: 'sha-a.pdf', integrity: 'verified' },
+          { document_id: 'DOC-b', sha256: 'sha-b.pdf', integrity: 'verified' } ] } }));
+        await done;
+        console.log(JSON.stringify({ lockedDuring, uploadingDuring, lockedAfter: locks(), uploadingAfter: uploading,
+          owners: [first.body.customer_id, second.body.customer_id], reportPath: report.path,
+          nothingElseSent: waiting.length === 0, status: statuses['upload-status'] }));
+    """, functions=("reportKey", "compareStored", "uploadSummary", "loadReport", "holdCustomer", "upload"))
+
+    assert result["lockedDuring"] == [True] * 4 and result["uploadingDuring"] is True
+    assert result["lockedAfter"] == [False] * 4 and result["uploadingAfter"] is False
+    assert result["owners"] == ["CUST-A", "CUST-A"]
+    assert result["reportPath"] == "/api/vault/customer/CUST-A/reports/medical"
+    assert result["nothingElseSent"] is True
+    status = result["status"]
+    assert status["kind"] == "error"
+    assert "2 stored. Each stored checksum matches the file you chose." in status["text"]
+    assert "Not stored: late.pdf: added while another upload was running, not sent." in status["text"]
+
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    assert "if (uploading) return;" in html
+    assert "if (uploading) { this.value = customerId; return; }" in html
+
+
+def test_a_report_that_arrives_after_another_customer_was_chosen_is_not_shown():
+    result = _run_page_script(_PAGE_STATE + """
+        const forA = loadReport();
+        const requestA = await next();
+        customerId = 'CUST-B';
+        const forB = loadReport();
+        const requestB = await next();
+        requestB.resolve(answer(200, { report: { customer_id: 'CUST-B', generated_at: '2026-12-11T09:00:00Z', documents: [] } }));
+        const shownB = await forB;
+        requestA.resolve(answer(200, { report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents: [] } }));
+        const shownA = await forA;
+        // An answer that fails late does not put an error under the other customer either.
+        customerId = 'CUST-A';
+        const failing = loadReport();
+        const requestFailing = await next();
+        customerId = 'CUST-B';
+        const before = statuses['report-status'].text;
+        requestFailing.resolve(answer(503, { error: 'The access record could not be written.' }));
+        const shownFailing = await failing;
+        console.log(JSON.stringify({ paths: [requestA.path, requestB.path], rendered,
+          shownA, shownB: shownB && shownB.customer_id, shownFailing,
+          statusKept: statuses['report-status'].text === before }));
+    """, functions=("reportKey", "loadReport"))
+
+    assert result["paths"] == ["/api/vault/customer/CUST-A/reports/medical", "/api/vault/customer/CUST-B/reports/medical"]
+    assert result["rendered"] == ["CUST-B"]
+    assert result["shownB"] == "CUST-B" and result["shownA"] is None and result["shownFailing"] is None
+    assert result["statusKept"] is True
+
+
+def test_a_customers_own_report_is_shown_when_their_id_arrives_while_it_loads():
+    """A customer reads `me`; learning their id meanwhile is not another customer being chosen."""
+    result = _run_page_script(_PAGE_STATE + """
+        staff = false; customerId = '';
+        const own = loadReport();
+        const request = await next();
+        customerId = 'CUST-A';
+        request.resolve(answer(200, { report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents: [] } }));
+        const shown = await own;
+        console.log(JSON.stringify({ path: request.path, rendered, shown: shown && shown.customer_id }));
+    """, functions=("reportKey", "loadReport"))
+
+    assert result == {"path": "/api/vault/customer/me/reports/medical", "rendered": ["CUST-A"], "shown": "CUST-A"}
+
+
+@pytest.mark.parametrize("late_status", [200, 500])
+def test_an_earlier_report_request_that_answers_late_does_not_replace_the_newer_report(late_status):
+    result = _run_page_script(_PAGE_STATE + """
+        staff = false; customerId = '';
+        const report = (documents) => ({ report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents } });
+        const early = loadReport();
+        const earlyRequest = await next();
+        customerId = 'CUST-A';
+        const newer = loadReport();
+        (await next()).resolve(answer(200, report([{ document_id: 'DOC-new' }])));
+        await newer;
+        const statusAfterNewer = statuses['report-status'];
+        earlyRequest.resolve(answer(LATE, LATE === 200 ? report([]) : { error: 'late failure' }));
+        const earlyReport = await early;
+        console.log(JSON.stringify({ renderedDocuments, unchanged: statuses['report-status'] === statusAfterNewer,
+          kind: statuses['report-status'].kind, earlyReport: earlyReport && earlyReport.documents }));
+    """.replace("LATE", str(late_status)), functions=("reportKey", "loadReport"))
+
+    assert result["renderedDocuments"] == [["DOC-new"]]
+    assert result["unchanged"] is True and result["kind"] == "ok"
+    # The caller still gets its own answer, so an upload can be compared with the report it asked for.
+    assert result["earlyReport"] == ([] if late_status == 200 else None)
+
+
+@pytest.mark.parametrize("failure_first", [True, False])
+def test_a_report_newer_than_the_one_on_the_page_is_shown_even_when_a_later_request_fails(failure_first):
+    result = _run_page_script(_PAGE_STATE + """
+        staff = false;
+        const report = (documents) => ({ report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents } });
+        const first = loadReport();
+        (await next()).resolve(answer(200, report([])));
+        await first;
+        const second = loadReport(), secondRequest = await next();
+        const third = loadReport(), thirdRequest = await next();
+        const succeed = () => secondRequest.resolve(answer(200, report([{ document_id: 'DOC-new' }])));
+        const fail = () => thirdRequest.resolve(answer(500, { error: 'later failure' }));
+        if (FAILURE_FIRST) { fail(); await third; succeed(); await second; }
+        else { succeed(); await second; fail(); await third; }
+        console.log(JSON.stringify({ renderedDocuments, status: statuses['report-status'] }));
+    """.replace("FAILURE_FIRST", "true" if failure_first else "false"), functions=("reportKey", "loadReport"))
+
+    assert result["renderedDocuments"] == [[], ["DOC-new"]]
+    # The line under the report is about whichever answer came last.
+    assert result["status"]["kind"] == ("ok" if failure_first else "error")
+
+
+def test_a_report_for_the_customer_staff_went_back_to_is_shown_after_another_customers_report():
+    result = _run_page_script(_PAGE_STATE + """
+        const report = (id) => ({ report: { customer_id: id, generated_at: '2026-12-11T09:00:00Z', documents: [] } });
+        const firstA = loadReport(), requestA = await next();
+        customerId = 'CUST-B';
+        const forB = loadReport();
+        (await next()).resolve(answer(200, report('CUST-B')));
+        await forB;
+        customerId = 'CUST-A';
+        const secondA = loadReport(), failing = await next();
+        requestA.resolve(answer(200, report('CUST-A')));
+        await firstA;
+        failing.resolve(answer(500, { error: 'later failure' }));
+        await secondA;
+        console.log(JSON.stringify({ rendered }));
+    """, functions=("reportKey", "loadReport"))
+
+    assert result["rendered"] == ["CUST-B", "CUST-A"]
+
+
+def test_the_address_the_page_was_opened_with_does_not_replace_a_customer_staff_chose_meanwhile():
+    script = _PAGE_STATE + """
+        var role = 'admin', STORED = {};
+        const esc = (text) => String(text);
+        global.window.location.href = 'http://phins.test/vault-report.html?customer_id=CUST-URL';
+        customerId = CHOSEN;
+        start();
+        (await next()).resolve(answer(200, { role: 'admin' }));
+        const list = await next();
+        const done = CHOSEN ? upload([{ name: 'a.pdf', type: 'application/pdf' }]) : null;
+        const post = CHOSEN ? await next() : null;
+        list.resolve(answer(200, { items: [{ customer_id: 'CUST-URL' }, { customer_id: 'CUST-TYPED' }] }));
+        await settle(); await settle();
+        const afterList = customerId, selected = $('customer-select').value;
+        let reportPath = null;
+        if (post) {
+          post.resolve(answer(201, { document_id: 'DOC-a' }));
+          const report = await next();
+          reportPath = report.path;
+          report.resolve(answer(200, { report: { customer_id: 'CUST-TYPED', generated_at: '2026-12-11T09:00:00Z',
+            documents: [{ document_id: 'DOC-a', sha256: 'sha-a.pdf', integrity: 'verified' }] } }));
+          await done;
+        } else {
+          reportPath = (await next()).path;
+        }
+        console.log(JSON.stringify({ afterList, selected, reportPath, sentFor: post && post.body.customer_id,
+          status: statuses['upload-status'] || null }));
+    """
+    functions = ("reportKey", "compareStored", "uploadSummary", "loadReport", "holdCustomer", "upload", "start")
+
+    chosen = _run_page_script(script.replace("CHOSEN", "'CUST-TYPED'"), functions=functions)
+    assert chosen["afterList"] == "CUST-TYPED" and chosen["selected"] == "CUST-TYPED"
+    assert chosen["sentFor"] == "CUST-TYPED"
+    assert chosen["reportPath"] == "/api/vault/customer/CUST-TYPED/reports/medical"
+    assert chosen["status"] == {"text": "1 stored. The stored checksum matches the file you chose.", "kind": "ok"}
+
+    untouched = _run_page_script(script.replace("CHOSEN", "''"), functions=functions)
+    assert untouched["afterList"] == "CUST-URL" and untouched["selected"] == "CUST-URL"
+    assert untouched["reportPath"] == "/api/vault/customer/CUST-URL/reports/medical"
+
+
+def test_the_upload_answer_names_the_document_the_report_lists_with_the_files_own_checksum(served_customer):
+    """What the page compares: the id the upload returns, and the checksum the report lists for it."""
+    import hashlib
+
+    customer_id, headers = served_customer
+    payload = corpus.MEDICAL_HE.encode("utf-8")
+    stored = requests.post(f"{BASE_URL}/api/assessment-center/upload", headers=headers, json={
+        "file_name": "visit_summary.txt", "mime_type": "text/plain", "category": "medical",
+        "file_data_b64": base64.b64encode(payload).decode("ascii"), "customer_id": customer_id,
+    })
+    assert stored.status_code == 201, stored.text
+    document_id = stored.json()["document_id"]
+    assert document_id
+
+    rows = {row["document_id"]: row for row in requests.get(_url("me"), headers=headers).json()["report"]["documents"]}
+    assert rows[document_id]["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert rows[document_id]["integrity"] == "verified"
+
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    assert "body.document_id" in html and "response.json()" in _page_function(html, "upload")
+    assert "stored with their checksums" not in html
 
 
 def test_text_from_an_uploaded_file_is_escaped_in_the_document(vault):

@@ -63,6 +63,58 @@ body.phins-unified .phins-nav {
   gap: 0.35rem;
 }
 
+/* Pill navigation, the customer dashboard's header language.
+   Opt in with <nav class="phins-nav phins-nav-pills">. Only the nav's own links and the
+   Assessments toggle are pills; the links inside the Assessments menu keep the menu's style. */
+body.phins-unified .phins-nav.phins-nav-pills {
+  justify-content: flex-end;
+  gap: 0.35rem 0.45rem;
+}
+
+body.phins-unified .phins-nav.phins-nav-pills > a,
+body.phins-unified .phins-nav.phins-nav-pills .assessments-nav-toggle {
+  padding: 0.4rem 0.8rem;
+  text-decoration: none;
+  border-radius: 8px;
+  font-size: 0.82rem;
+  font-weight: 500;
+  font-family: 'Inter', sans-serif;
+  line-height: 1.2;
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+body.phins-unified .phins-nav.phins-nav-pills > a:hover,
+body.phins-unified .phins-nav.phins-nav-pills .assessments-nav-toggle:hover {
+  border-color: rgba(127, 178, 255, 0.28);
+}
+
+body.phins-unified .phins-nav.phins-nav-pills > a.active,
+body.phins-unified .phins-nav.phins-nav-pills .assessments-nav-toggle.active,
+body.phins-unified .phins-nav.phins-nav-pills .assessments-nav.open .assessments-nav-toggle {
+  border-color: transparent;
+}
+
+body.phins-unified .phins-nav.phins-nav-pills > a.btn-logout {
+  padding: 0.4rem 0.95rem;
+  font-weight: 600;
+}
+
+/* On a phone the pills run in rows under the logo instead of one column beside it. */
+@media screen and (max-width: 768px) {
+  body.phins-unified .phins-header-inner:not(:has(.phins-header-top)):has(.phins-nav-pills) {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding: 0.6rem 0.9rem;
+  }
+  body.phins-unified .phins-nav.phins-nav-pills {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
 body.phins-unified .phins-logo-icon img,
 body.phins-unified .sidebar-logo img,
 body.phins-unified .fixed-header img.phins-mark {

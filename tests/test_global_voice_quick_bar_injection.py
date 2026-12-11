@@ -1,5 +1,20 @@
+import json
 import os
+import subprocess
+from pathlib import Path
 from urllib.request import urlopen
+
+UI_CLARITY = Path(__file__).resolve().parents[1] / "web_portal" / "static" / "ui-clarity.js"
+
+
+def _js_function(content: str, signature: str) -> str:
+    start = content.index(signature)
+    depth = 0
+    for position in range(content.index("{", start), len(content)):
+        depth += {"{": 1, "}": -1}.get(content[position], 0)
+        if depth == 0:
+            return content[start:position + 1]
+    raise AssertionError(f"{signature} is not closed")
 
 
 def _fetch(path: str) -> str:
@@ -133,3 +148,71 @@ def test_ui_clarity_observer_avoids_floating_self_render_loop():
     assert "targetElement && targetElement.closest && targetElement.closest(`#${FLOATING_BAR_ID}`)" in content
     assert "node.closest && node.closest(`#${FLOATING_BAR_ID}`)" in content
     assert "characterData: true" not in content
+
+
+def test_voice_bar_docks_in_the_header_only_on_a_page_that_asks_for_it():
+    content = UI_CLARITY.read_text(encoding="utf-8")
+    script = "\n".join((
+        _js_function(content, "function headerDockForVoiceBar("),
+        _js_function(content, "function placeVoiceBar("),
+        """
+        function scene({ optIn, position, hasNav = true, hasLogout = true }) {
+          const moves = [];
+          const header = { position };
+          const logout = { name: 'logout' };
+          const nav = {
+            name: 'nav',
+            closest: () => header,
+            querySelector: () => (hasLogout ? logout : null),
+            insertBefore: (node, before) => { node.parentElement = nav; node.nextElementSibling = before; moves.push('before-logout'); },
+            appendChild: (node) => { node.parentElement = nav; node.nextElementSibling = null; moves.push('end-of-nav'); },
+          };
+          logout.parentElement = nav;
+          const body = {
+            name: 'body',
+            getAttribute: (name) => (name === 'data-phins-vqa' ? optIn : null),
+            appendChild: (node) => { node.parentElement = body; node.nextElementSibling = null; moves.push('body'); },
+          };
+          const classes = new Set();
+          const container = {
+            parentElement: null, nextElementSibling: null,
+            classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+          };
+          global.document = { body, querySelector: () => (hasNav ? nav : null) };
+          global.window = { getComputedStyle: (node) => ({ position: node.position }) };
+          placeVoiceBar(container);
+          placeVoiceBar(container);  // a second pass must not move it again
+          return { docked: classes.has('phins-vqa-docked'), parent: container.parentElement.name, moves };
+        }
+        console.log(JSON.stringify({
+          docked: scene({ optIn: 'header', position: 'sticky' }),
+          notAsked: scene({ optIn: null, position: 'sticky' }),
+          otherValue: scene({ optIn: 'off', position: 'sticky' }),
+          staticHeader: scene({ optIn: 'header', position: 'static' }),
+          noNav: scene({ optIn: 'header', position: 'sticky', hasNav: false }),
+          noLogout: scene({ optIn: 'header', position: 'sticky', hasLogout: false }),
+        }));
+        """,
+    ))
+    completed = subprocess.run(["node", "--input-type=module", "-e", script], check=False,
+                               capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+    assert result["docked"] == {"docked": True, "parent": "nav", "moves": ["before-logout"]}
+    assert result["noLogout"] == {"docked": True, "parent": "nav", "moves": ["end-of-nav"]}
+    for case in ("notAsked", "otherValue", "staticHeader", "noNav"):
+        assert result[case] == {"docked": False, "parent": "body", "moves": ["body"]}, case
+
+
+def test_docked_voice_bar_keeps_its_button_and_hangs_the_panel_under_the_header():
+    content = _fetch("/ui-clarity.js")
+    assert "placeVoiceBar(container);" in content
+    assert "#${FLOATING_BAR_ID}.phins-vqa-docked {" in content
+    docked = content[content.index("#${FLOATING_BAR_ID}.phins-vqa-docked {"):content.index("@media (max-width: 768px)")]
+    assert "position: static;" in docked
+    assert "#${FLOATING_BAR_ID}.phins-vqa-docked.open #${VQA_TOGGLE_ID}" in docked
+    assert "top: calc(100% + 8px);" in docked
+    # one press opens, the next closes; the floating bar hides its button while open
+    assert 'setOpen(!container.classList.contains("open"))' in content
+    assert 'data-phins-vqa="header"' in _fetch("/vault-report.html")
+    assert "data-phins-vqa" not in _fetch("/dashboard.html")
