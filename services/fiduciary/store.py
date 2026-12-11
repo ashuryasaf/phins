@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import threading
 from typing import Any, Dict, Iterable, Mapping, MutableMapping, Optional
 
 from services.hydrated_store import db_mode_enabled
@@ -38,6 +39,14 @@ _FIDUCIARY_BASELINE: Dict[str, Dict[str, str]] = {
     'investment_accounts': {},
     'balance_sheet': {},
 }
+
+# Held by ``save_ledger_data`` while it freezes the books and seals the
+# freeze, and by a money unit of work from its start to its end. A freeze is
+# therefore never taken, and a baseline never moved, while a unit is half
+# done. A unit takes it before the platform-ledger chain lock; the save takes
+# it before its own persistence lock.
+FLUSH_GATE = threading.RLock()
+
 
 class FiduciaryBootError(RuntimeError):
     """Fatal fiduciary migrate/hydrate failure in ``db`` mode (abort boot)."""
@@ -73,6 +82,39 @@ def reset_fiduciary_baseline() -> None:
     for book in _FIDUCIARY_BASELINE:
         _FIDUCIARY_BASELINE[book] = {}
 
+
+
+def clear_fiduciary_tables_for_tests() -> int:
+    """Empty the sealed fiduciary tables under ``PHINS_TEST_MODE``.
+
+    Production never calls this. Suites share one database and reuse customer
+    ids; a wallet row left by one test would be read by the next test's money
+    unit, which looks a record up in its sealed row when memory does not hold
+    it. The baselines are cleared with the rows.
+    """
+    if str(os.environ.get('PHINS_TEST_MODE') or '').strip().lower() not in (
+        '1', 'true', 'yes', 'on',
+    ):
+        return 0
+    reset_fiduciary_baseline()
+    if fiduciary_mode() == 'off':
+        return 0
+    try:
+        from database.fiduciary_models import (
+            BalanceSheetCounters, HealthWallet, InvestmentAccount,
+            NftLedgerEntry, WalletWithdrawal,
+        )
+
+        deleted = 0
+        db = _db_manager()
+        with db.session_scope():
+            for model in (HealthWallet, WalletWithdrawal, NftLedgerEntry,
+                          InvestmentAccount, BalanceSheetCounters):
+                deleted += int(db.session.query(model).delete() or 0)
+        return deleted
+    except Exception as exc:
+        logger.warning("fiduciary test clear failed: %s", type(exc).__name__)
+        return 0
 
 
 def fiduciary_baseline(book: str) -> Dict[str, str]:

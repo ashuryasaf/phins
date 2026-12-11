@@ -1189,7 +1189,8 @@ By selecting an investment route, you confirm you understand the risks and benef
                         return True, f"Claim payment {claim_id} already recorded"
                     if str(getattr(entry, "allocation_id", "") or "") == wanted:
                         return True, f"Claim payment {claim_id} already recorded"
-            self._create_ledger_entry(
+            held = len(self.ledger_entries)
+            entry = self._create_ledger_entry(
                 allocation_id=claim_id,
                 policy_id=policy_id,
                 customer_id=customer_id,
@@ -1201,9 +1202,33 @@ By selecting an investment route, you confirm you understand the risks and benef
                 reference_no=claim_id,
                 idempotency_key=f"ae:{self.engine_id}:claim:{claim_id}:risk:credit",
             )
+            if len(self.ledger_entries) > held:
+                self._forget_entry_on_rollback(entry)
             return True, f"Claim payment {claim_id} for ${amount:.2f} recorded"
         except Exception as e:
             return False, f"Error recording claim payment: {str(e)}"
+
+    def _forget_entry_on_rollback(self, entry: AccountingEntry) -> None:
+        """Inside a money unit, take a new entry back out if the unit fails.
+
+        The journal row is in the unit's transaction and goes with it; the
+        entry in memory would otherwise stay and block the retry.
+        """
+        try:
+            from database.ambient import ambient_unit
+            unit = ambient_unit()
+        except Exception:
+            unit = None
+        if unit is None:
+            return
+
+        def forget() -> None:
+            for index in range(len(self.ledger_entries) - 1, -1, -1):
+                if self.ledger_entries[index] is entry:
+                    del self.ledger_entries[index]
+                    return
+
+        unit.on_rollback(forget)
 
     def _create_ledger_entry(self, allocation_id: str, policy_id: str, customer_id: str,
                             entry_date: date, entry_type: EntryType, account_type: AccountType,
