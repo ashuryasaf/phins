@@ -211,7 +211,8 @@ class OpenAICompatibleProvider(LLMProvider):
 
     def __init__(self, endpoint: str, api_key: str, model: str,
                  timeout: float = 20.0, escalation_model: Optional[str] = None, *,
-                 constrain_output: bool = False, max_tokens: Optional[int] = None):
+                 constrain_output: bool = False, max_tokens: Optional[int] = None,
+                 cache_responses: bool = True):
         self.endpoint = endpoint
         self.api_key = api_key
         self.model = model
@@ -224,6 +225,10 @@ class OpenAICompatibleProvider(LLMProvider):
         self.constrain_output = bool(constrain_output)
         #: Upper bound on the reply, when the caller sets one.
         self.max_tokens = max_tokens
+        #: False keeps the prompt and the reply out of the gateway's response
+        #: cache, for a caller that stores the result itself and whose retry
+        #: must ask the model again.
+        self.cache_responses = bool(cache_responses)
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -305,7 +310,7 @@ class OpenAICompatibleProvider(LLMProvider):
             operation="llm_completion",
             agent_id=self.agent_id,
             context=dict(self.call_context or {}),
-            cache_key=gateway.make_cache_key("llm", self.endpoint, payload),
+            cache_key=gateway.make_cache_key("llm", self.endpoint, payload) if self.cache_responses else None,
             cache_when=cache_when,
             usage_from=lambda _content: {
                 "input_tokens": int(usage_box.get("prompt_tokens") or 0),

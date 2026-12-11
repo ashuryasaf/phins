@@ -157,7 +157,9 @@ def build_provider(settings: ReaderConfig, context: Optional[Dict[str, Any]] = N
 
     provider = OpenAICompatibleProvider(
         endpoint=settings.endpoint, api_key=settings.api_key, model=settings.model,
-        timeout=settings.timeout, constrain_output=True, max_tokens=settings.max_tokens)
+        timeout=settings.timeout, constrain_output=True, max_tokens=settings.max_tokens,
+        # Document lines are not left in the gateway's response cache, and a second try asks the model again.
+        cache_responses=False)
     provider.agent_id = AGENT_ID
     provider.call_context = dict(context or {})
     try:
@@ -603,6 +605,12 @@ def read(reading: DocumentReading, customer: Dict[str, Any], *, kind: Dict[str, 
                 "status": PROPOSED,
                 "extractor": f"model:{settings.model}",
             })
+
+    # A reading is written once. One in which the model answered and nothing could be kept would stand in the
+    # way of a second try by the same model, so it is a failed reading: nothing is stored.
+    if dropped and not facts:
+        reasons = sorted({item["reason"] for item in dropped})
+        raise ReadFailed(f"the model returned {len(dropped)} items and none could be kept ({'; '.join(reasons)[:300]})")
 
     facts.sort(key=lambda fact: (fact["line"], fold(fact["label"]), fold(fact["value"])))
     for index, fact in enumerate(facts, start=1):

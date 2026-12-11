@@ -317,6 +317,20 @@ def test_a_failed_batch_fails_the_whole_reading(customer):
     assert NATIONAL_ID not in str(failure.value)
 
 
+def test_a_reply_from_which_nothing_is_kept_is_a_failed_reading(customer):
+    # The model echoes each line as its own name: every item is dropped, and nothing is left to store.
+    echo = [{"label": "Credit score: 742 (scale 300-1000)", "value": "Credit score: 742 (scale 300-1000)", "line": 3},
+            {"label": "ACTIVE FACILITIES", "value": "ACTIVE FACILITIES", "line": 5}]
+    with pytest.raises(model_reader.ReadFailed) as failure:
+        _read_text(corpus.CREDIT_EN, {"CREDIT DATA REPORT": echo}, customer)
+    assert "returned 2 items and none could be kept" in str(failure.value)
+    assert "the value only repeats the name of the item" in str(failure.value)
+    assert NATIONAL_ID not in str(failure.value)
+    # A model that returns nothing at all has been heard: that reading stands, with no proposals.
+    content, _model = _read_text(corpus.CREDIT_EN, {}, customer)
+    assert content["facts"] == [] and content["dropped"] == []
+
+
 # ── The provider ──────────────────────────────────────────────────────────────
 
 class _Model(BaseHTTPRequestHandler):
@@ -380,6 +394,19 @@ def test_the_assessment_ai_request_is_unchanged(model_server):
     sent = _Model.requests_seen[0]
     assert sent["authorization"] == "Bearer secret"
     assert set(sent["body"]) == {"model", "messages", "temperature"}
+    # The same prompt again is answered from the gateway's response cache, as before.
+    provider.structured_completion("system", "user", {"type": "object"})
+    assert len(_Model.requests_seen) == 1
+
+
+def test_the_reader_asks_the_model_again_and_leaves_no_lines_in_the_response_cache(model_server, customer):
+    _Model.reply = {"facts": CREDIT_REPLY[:3]}
+    settings = _settings(endpoint=model_server)
+    for _ in range(2):
+        model_reader.read(_reading(corpus.CREDIT_EN), customer, kind={"type": "credit_report"},
+                          owner={"status": "confirmed"}, settings=settings,
+                          provider=model_reader.build_provider(settings, {"customer_id": CUSTOMER}))
+    assert len(_Model.requests_seen) == 2
 
 
 # ── What is stored ────────────────────────────────────────────────────────────
@@ -508,7 +535,15 @@ def test_a_failed_reading_stores_nothing_and_can_be_tried_again(vault, customer)
     assert service.progress(CUSTOMER) == [
         {"document_id": document_id, "state": "failed", "reason": row["state_reason"]}]
 
+    # A reply from which nothing is kept is not stored either, so the same model can be asked again.
     model.fail_on = None
+    model.replies = {"CREDIT DATA REPORT": [{"label": "ACTIVE FACILITIES", "value": "ACTIVE FACILITIES", "line": 5}]}
+    _read(service, documents, customer, document_id)
+    assert service.store.for_customer(CUSTOMER) == []
+    row, _view = _row(service, documents, customer, document_id)
+    assert row["state"] == "failed" and "none could be kept" in row["state_reason"] and row["can_request"]
+
+    model.replies = {"CREDIT DATA REPORT": CREDIT_REPLY}
     status, _body = _read(service, documents, customer, document_id)
     assert status == 202 and service.progress(CUSTOMER) == []
     row, _view = _row(service, documents, customer, document_id)
