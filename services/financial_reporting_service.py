@@ -25,6 +25,12 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _fetch_many(store, keys) -> Dict[Any, Any]:
+    """The records for ``keys`` in one read (``DatabaseDict`` or plain dict)."""
+    from database.data_access import fetch_many
+    return fetch_many(store, keys)
+
+
 # ==============================================================================
 # CASE-INSENSITIVE STATUS HELPERS (for data integrity)
 # ==============================================================================
@@ -613,7 +619,12 @@ class FinancialReportingService:
         
         policies_data = []
         
-        for policy_id, policy in self._policies.items():
+        policy_rows = list(self._policies.items())
+        customers_by_id = _fetch_many(
+            self._customers,
+            [p.get('customer_id') for _, p in policy_rows if p.get('status') == 'active'],
+        )
+        for policy_id, policy in policy_rows:
             if policy.get('status') != 'active':
                 continue
                 
@@ -628,7 +639,7 @@ class FinancialReportingService:
             
             # Get customer age
             customer_id = policy.get('customer_id')
-            customer = self._customers.get(customer_id, {})
+            customer = customers_by_id.get(customer_id, {})
             age = self._calculate_age(customer.get('dob'))
             
             # Risk distribution — same bands as before. Exposure is the
@@ -958,12 +969,29 @@ class FinancialReportingService:
             resolve_adl_evidence,
         )
 
+        # Every row a check refers to is read once here, not once per row.
+        policy_rows = list(self._policies.items())
+        billing_rows = list(self._billing.items())
+        claim_rows = list(self._claims.items())
+        underwriting_rows = list(self._underwriting.items())
+        customers_by_id = _fetch_many(
+            self._customers, [p.get('customer_id') for _, p in policy_rows]
+        )
+        policies_by_id = _fetch_many(
+            self._policies,
+            [
+                row.get('policy_id')
+                for rows in (billing_rows, claim_rows, underwriting_rows)
+                for _, row in rows
+            ],
+        )
+
         # 1. Policy validation with actuarial checks
-        for policy_id, policy in self._policies.items():
+        for policy_id, policy in policy_rows:
             # Check required fields
             if not policy.get('customer_id'):
                 issues.append(f"Policy {policy_id}: Missing customer_id")
-            elif policy.get('customer_id') not in self._customers:
+            elif policy.get('customer_id') not in customers_by_id:
                 issues.append(f"Policy {policy_id}: Customer {policy.get('customer_id')} not found")
             
             if not policy.get('coverage_amount') or policy.get('coverage_amount', 0) <= 0:
@@ -978,7 +1006,7 @@ class FinancialReportingService:
                 
                 # Get customer age
                 customer_id = policy.get('customer_id')
-                customer = self._customers.get(customer_id, {})
+                customer = customers_by_id.get(customer_id, {})
                 age = self._calculate_age(customer.get('dob'))
                 
                 risk_score = policy.get('risk_score', 'medium')
@@ -1039,33 +1067,33 @@ class FinancialReportingService:
                         warnings.append(f"Policy {policy_id}: Premium ratio may need actuarial review")
         
         # 2. Billing validation
-        for bill_id, bill in self._billing.items():
+        for bill_id, bill in billing_rows:
             policy_id = bill.get('policy_id')
-            if policy_id and policy_id not in self._policies:
+            if policy_id and policy_id not in policies_by_id:
                 issues.append(f"Bill {bill_id}: References non-existent policy {policy_id}")
             
             if bill.get('amount_paid', 0) > bill.get('amount_due', bill.get('amount', 0)):
                 warnings.append(f"Bill {bill_id}: Paid amount exceeds due amount")
         
         # 3. Claims validation
-        for claim_id, claim in self._claims.items():
+        for claim_id, claim in claim_rows:
             policy_id = claim.get('policy_id')
             if policy_id:
-                policy = self._policies.get(policy_id)
+                policy = policies_by_id.get(policy_id)
                 if not policy:
                     issues.append(f"Claim {claim_id}: References non-existent policy {policy_id}")
                 elif claim.get('claimed_amount', 0) > policy.get('coverage_amount', 0) * 1.5:
                     warnings.append(f"Claim {claim_id}: Claimed amount exceeds 150% of coverage")
         
         # 4. Underwriting validation
-        for uw_id, uw in self._underwriting.items():
+        for uw_id, uw in underwriting_rows:
             policy_id = uw.get('policy_id')
-            if policy_id and policy_id not in self._policies:
+            if policy_id and policy_id not in policies_by_id:
                 issues.append(f"Underwriting {uw_id}: References non-existent policy {policy_id}")
             
             uw_status = (uw.get('status') or '').lower()
             if uw_status == 'approved':
-                policy = self._policies.get(policy_id, {})
+                policy = policies_by_id.get(policy_id, {})
                 policy_status = (policy.get('status') or '').lower()
                 if policy_status not in ['active', 'pending_billing']:
                     warnings.append(f"Underwriting {uw_id}: Approved but policy status is {policy.get('status')}")
@@ -1266,13 +1294,18 @@ class FinancialReportingService:
         elif dashboard_type == 'underwriter':
             def uw_status(u, status):
                 return (u.get('status') or '').lower() == status.lower()
-            
+
+            pending_policies = _fetch_many(
+                self._policies,
+                [u.get('policy_id') for u in self._underwriting.values() if uw_status(u, 'pending')],
+            )
+
             return {
                 **base_data,
                 'pending_applications': len([u for u in self._underwriting.values() if uw_status(u, 'pending')]),
                 'approved_count': len([u for u in self._underwriting.values() if uw_status(u, 'approved')]),
                 'rejected_count': len([u for u in self._underwriting.values() if uw_status(u, 'rejected')]),
-                'total_coverage_pending': sum(self._policies.get(u.get('policy_id'), {}).get('coverage_amount', 0)
+                'total_coverage_pending': sum(pending_policies.get(u.get('policy_id'), {}).get('coverage_amount', 0)
                                              for u in self._underwriting.values() if uw_status(u, 'pending')),
             }
         

@@ -1225,10 +1225,11 @@ def recompute_commissions(policies: Dict[str, Any],
             before = len(COMMISSIONS)
             accrue_for_policy(policy)
             created += max(0, len(COMMISSIONS) - before)
-        for bill in list((bills or {}).values()):
-            if not isinstance(bill, dict):
-                continue
-            policy = policies.get(bill.get("policy_id"))
+        bill_rows = [b for b in list((bills or {}).values()) if isinstance(b, dict)]
+        from database.data_access import fetch_many
+        bill_policies = fetch_many(policies, [b.get("policy_id") for b in bill_rows])
+        for bill in bill_rows:
+            policy = bill_policies.get(bill.get("policy_id"))
             if not isinstance(policy, dict):
                 continue
             before = len(COMMISSIONS)

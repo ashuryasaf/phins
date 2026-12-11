@@ -48,6 +48,7 @@ if ROOT_DIR not in sys.path:
 if __name__ == '__main__' and 'web_portal.server' not in sys.modules:
     sys.modules['web_portal.server'] = sys.modules[__name__]
 from services.platform_event_ledger_service import PlatformEventLedgerService
+from database.data_access import fetch_many
 from services.document_processing_service import (
     DocumentProcessingService, get_document_service, reset_document_service,
     ProcessingJobType,
@@ -2134,6 +2135,14 @@ except ImportError:
         api_ext_post = None
         api_ext_put = None
         print("Warning: API extensions not available.")
+
+try:
+    from web_portal import static_delivery
+except ImportError:
+    try:
+        import static_delivery  # type: ignore[no-redef]
+    except ImportError:
+        static_delivery = None  # type: ignore[assignment]
 
 # Import API extensions for the unified Assessment Center
 try:
@@ -26698,8 +26707,14 @@ For claims or questions, please contact:
         self.end_headers()
         self.wfile.write(doc_content.encode('utf-8'))
 
-    def _set_file_headers(self, path: str) -> None:
-        self.send_response(200)
+    def _set_file_headers(
+        self,
+        path: str,
+        status: int = 200,
+        transport_headers: Optional[List[Tuple[str, str]]] = None,
+        asset_cache_policy: Optional[str] = None,
+    ) -> None:
+        self.send_response(status)
         if path.endswith('.html'):
             self.send_header('Content-Type', 'text/html; charset=utf-8')
         elif path.endswith('.js'):
@@ -26777,8 +26792,65 @@ For claims or questions, please contact:
                 self.send_header('Cache-Control', 'private, no-store')
             else:
                 self.send_header('Cache-Control', 'no-cache')
+        elif asset_cache_policy:
+            self.send_header('Cache-Control', asset_cache_policy)
+        for name, value in transport_headers or ():
+            self.send_header(name, value)
         self._emit_pending_cookies()
         self.end_headers()
+
+    def _static_response_is_public(self, url_path: str, allowed_root: str) -> bool:
+        """True when a static response may carry a validator and compression.
+
+        Only files under the static root that the confidential gate does not
+        cover. A share viewer, a gated page and the media library keep the
+        response they had.
+        """
+        if static_delivery is None or allowed_root != ROOT:
+            return False
+        decision = getattr(self, '_confidential_decision', None)
+        if decision is not None and (
+            getattr(decision, 'confidential', False)
+            or getattr(decision, 'is_share_viewer', False)
+        ):
+            return False
+        try:
+            if (
+                _confidential_access_enabled
+                and confidential_access is not None
+                and confidential_access.is_confidential_path(url_path)
+            ):
+                return False
+        except Exception:
+            return False
+        return True
+
+    def _send_static_body(self, url_path: str, file_path: str, body: bytes, allowed_root: str) -> None:
+        """Write a static file response. The body is the caller's, unchanged."""
+        if not self._static_response_is_public(url_path, allowed_root):
+            self._set_file_headers(
+                file_path,
+                transport_headers=[('Content-Length', str(len(body)))],
+            )
+            self.wfile.write(body)
+            return
+        status, payload, headers = static_delivery.negotiate(
+            file_path,
+            body,
+            accept_encoding=self.headers.get('Accept-Encoding'),
+            if_none_match=self.headers.get('If-None-Match'),
+        )
+        policy = None
+        if not file_path.endswith('.html'):
+            policy = static_delivery.cache_policy_for(file_path)
+        self._set_file_headers(
+            file_path,
+            status=status,
+            transport_headers=headers,
+            asset_cache_policy=policy,
+        )
+        if payload:
+            self.wfile.write(payload)
 
     def _serve_binary_file(self, file_path: str, content_type: str) -> None:
         """Stream a stored image or document with its real media type."""
@@ -33290,9 +33362,10 @@ For claims or questions, please contact:
                     all_apps.append(app)
             
             # Enrich with customer info
+            app_customers = fetch_many(CUSTOMERS, [app.get('customer_id') for app in all_apps])
             for app in all_apps:
                 customer_id = app.get('customer_id')
-                customer = CUSTOMERS.get(customer_id, {})
+                customer = app_customers.get(customer_id, {})
                 if customer:
                     app['customer_name'] = customer.get('name') or customer.get('full_name') or f"{customer.get('first_name', '')} {customer.get('last_name', '')}".strip()
             
@@ -34148,18 +34221,29 @@ For claims or questions, please contact:
                             print(f"[CLAIMS API] Admin DB fallback error: {e}")
                 
                 # Enrich claims with customer data for admin/staff view
+                claim_customers = fetch_many(
+                    CUSTOMERS, [c.get('customer_id') for c in claims_list if isinstance(c, dict)]
+                )
+                claim_policies = fetch_many(
+                    POLICIES,
+                    [
+                        c.get('policy_id') for c in claims_list
+                        if isinstance(c, dict) and not c.get('policy_type')
+                    ],
+                )
+
                 def enrich_claim(claim: Dict[str, Any]) -> Dict[str, Any]:
                     """Add customer_name and other enrichment data to claim"""
                     enriched = dict(claim)
                     cust_id = claim.get('customer_id', '')
-                    customer = CUSTOMERS.get(cust_id, {})
+                    customer = claim_customers.get(cust_id, {})
                     if not enriched.get('customer_name') and customer:
                         enriched['customer_name'] = customer.get('name', customer.get('email', cust_id))
                         enriched['customer_email'] = customer.get('email', '')
                     # Ensure policy info is available
                     policy_id = claim.get('policy_id', '')
                     if policy_id and not enriched.get('policy_type'):
-                        policy = POLICIES.get(policy_id, {})
+                        policy = claim_policies.get(policy_id, {})
                         enriched['policy_type'] = policy.get('type', policy.get('policy_type', ''))
                         enriched['policy_coverage'] = policy.get('coverage_amount', policy.get('coverage', 0))
                     cash_map = getattr(enrich_claim, '_ledger_cash', None)
@@ -34205,7 +34289,7 @@ For claims or questions, please contact:
         if path == '/api/underwriting':
             app_id = qs.get('id', [None])[0]
             
-            def enrich_underwriting_app(app):
+            def enrich_underwriting_app(app, policies=POLICIES, customers=CUSTOMERS):
                 """Enrich underwriting application with policy and customer data"""
                 enriched = dict(app)  # Copy to avoid modifying original
                 app_id = app.get('id', '')
@@ -34213,7 +34297,7 @@ For claims or questions, please contact:
                 # Lookup linked policy
                 policy_id = app.get('policy_id')
                 if policy_id:
-                    policy = POLICIES.get(policy_id, {})
+                    policy = policies.get(policy_id, {})
                     # Enrich with policy data if not already set
                     if not enriched.get('policy_type'):
                         enriched['policy_type'] = policy.get('type', 'N/A')
@@ -34237,7 +34321,7 @@ For claims or questions, please contact:
                 # Lookup linked customer
                 customer_id = app.get('customer_id')
                 if customer_id:
-                    customer = CUSTOMERS.get(customer_id, {})
+                    customer = customers.get(customer_id, {})
                     # Enrich with customer data if not already set
                     if not enriched.get('customer_name'):
                         enriched['customer_name'] = customer.get('name') or customer.get('full_name') or customer_id
@@ -34321,7 +34405,11 @@ For claims or questions, please contact:
                 # FILTER: Exclude suspended test accounts from admin displays
                 all_apps = [app for app in UNDERWRITING_APPLICATIONS.values() 
                            if not is_suspended_account(app.get('customer_id', ''))]
-                enriched_apps = [enrich_underwriting_app(app) for app in all_apps]
+                uw_policies = fetch_many(POLICIES, [app.get('policy_id') for app in all_apps])
+                uw_customers = fetch_many(CUSTOMERS, [app.get('customer_id') for app in all_apps])
+                enriched_apps = [
+                    enrich_underwriting_app(app, uw_policies, uw_customers) for app in all_apps
+                ]
                 self._set_json_headers()
                 self.wfile.write(json.dumps(enriched_apps).encode('utf-8'))
             return
@@ -36534,14 +36622,21 @@ For claims or questions, please contact:
                     return result
                 
                 # Get bills as transactions
-                for bill_id, bill in list(BILLING.items()):
+                bill_rows = list(BILLING.items())
+                bill_customers = fetch_many(
+                    CUSTOMERS, [b.get('customer_id') for _, b in bill_rows if isinstance(b, dict)]
+                )
+                bill_policies = fetch_many(
+                    POLICIES, [b.get('policy_id') for _, b in bill_rows if isinstance(b, dict)]
+                )
+                for bill_id, bill in bill_rows:
                     try:
-                        customer = CUSTOMERS.get(bill.get('customer_id', ''), {})
+                        customer = bill_customers.get(bill.get('customer_id', ''), {})
                         customer_name = customer.get('name', bill.get('customer_id', 'N/A'))
                         
                         # Get policy for payment setup info
                         policy_id = bill.get('policy_id')
-                        policy = POLICIES.get(policy_id, {}) if policy_id else {}
+                        policy = bill_policies.get(policy_id, {}) if policy_id else {}
                         
                         # Format payment method (now includes auto-pay info)
                         pm = format_payment_method(bill, policy, customer)
@@ -36574,10 +36669,14 @@ For claims or questions, please contact:
                         continue
                 
                 # Add any claims payments as negative transactions
-                for claim_id, claim in list(CLAIMS.items()):
+                claim_rows = list(CLAIMS.items())
+                claim_customers = fetch_many(
+                    CUSTOMERS, [c.get('customer_id') for _, c in claim_rows if isinstance(c, dict)]
+                )
+                for claim_id, claim in claim_rows:
                     try:
                         if status_in(claim, ['paid', 'approved']) and claim.get('approved_amount'):
-                            customer = CUSTOMERS.get(claim.get('customer_id', ''), {})
+                            customer = claim_customers.get(claim.get('customer_id', ''), {})
                             transactions.append({
                                 'id': claim_id,
                                 'transaction_id': claim_id,
@@ -44637,7 +44736,6 @@ For claims or questions, please contact:
                     # Opening or continuing the page is activity. The idle
                     # decision above already ran; this only refreshes the clock.
                     self._queue_pitch_activity_cookie()
-                self._set_file_headers(file_path)
                 if file_path.endswith('.html'):
                     with open(file_path, 'r', encoding='utf-8') as fh:
                         html_content = fh.read()
@@ -44658,18 +44756,24 @@ For claims or questions, please contact:
                             share_id=decision.share_id,
                             actor='share viewer',
                         )
-                    self.wfile.write(html_content.encode('utf-8'))
+                    self._send_static_body(path, file_path, html_content.encode('utf-8'), allowed_root)
                 else:
                     file_size = os.path.getsize(file_path)
-                    with open(file_path, 'rb') as fh:
-                        if file_size > 10 * 1024 * 1024:
+                    if file_size > 10 * 1024 * 1024:
+                        self._set_file_headers(file_path)
+                        with open(file_path, 'rb') as fh:
                             while True:
                                 chunk = fh.read(256 * 1024)
                                 if not chunk:
                                     break
                                 self.wfile.write(chunk)
+                    else:
+                        if self._static_response_is_public(path, allowed_root):
+                            asset_body = static_delivery.read_asset(file_path)
                         else:
-                            self.wfile.write(fh.read())
+                            with open(file_path, 'rb') as fh:
+                                asset_body = fh.read()
+                        self._send_static_body(path, file_path, asset_body, allowed_root)
             except Exception as e:
                 self.send_error(500, str(e))
         else:

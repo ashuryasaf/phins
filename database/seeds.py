@@ -487,27 +487,27 @@ def _purge_false_demo_seed(
             removed['users'] += 1
 
     if CLAIMS is not None:
-        for claim_id in list(CLAIMS.keys()):
-            row = CLAIMS.get(claim_id) or {}
+        for claim_id, row in list(CLAIMS.items()):
+            row = row or {}
             if _row_matches_false_demo(row):
                 removed_claim_ids.add(str(claim_id))
                 _safe_pop_store(CLAIMS, claim_id)
                 removed['claims'] += 1
     if BILLING is not None:
-        for bill_id in list(BILLING.keys()):
-            row = BILLING.get(bill_id) or {}
+        for bill_id, row in list(BILLING.items()):
+            row = row or {}
             if _row_matches_false_demo(row):
                 _safe_pop_store(BILLING, bill_id)
                 removed['bills'] += 1
     if UNDERWRITING_APPLICATIONS is not None:
-        for uw_id in list(UNDERWRITING_APPLICATIONS.keys()):
-            row = UNDERWRITING_APPLICATIONS.get(uw_id) or {}
+        for uw_id, row in list(UNDERWRITING_APPLICATIONS.items()):
+            row = row or {}
             if _row_matches_false_demo(row):
                 _safe_pop_store(UNDERWRITING_APPLICATIONS, uw_id)
                 removed['uw'] += 1
     if POLICIES is not None:
-        for policy_id in list(POLICIES.keys()):
-            row = POLICIES.get(policy_id) or {}
+        for policy_id, row in list(POLICIES.items()):
+            row = row or {}
             if (
                 str(policy_id) in FALSE_DEMO_POLICY_ID_SET
                 or _row_matches_false_demo(row)
