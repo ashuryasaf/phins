@@ -502,7 +502,10 @@ def test_the_stored_books_equal_the_in_memory_books(memory_mode, monkeypatch):
             'run': settled['run'],
             'bordereaux': brd.list_bordereaux(binder_id=binder),
             'trust': trust_mod.trust_balance(binder_id=binder),
-            'movements': trust_mod.list_movements(binder_id=binder),
+            # Listed by the second they were recorded, then by id: a pass that
+            # crosses a second lists them the other way round.
+            'movements': sorted(
+                trust_mod.list_movements(binder_id=binder), key=lambda m: m['kind']),
             'cession': ces.list_entries(binder_id=binder),
             'tax': tax_row['accrual'],
         }, binder)
