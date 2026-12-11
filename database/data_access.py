@@ -683,6 +683,9 @@ class DatabaseDict:
         # filed on Process A visible to an admin GET on Process B without
         # having to wait for an unrelated write to invalidate the cache.
         self._cache_loaded_at: float = 0.0
+        # Moved by every invalidation. A refresh that was reading the rows
+        # while one landed does not mark what it read as fresh.
+        self._cache_epoch: int = 0
         # Bumped whenever the content this dict exposes may differ from what
         # a reader last saw: on every local write and on every refresh that
         # loaded different rows (another process wrote). Readers that cache
@@ -718,6 +721,7 @@ class DatabaseDict:
 
     def invalidate_cache(self) -> None:
         """Public hook to force the next bulk read to refresh from the DB."""
+        self._cache_epoch += 1
         self._cache_valid = False
         self._cache_loaded_at = 0.0
 
@@ -728,8 +732,7 @@ class DatabaseDict:
         return ambient_unit()
 
     def _after_write(self, operation: str) -> None:
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
+        self.invalidate_cache()
         self._bump_content_version()
         unit = self._unit()
         if unit is None:
@@ -845,12 +848,20 @@ class DatabaseDict:
             return
 
         def _do_refresh():
+            epoch = self._cache_epoch
             loaded = self._load_rows()
             # Only a real content change bumps the version, so a derived
             # view is not recomputed just because the TTL elapsed.
             if not self._cache_valid or loaded != self._cache:
                 self._bump_content_version()
             self._cache = loaded
+            if self._cache_epoch != epoch:
+                # A write was stored, or a unit ended, while these rows were
+                # being read, so they may be older than it. They answer this
+                # read and the next one reads again.
+                self._cache_valid = False
+                self._cache_loaded_at = 0.0
+                return
             self._cache_valid = True
             self._cache_loaded_at = time.monotonic()
         

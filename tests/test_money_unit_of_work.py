@@ -1082,3 +1082,80 @@ def test_a_read_the_repository_swallowed_outside_a_unit_changes_nothing(customer
     with money_uow(label='test'):
         _put('uow-1', {'n': 1})
     assert set(_artifacts()) == {'uow-1'}
+
+
+# --------------------------------------------------------------------------
+# A refresh that was reading the rows while a write was stored
+# --------------------------------------------------------------------------
+def test_a_refresh_that_was_reading_when_a_unit_committed_is_not_kept_as_fresh(customers, monkeypatch):
+    """A peer read the rows before the commit and finishes after it."""
+    assert _name(customers) == 'Before'
+    customers.invalidate_cache()
+    reading = threading.Event()
+    committed = threading.Event()
+    real_load = customers._load_rows
+
+    def slow_load():
+        rows = real_load()
+        if threading.current_thread() is not threading.main_thread():
+            # These rows are from before the commit; hold them until it is done.
+            reading.set()
+            assert committed.wait(10)
+        return rows
+
+    monkeypatch.setattr(customers, '_load_rows', slow_load)
+    seen = []
+    peer = threading.Thread(target=lambda: seen.append(_name(customers)))
+    with money_uow(label='test'):
+        customers[CUSTOMER_ID] = {'name': 'After'}
+        peer.start()
+        assert reading.wait(10)
+    committed.set()
+    peer.join(10)
+    assert seen == ['Before']
+    monkeypatch.setattr(customers, '_load_rows', real_load)
+    assert _name(customers) == 'After'
+    assert _peer(lambda: _name(customers)) == 'After'
+
+
+def test_a_refresh_that_was_reading_during_a_plain_write_is_not_kept_as_fresh(customers, monkeypatch):
+    assert _name(customers) == 'Before'
+    customers.invalidate_cache()
+    reading = threading.Event()
+    written = threading.Event()
+    real_load = customers._load_rows
+
+    def slow_load():
+        rows = real_load()
+        if threading.current_thread() is not threading.main_thread():
+            reading.set()
+            assert written.wait(10)
+        return rows
+
+    monkeypatch.setattr(customers, '_load_rows', slow_load)
+    seen = []
+    peer = threading.Thread(target=lambda: seen.append(_name(customers)))
+    peer.start()
+    assert reading.wait(10)
+    customers[CUSTOMER_ID] = {'name': 'After'}
+    written.set()
+    peer.join(10)
+    assert seen == ['Before']
+    monkeypatch.setattr(customers, '_load_rows', real_load)
+    assert _name(customers) == 'After'
+
+
+def test_an_undisturbed_refresh_is_kept(customers, monkeypatch):
+    """With no write in between, the next bulk read does not go to the database."""
+    customers.invalidate_cache()
+    assert _name(customers) == 'Before'
+    loads = []
+    real_load = customers._load_rows
+
+    def counting():
+        loads.append(True)
+        return real_load()
+
+    monkeypatch.setattr(customers, '_load_rows', counting)
+    assert _name(customers) == 'Before'
+    assert loads == []
