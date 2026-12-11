@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional
 
 from services.mga import bordereaux as brd
-from services.mga.book_store import SealedBook
+from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook
 
 SCHEMA = 'phins.mga_premium_tax.v1'
 
@@ -27,7 +26,7 @@ JURISDICTION_RATES: Dict[str, Decimal] = {
     'CY': Decimal('0.015'),
 }
 
-_LOCK = threading.RLock()
+_LOCK = BOOK_LOCK
 _ACCRUALS: MutableMapping[str, Dict[str, Any]] = SealedBook('premium_tax_accrual')
 
 _CENT = Decimal('0.01')
@@ -241,7 +240,7 @@ def list_accruals(
     jurisdiction: Optional[str] = None,
     status: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         rows = [dict(v) for v in _ACCRUALS.values()]
     if binder_id:
         rows = [r for r in rows if r.get('binder_id') == binder_id]

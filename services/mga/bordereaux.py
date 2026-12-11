@@ -10,18 +10,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
+import logging
 from calendar import monthrange
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
-from services.mga.book_store import SealedBook
+from services.mga.book_store import BOOK_ERRORS, BOOK_LOCK, SealedBook
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_BINDER_ID = 'PHINS-DEFAULT'
 SCHEMA = 'phins.mga_bordereau.v1'
 
-_LOCK = threading.RLock()
+_LOCK = BOOK_LOCK
 # id -> sealed bordereau
 _STORE: MutableMapping[str, Dict[str, Any]] = SealedBook('bordereau')
 
@@ -407,8 +409,18 @@ def build_bordereau(
                     # Keep the remitted seal in the store for AE5 verify.
                     if str(snap['id']) not in _STORE:
                         _STORE[str(snap['id'])] = dict(snap)
+        except BOOK_ERRORS:
+            # The settled runs could not be read, so nothing here is known to
+            # be unpaid. Deleting on that basis could remove a remitted seal.
+            raise
         except Exception:
-            protected_ids = set()
+            logger.exception(
+                'bordereau build: settled runs not readable binder=%s period=%s; '
+                'stored bordereaux left as they are', binder, period_id,
+            )
+            sealed['ae5_ok'] = False
+            sealed['ae5'] = {'ok': False, 'reason': 'settled_runs_unreadable'}
+            return sealed
         if protected_ids:
             for pid in protected_ids:
                 kept = _STORE.get(pid)
@@ -435,7 +447,7 @@ def build_bordereau(
 
 
 def get_bordereau(bordereau_id: str) -> Optional[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         row = _STORE.get(str(bordereau_id or '').strip())
         return dict(row) if row else None
 
@@ -445,7 +457,7 @@ def list_bordereaux(
     binder_id: Optional[str] = None,
     period_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    with _LOCK:
+    with _LOCK.reading:
         rows = [dict(v) for v in _STORE.values()]
     if binder_id:
         rows = [r for r in rows if r.get('binder_id') == binder_id]

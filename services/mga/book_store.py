@@ -18,7 +18,14 @@ Rules:
 - a record set while the database was off is stored the first time the book is
   used with the database on (the server can connect after it has started). It
   is inserted only where no row exists. Where a different row exists, the
-  stored row is kept, the unstored one is named and the book stays closed.
+  stored row is kept, the unstored one is named and the book stays closed;
+- every change is made under ``BOOK_LOCK``. With the database on that is one
+  lease row shared by every instance, taken by compare-and-swap, and each
+  book write tests and renews the lease in its own transaction. An operation
+  that reads a record and then writes it therefore cannot run beside another
+  one, on this instance or any other, and a holder that lost its lease (it
+  stalled past the lease time) has its next write refused. A caller that
+  cannot get the lease in time gets ``BookBusyError`` and nothing is written.
 """
 
 from __future__ import annotations
@@ -27,15 +34,39 @@ import hashlib
 import json
 import logging
 import os
+import random
 import threading
+import time
+import uuid
 from collections.abc import MutableMapping
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 AGENT_ID = 'mga_books'
+LOCK_KIND = 'book_lock'
+LOCK_ROW_ID = 'mga:#lock'
 _MAX_ID_LENGTH = 120
 _MISSING = object()
+
+
+def _seconds(name: str, default: float, low: float, high: float) -> float:
+    try:
+        value = float(os.environ.get(name, '') or default)
+    except (TypeError, ValueError):
+        value = default
+    return min(max(value, low), high)
+
+
+def lock_wait_seconds() -> float:
+    """How long a caller waits for the lease before it is refused."""
+    return _seconds('PHINS_MGA_BOOK_LOCK_WAIT_SECONDS', 10.0, 0.0, 120.0)
+
+
+def lock_ttl_seconds() -> float:
+    """How long a lease lasts without a book write or a renewal."""
+    return _seconds('PHINS_MGA_BOOK_LOCK_TTL_SECONDS', 30.0, 1.0, 600.0)
 
 
 class BookIntegrityError(RuntimeError):
@@ -68,6 +99,21 @@ class BookUnavailableError(RuntimeError):
         return {'error': 'mga_book_unavailable', 'book': self.book, 'action': self.action}
 
 
+class BookBusyError(RuntimeError):
+    """The books are being changed by another caller; nothing was written."""
+
+    def __init__(self, reason: str = 'lease_not_acquired'):
+        self.reason = reason
+        super().__init__(f'mga books busy: {reason}')
+
+    def as_response(self) -> Dict[str, Any]:
+        return {'error': 'mga_book_busy', 'reason': self.reason}
+
+
+# What a caller must let through instead of reporting as its own failure.
+BOOK_ERRORS = (BookIntegrityError, BookUnavailableError, BookBusyError)
+
+
 def _db_mode() -> bool:
     from services.hydrated_store import db_mode_enabled
     return db_mode_enabled()
@@ -82,25 +128,257 @@ def _test_mode() -> bool:
     return os.environ.get('PHINS_TEST_MODE', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+class BookLock:
+    """One lock for every change to the MGA books.
+
+    ``with lock:`` is re-entrant in a thread and exclusive in the process. With
+    the database on it also takes the lease row before the section starts,
+    so it is exclusive across instances; ``with lock.reading:`` is the
+    in-process lock alone, for a section that only reads, so a GET writes
+    nothing. A book write made inside a reading section takes the lease for
+    that write.
+
+    The lease is a checksummed row holding ``holder``, ``expires_at`` and
+    ``seq``. It is taken, renewed and released only by compare-and-swap on
+    that row's checksum. A lease whose time has passed can be taken by another
+    caller; the earlier holder then fails the test every book write makes.
+    """
+
+    def __init__(self, *, enabled: Optional[Callable[[], bool]] = None,
+                 db_factory: Optional[Callable[[], Any]] = None,
+                 row_id: str = LOCK_ROW_ID,
+                 clock: Callable[[], float] = time.time):
+        self._enabled = enabled
+        self._db_factory = db_factory
+        self.row_id = row_id
+        self._clock = clock
+        self._process = threading.RLock()
+        self._depth = 0
+        self._token: Optional[str] = None
+        self._held: Optional[str] = None
+        self._pending: Optional[str] = None
+        self._broken = False
+        self._seq = 0
+        self._renewed_at = 0.0
+
+    # -- in-process ------------------------------------------------------------
+    def __enter__(self) -> 'BookLock':
+        self._process.acquire()
+        try:
+            # The lease is taken before the section reads anything, so what it
+            # reads is still true when it writes.
+            if self._depth == 0 and self._token is None and self._durable():
+                self._acquire()
+        except BaseException:
+            self._process.release()
+            raise
+        self._depth += 1
+        return self
+
+    def _durable(self) -> bool:
+        try:
+            return bool((self._enabled or _db_mode)())
+        except Exception as exc:
+            raise BookUnavailableError(LOCK_KIND, 'mode', exc) from exc
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if self._depth == 1 and self._token is not None:
+                self._release()
+        finally:
+            self._depth -= 1
+            if self._depth == 0:
+                self._broken = False
+            self._process.release()
+
+    @property
+    @contextmanager
+    def reading(self):
+        with self._process:
+            yield self
+
+    @property
+    def leased(self) -> bool:
+        return self._token is not None
+
+    # -- lease -----------------------------------------------------------------
+    def _db(self):
+        return (self._db_factory or _db_manager)()
+
+    def _payload(self, holder: Optional[str], expires_at: float) -> Dict[str, Any]:
+        self._seq += 1
+        return {'holder': holder, 'expires_at': expires_at, 'seq': self._seq,
+                'nonce': uuid.uuid4().hex}
+
+    @staticmethod
+    def _digest(payload: Any) -> str:
+        from database.repositories.agent_artifact_repository import canonical_payload
+        return canonical_payload(payload)[1]
+
+    def _read(self) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """``(checksum, payload)`` of the lease row; ``(None, None)`` when absent."""
+        with self._db() as db:
+            found = db.agent_artifacts.read_sealed(self.row_id)
+        if found is None:
+            return None, None
+        text, checksum = found
+        if hashlib.sha256(text.encode('utf-8')).hexdigest() != checksum:
+            raise BookIntegrityError(LOCK_KIND, [self.row_id])
+        try:
+            payload = json.loads(text)
+        except ValueError as exc:
+            raise BookIntegrityError(LOCK_KIND, [self.row_id]) from exc
+        if not isinstance(payload, dict):
+            raise BookIntegrityError(LOCK_KIND, [self.row_id], 'record_misfiled')
+        return checksum, payload
+
+    def _swap(self, expected: Optional[str], payload: Dict[str, Any]) -> bool:
+        with self._db() as db:
+            return bool(db.agent_artifacts.swap_payload(
+                self.row_id, agent_id=AGENT_ID, kind=LOCK_KIND,
+                expected_checksum=expected, payload=payload))
+
+    def _acquire(self) -> None:
+        self._acquire_within(lock_wait_seconds())
+
+    def _acquire_within(self, wait: float) -> None:
+        token = uuid.uuid4().hex
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                checksum, current = self._read()
+                free = (current is None or not current.get('holder')
+                        or float(current.get('expires_at') or 0.0) <= self._clock())
+                if free:
+                    self._seq = max(self._seq, int((current or {}).get('seq') or 0))
+                    payload = self._payload(token, self._clock() + lock_ttl_seconds())
+                    if self._swap(checksum, payload):
+                        self._token = token
+                        self._held = self._digest(payload)
+                        self._renewed_at = self._clock()
+                        return
+            except BookIntegrityError:
+                raise
+            except Exception as exc:
+                raise BookUnavailableError(LOCK_KIND, 'lease', exc) from exc
+            if time.monotonic() >= deadline:
+                raise BookBusyError()
+            time.sleep(0.02 + random.random() * 0.05)
+
+    def _release(self) -> None:
+        token, held = self._token, self._held
+        self._token = self._held = None
+        try:
+            self._swap(held, self._payload(None, 0.0))
+        except Exception as exc:
+            # The lease runs out on its own; the work under it is already stored.
+            logger.warning("mga book lease %s not released (%s); it expires on its own",
+                           token, exc)
+
+    def lost(self) -> BookBusyError:
+        """The lease went to another caller while this section was running.
+
+        What the section read may no longer be true, so every further write
+        in it is refused too; it does not carry on under a fresh lease.
+        """
+        if not self._broken:
+            logger.error("mga book lease %s lost; writes refused until this section ends",
+                         self._token)
+        self._token = self._held = None
+        self._broken = True
+        return BookBusyError('lease_lost')
+
+    def guard(self) -> Tuple[str, str, str, Optional[str], Dict[str, Any]]:
+        """The lease as the repository tests it. Call with the lock held."""
+        if self._depth < 1:
+            raise RuntimeError('BookLock.guard() needs the lock held')
+        if self._broken:
+            raise self.lost()
+        if self._token is None:
+            self._acquire()
+        renewed = self._payload(self._token, self._clock() + lock_ttl_seconds())
+        self._pending = self._digest(renewed)
+        return (self.row_id, AGENT_ID, LOCK_KIND, self._held, renewed)
+
+    def wrote(self) -> None:
+        """The guarded write was committed, so the lease now reads as renewed."""
+        self._held = self._pending
+        self._renewed_at = self._clock()
+
+    def keep_alive(self) -> None:
+        """Renew a held lease that is a third of the way to running out.
+
+        Called on reads made under the lock, so a long section that reads
+        many records before it writes one keeps its lease.
+        """
+        if self._token is None or self._depth < 1 or self._broken:
+            return
+        if self._clock() - self._renewed_at < lock_ttl_seconds() / 3.0:
+            return
+        self.confirm()
+
+    def confirm(self) -> None:
+        """Renew the lease now; raises ``BookBusyError`` when it is no longer held.
+
+        Use before a step that is not a book write (a ledger row) and must
+        not be taken by a caller that has lost the lease.
+        """
+        if self._depth < 1:
+            raise RuntimeError('BookLock.confirm() needs the lock held')
+        if self._broken:
+            raise self.lost()
+        if self._token is None:
+            if self._durable():
+                self._acquire()
+            return
+        renewed = self._payload(self._token, self._clock() + lock_ttl_seconds())
+        try:
+            won = self._swap(self._held, renewed)
+        except Exception as exc:
+            raise BookUnavailableError(LOCK_KIND, 'lease', exc) from exc
+        if not won:
+            raise self.lost()
+        self._held = self._digest(renewed)
+        self._renewed_at = self._clock()
+
+    def held_by_this_thread(self) -> bool:
+        if not self._process.acquire(blocking=False):
+            return False
+        try:
+            return self._depth > 0
+        finally:
+            self._process.release()
+
+
+BOOK_LOCK = BookLock()
+
+
 class SealedBook(MutableMapping):
     """One MGA book: a dict in memory mode, sealed rows in database mode."""
 
     def __init__(self, kind: str, *,
                  enabled: Optional[Callable[[], bool]] = None,
-                 db_factory: Callable[[], Any] = _db_manager):
+                 db_factory: Callable[[], Any] = _db_manager,
+                 lock: Optional[BookLock] = None):
         self.kind = str(kind)
         self._enabled = enabled
         self._db_factory = db_factory
+        self._lock = lock
         self._memory: Dict[str, Any] = {}
         self._carry_lock = threading.Lock()
+
+    @property
+    def lock(self) -> BookLock:
+        return self._lock or BOOK_LOCK
 
     # -- mode ----------------------------------------------------------------
     @property
     def durable(self) -> bool:
         try:
             return bool((self._enabled or _db_mode)())
-        except Exception:
-            return False
+        except Exception as exc:
+            # Not knowing the mode is not a reason to keep a record in memory.
+            raise BookUnavailableError(self.kind, 'mode', exc) from exc
 
     def _row_id(self, key: str) -> str:
         row_id = f'mga:{self.kind}:{key}'
@@ -143,6 +421,7 @@ class SealedBook(MutableMapping):
 
     def _load_all(self) -> List[Tuple[str, Any]]:
         self._carry_over()
+        self._keep_alive()
         broken: List[str] = []
         rows: List[Tuple[str, Any]] = []
         try:
@@ -161,7 +440,13 @@ class SealedBook(MutableMapping):
 
     def _load_one(self, key: str) -> Any:
         self._carry_over()
+        self._keep_alive()
         return self._read_one(key)
+
+    def _keep_alive(self) -> None:
+        lock = self.lock
+        if lock.leased and lock.held_by_this_thread():
+            lock.keep_alive()
 
     def _read_one(self, key: str) -> Any:
         row_id = self._row_id(key)
@@ -230,12 +515,20 @@ class SealedBook(MutableMapping):
     def _write(self, key: str, value: Any) -> None:
         row_id = self._row_id(key)
         payload = self._wrap(key, value)
-        try:
-            with self._db_factory() as db:
-                state = db.agent_artifacts.put_checked(
-                    row_id, agent_id=AGENT_ID, kind=self.kind, payload=payload)
-        except Exception as exc:
-            raise BookUnavailableError(self.kind, 'write', exc) from exc
+        lock = self.lock
+        with lock:
+            guard = lock.guard()
+            try:
+                with self._db_factory() as db:
+                    state = db.agent_artifacts.put_checked(
+                        row_id, agent_id=AGENT_ID, kind=self.kind, payload=payload,
+                        guard=guard)
+            except Exception as exc:
+                raise BookUnavailableError(self.kind, 'write', exc) from exc
+            if state == 'guard_lost':
+                raise lock.lost()
+            if state == 'written':
+                lock.wrote()
         if state == 'mismatch':
             raise BookIntegrityError(self.kind, [row_id])
         if state == 'foreign':
@@ -264,12 +557,19 @@ class SealedBook(MutableMapping):
     def _delete(self, key: str) -> str:
         self._carry_over()
         row_id = self._row_id(key)
-        try:
-            with self._db_factory() as db:
-                state = db.agent_artifacts.delete_checked(
-                    row_id, agent_id=AGENT_ID, kind=self.kind)
-        except Exception as exc:
-            raise BookUnavailableError(self.kind, 'delete', exc) from exc
+        lock = self.lock
+        with lock:
+            guard = lock.guard()
+            try:
+                with self._db_factory() as db:
+                    state = db.agent_artifacts.delete_checked(
+                        row_id, agent_id=AGENT_ID, kind=self.kind, guard=guard)
+            except Exception as exc:
+                raise BookUnavailableError(self.kind, 'delete', exc) from exc
+            if state == 'guard_lost':
+                raise lock.lost()
+            if state == 'deleted':
+                lock.wrote()
         if state == 'mismatch':
             raise BookIntegrityError(self.kind, [row_id])
         if state == 'foreign':
@@ -291,15 +591,34 @@ class SealedBook(MutableMapping):
             with self._db_factory() as db:
                 ids = [row_id for row_id, intact, _ in
                        db.agent_artifacts.iter_checked(AGENT_ID, self.kind) if intact]
-                for row_id in ids:
-                    db.agent_artifacts.delete_checked(row_id, agent_id=AGENT_ID, kind=self.kind)
         except Exception as exc:
             raise BookUnavailableError(self.kind, 'reset', exc) from exc
+        lock = self.lock
+        with lock:
+            for row_id in ids:
+                guard = lock.guard()
+                try:
+                    with self._db_factory() as db:
+                        state = db.agent_artifacts.delete_checked(
+                            row_id, agent_id=AGENT_ID, kind=self.kind, guard=guard)
+                except Exception as exc:
+                    raise BookUnavailableError(self.kind, 'reset', exc) from exc
+                if state == 'guard_lost':
+                    raise lock.lost()
+                if state == 'deleted':
+                    lock.wrote()
 
 
 __all__ = [
     'AGENT_ID',
+    'BOOK_ERRORS',
+    'BOOK_LOCK',
+    'BookBusyError',
     'BookIntegrityError',
+    'BookLock',
     'BookUnavailableError',
+    'LOCK_ROW_ID',
     'SealedBook',
+    'lock_ttl_seconds',
+    'lock_wait_seconds',
 ]
