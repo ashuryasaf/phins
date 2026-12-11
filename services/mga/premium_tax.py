@@ -12,9 +12,10 @@ import json
 import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, MutableMapping, Optional
 
 from services.mga import bordereaux as brd
+from services.mga.book_store import SealedBook
 
 SCHEMA = 'phins.mga_premium_tax.v1'
 
@@ -27,7 +28,7 @@ JURISDICTION_RATES: Dict[str, Decimal] = {
 }
 
 _LOCK = threading.RLock()
-_ACCRUALS: Dict[str, Dict[str, Any]] = {}
+_ACCRUALS: MutableMapping[str, Dict[str, Any]] = SealedBook('premium_tax_accrual')
 
 _CENT = Decimal('0.01')
 

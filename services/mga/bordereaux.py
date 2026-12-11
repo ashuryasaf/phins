@@ -14,14 +14,16 @@ import threading
 from calendar import monthrange
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Tuple
+
+from services.mga.book_store import SealedBook
 
 DEFAULT_BINDER_ID = 'PHINS-DEFAULT'
 SCHEMA = 'phins.mga_bordereau.v1'
 
 _LOCK = threading.RLock()
 # id -> sealed bordereau
-_STORE: Dict[str, Dict[str, Any]] = {}
+_STORE: MutableMapping[str, Dict[str, Any]] = SealedBook('bordereau')
 
 _CENT = Decimal('0.01')
 
