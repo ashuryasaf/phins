@@ -967,6 +967,14 @@
       return new Intl.NumberFormat('en-US', { style: 'currency', currency: currency }).format(amount || 0);
     }
 
+    // The server sends the commission rate in percent points (11 is 11%).
+    // The stored commission_rate has more than one unit and is not shown.
+    function formatCommissionRate(pct) {
+      const n = Number(pct);
+      if (pct === null || pct === undefined || pct === '' || !Number.isFinite(n) || n < 0) return 'N/A';
+      return String(Math.round(n * 100) / 100) + '%';
+    }
+
     function formatCustomerLabel(order) {
       return order.customer_name || order.customer_display_name || order.customer_id || 'N/A';
     }
@@ -1238,7 +1246,7 @@
         document.getElementById('profile-settings').innerHTML = `
           <div class="profile-item">
             <div class="label">Commission Rate</div>
-            <div class="value">${((data.commission_rate || 0) * 100).toFixed(0)}%</div>
+            <div class="value">${formatCommissionRate(data.commission_rate_pct)}</div>
           </div>
           <div class="profile-item">
             <div class="label">Settlement Frequency</div>

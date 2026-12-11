@@ -17313,9 +17313,32 @@ try:
         record_transaction_func=record_transaction
     )
     supply_chain_enabled = True
+    if supplier_service is not None:
+        # Both services write the one SUPPLIERS store; both charge one rate.
+        supplier_service.commission_percent_for = (
+            lambda supplier: supply_chain_service.supplier_commission_terms(supplier)["commission_rate_pct"]
+        )
     print("✓ Supply Chain Ecosystem service enabled (invitation-only B2B, 11% commission)")
 except ImportError as e:
     print(f"Warning: Supply Chain Ecosystem service not available: {e}")
+
+
+def supplier_commission_view(supplier: Dict[str, Any]) -> Dict[str, Any]:
+    """A copy of a supplier record with its commission rate in percent points.
+
+    ``commission_rate`` is stored as percent points by the supply-chain book
+    and as a fraction by the public registration form. Pages show
+    ``commission_rate_pct`` and do not rescale the stored value themselves.
+    The stored record is not written.
+    """
+    row = dict(supplier)
+    if supply_chain_enabled and supply_chain_service:
+        try:
+            row.update(supply_chain_service.supplier_commission_terms(supplier))
+        except Exception as exc:
+            print(f"[SUPPLIER] commission terms not resolved for {supplier.get('id')}: {exc}")
+    return row
+
 
 # ---------------------------------------------------------------------------
 # Hydrate in-memory supplier stores from the database so data survives restarts
@@ -32329,7 +32352,7 @@ For claims or questions, please contact:
                 return
             
             self._set_json_headers()
-            self.wfile.write(json.dumps(supplier).encode('utf-8'))
+            self.wfile.write(json.dumps(supplier_commission_view(supplier)).encode('utf-8'))
             return
         
         # Admin: Supplier analytics
@@ -32496,7 +32519,10 @@ For claims or questions, please contact:
                 return
             
             # Remove sensitive fields
-            safe_supplier = {k: v for k, v in supplier.items() if k not in ['password_hash', 'password_salt', 'bank_details']}
+            safe_supplier = {
+                k: v for k, v in supplier_commission_view(supplier).items()
+                if k not in ['password_hash', 'password_salt', 'bank_details']
+            }
             
             self._set_json_headers()
             self.wfile.write(json.dumps(safe_supplier).encode('utf-8'))
@@ -53490,7 +53516,7 @@ For claims or questions, please contact:
                     max_uses=int(data.get('max_uses', 1)),
                     expires_days=int(data.get('expires_days', 30)),
                     referrer_id=data.get('referrer_id'),
-                    commission_override=float(data['commission_override']) if data.get('commission_override') else None,
+                    commission_override=data.get('commission_override'),
                     notes=data.get('notes', '')
                 )
                 

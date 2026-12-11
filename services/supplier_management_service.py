@@ -53,6 +53,9 @@ class SupplierManagementService:
         # Private planning drafts, deliberately absent from public profiles/offers.
         self._storyboards = {}
         self._storyboard_lock = RLock()
+        # Set by the portal to the supply-chain book's reader, so an order on
+        # this path is charged the rate that book charges and displays.
+        self.commission_percent_for = None
         
         # Supplier types with their categories
         self.supplier_types = {
@@ -840,6 +843,21 @@ class SupplierManagementService:
     # ORDER MANAGEMENT
     # =========================================================================
     
+    def _commission_percent(self, supplier: Dict[str, Any]) -> float:
+        """The supplier's commission in percent points (11 is 11%).
+
+        The shared supplier store also holds percent-point rates written by
+        the supply-chain book, so the stored value is never multiplied as it
+        stands. When the portal binds ``commission_percent_for``, this is the
+        rate the supply-chain pricer charges and the pages show.
+        """
+        if self.commission_percent_for is not None:
+            percent = self.commission_percent_for(supplier)
+            if percent is not None:
+                return max(float(percent), 0.0)
+        from services.supply_chain_ecosystem_service import commission_rate_percent
+        return commission_rate_percent(supplier.get('commission_rate', 0.10)) or 0.0
+
     def create_order(self, customer_id: str, offer_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """
         Create a new order from a customer to a supplier.
@@ -871,8 +889,8 @@ class SupplierManagementService:
         quantity = int(data.get('quantity', 1))
         unit_price = float(offer['price'])
         total_amount = unit_price * quantity
-        commission_rate = supplier.get('commission_rate', 0.10)
-        platform_fee = round(total_amount * commission_rate, 2)
+        commission_pct = self._commission_percent(supplier)
+        platform_fee = round(min(total_amount * commission_pct / 100.0, total_amount), 2)
         supplier_payout = round(total_amount - platform_fee, 2)
         
         order_id = self.generate_order_id()
