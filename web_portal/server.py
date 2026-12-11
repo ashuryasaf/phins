@@ -9576,10 +9576,13 @@ def _claim_posted_on_stored_books(
     """The already-posted result when the stored books carry every leg.
 
     ``None`` when a leg is missing or the books could not be read; the caller
-    then keeps its own refusal. Nothing is posted here.
+    then keeps its own refusal. When every leg is stored and marking the
+    claim paid is not, the result is that failure, which can be sent again.
+    Nothing is posted here.
     """
     from services.erp.unit_of_work import money_uow
 
+    posted = False
     try:
         with money_uow(label='claim_payout.mark_paid') as unit_session:
             if unit_session is None:
@@ -9588,15 +9591,17 @@ def _claim_posted_on_stored_books(
             legs = _posted_claim_legs(claim_id, customer_id)
             if min(legs['sheet'], legs['wallet'], legs['ledger']) < amount:
                 return None
+            posted = True
             result = _claim_already_posted(claim_id, customer_id, amount)
             if mark_paid is not None:
                 result['posted'] = _posted_claim_references(claim_id, customer_id)
                 mark_paid(result)
             return result
     except Exception as exc:
-        if _money_unit_failed(exc, claim_id=claim_id, customer_id=customer_id) is None:
+        failed = _money_unit_failed(exc, claim_id=claim_id, customer_id=customer_id)
+        if failed is None:
             raise
-        return None
+        return failed if posted else None
 
 
 def _post_claim_legs(

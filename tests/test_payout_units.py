@@ -333,8 +333,8 @@ def _gate_refuses(monkeypatch):
     monkeypatch.setattr(money_gate, 'authorize_money_move', refuse)
 
 
-def test_a_claim_another_process_has_paid_is_marked_paid_while_the_gate_is_closed(db_mode, monkeypatch):
-    """The gate stops new cash; this claim's cash is already on the stored books."""
+def _a_claim_another_process_has_paid():
+    """A paid claim, with this process holding its books as they were before the payment."""
     customer_id, policy_id, claim_id, _ = _names()
     _claim(customer_id, policy_id, claim_id)
     portal.HEALTH_WALLETS[customer_id] = {
@@ -359,6 +359,12 @@ def test_a_claim_another_process_has_paid_is_marked_paid_while_the_gate_is_close
     dict.clear(portal.PHINS_BALANCE_SHEET)
     dict.update(portal.PHINS_BALANCE_SHEET, held_sheet)
     _as_a_process_that_did_not_store_them(baselines)
+    return customer_id, claim_id, first, paid_wallet, paid_sheet
+
+
+def test_a_claim_another_process_has_paid_is_marked_paid_while_the_gate_is_closed(db_mode, monkeypatch):
+    """The gate stops new cash; this claim's cash is already on the stored books."""
+    customer_id, claim_id, first, paid_wallet, paid_sheet = _a_claim_another_process_has_paid()
     _gate_refuses(monkeypatch)
     marked = []
 
@@ -373,6 +379,30 @@ def test_a_claim_another_process_has_paid_is_marked_paid_while_the_gate_is_close
     assert _row('health_wallets', customer_id) == paid_wallet
     assert _row('balance_sheet', BALANCE_SHEET_ID) == paid_sheet
     assert len(_accounting_entries(claim_id)) == 1
+
+
+def test_a_paid_claim_that_cannot_be_marked_is_a_storage_failure_and_not_a_gate_refusal(db_mode, monkeypatch):
+    customer_id, claim_id, _, paid_wallet, paid_sheet = _a_claim_another_process_has_paid()
+    _gate_refuses(monkeypatch)
+
+    with monkeypatch.context() as patch:
+        _refuse_commit(patch, 'claim_payout.mark_paid')
+        result = portal.process_claim_payment_to_wallet(
+            claim_id, customer_id, 250.0, 'tester', mark_paid=lambda _result: None)
+
+    assert result['success'] is False
+    assert result['error'] == 'money_unit_failed' and result['unit_failed'] is True
+    assert 'failed_checks' not in result
+
+    marked = []
+    again = portal.process_claim_payment_to_wallet(
+        claim_id, customer_id, 250.0, 'tester', mark_paid=marked.append)
+
+    assert again['success'] is True and again['already_posted'] is True
+    assert marked == [again]
+    assert wait_for_ledger_saves()
+    assert _row('health_wallets', customer_id) == paid_wallet
+    assert _row('balance_sheet', BALANCE_SHEET_ID) == paid_sheet
 
 
 def test_a_claim_nobody_has_paid_is_still_refused_while_the_gate_is_closed(db_mode, monkeypatch):
