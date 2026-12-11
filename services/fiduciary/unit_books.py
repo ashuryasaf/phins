@@ -380,16 +380,19 @@ class _Overlay:
 
 
 class _Prepared:
-    __slots__ = ('overlay', 'key', 'merged', 'digest', 'on_base', 'base_digest', 'stored')
+    __slots__ = ('overlay', 'key', 'merged', 'digest', 'on_base', 'base_digest', 'base_before', 'stored')
 
     def __init__(self, overlay: _Overlay, key: Any, merged: Any, digest: Optional[str],
-                 on_base: bool, base_digest: Optional[str], stored: bool):
+                 on_base: bool, base_digest: Optional[str], base_before: Any, stored: bool):
         self.overlay = overlay
         self.key = key
         self.merged = merged
         self.digest = digest
         self.on_base = on_base
         self.base_digest = base_digest
+        # The process's record as it was when the row was written, kept only
+        # when the change was stored on another process's row.
+        self.base_before = base_before
         self.stored = stored
 
 
@@ -488,6 +491,9 @@ class _UnitState:
                     f'{label} {key}: changed here and in the sealed row since it was last read',
                     'conflict',
                 )
+        elif key in overlay.row_seen and base_value is not _ABSENT:
+            # The unit read this record from a row that is no longer there.
+            raise _unit_error(f'{label} {key}: the sealed row the unit read is gone', 'conflict')
         try:
             merged = three_way(target, loaded, final, f'{label}[{key}]')
         except MergeConflict as conflict:
@@ -505,7 +511,9 @@ class _UnitState:
                     f'{label} {key}: the sealed row moved while it was being written', 'conflict',
                 )
             stored = True
-        self._prepared.append(_Prepared(overlay, key, merged, digest, on_base, base_digest, stored))
+        base_before = _ABSENT if on_base or base_value is _ABSENT else _snapshot(base_value)
+        self._prepared.append(
+            _Prepared(overlay, key, merged, digest, on_base, base_digest, base_before, stored))
 
     def _lock_row(self, label: str, key: Any, base: Dict[str, Any]) -> None:
         from services.erp.unit_of_work import unit_wait_seconds
@@ -538,8 +546,10 @@ class _UnitState:
                 # The process's record may have moved again since it was read.
                 value = three_way(now, loaded, final)
             elif now is not _ABSENT and _digest(now) != item.base_digest:
-                # Stored on the peer's row; carry over what changed here since.
-                value = three_way(item.merged, loaded, now)
+                # Stored on the peer's row; carry over what changed here since
+                # the row was written. The change is measured from this
+                # process's own record, not from the row the unit read.
+                value = three_way(item.merged, item.base_before, now)
         except MergeConflict as conflict:
             logger.error(
                 'fiduciary %s %s: %s after the commit; the process book takes the stored value',

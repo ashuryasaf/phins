@@ -473,6 +473,78 @@ def test_the_sheet_another_process_moved_is_what_the_unit_reads(sheet):
     assert [tx['tx_id'] for tx in dict.__getitem__(sheet, 'transactions')] == ['PEER']
 
 
+class _MovesTheBookBeforeCommit:
+    """Runs ``move`` once the unit's rows are written and before they are stored."""
+
+    def __init__(self, real, move):
+        self._real = real
+        self._move = move
+
+    @property
+    def is_active(self):
+        return self._real.is_active
+
+    def commit(self):
+        self._move()
+        return self._real.commit()
+
+    def rollback(self):
+        return self._real.rollback()
+
+
+def test_a_change_made_here_while_a_peers_row_is_stored_is_carried_from_this_record(sheet, monkeypatch):
+    """What moved here is measured from this process's record, not from the row the unit read."""
+    _seal('balance_sheet', BALANCE_SHEET_ID, dict(sheet))
+    peer = copy.deepcopy(dict(sheet))
+    peer['claims_reserve'] = 900.0
+    peer['total_expenses'] = 100.0
+    peer['transactions'].append({'tx_id': 'PEER', 'category': 'claims_paid', 'amount': 100.0})
+    _seal('balance_sheet', BALANCE_SHEET_ID, peer, remember=False)
+
+    def top_up():
+        # Another thread of this process, on the record the process holds.
+        sheet['claims_reserve'] += 10.0
+        return True
+
+    real_commit = uow._commit
+
+    def commit(unit):
+        unit.transaction = _MovesTheBookBeforeCommit(unit.transaction, lambda: _peer(top_up))
+        return real_commit(unit)
+
+    monkeypatch.setattr(uow, '_commit', commit)
+
+    with money_uow(label='test'):
+        assert sheet['claims_reserve'] == 900.0
+        sheet['claims_reserve'] -= 50.0
+
+    stored = _stored('balance_sheet', BALANCE_SHEET_ID)
+    assert stored['claims_reserve'] == 850.0 and stored['total_expenses'] == 100.0
+    # The stored record plus the 10 this process added after it was written.
+    assert dict.__getitem__(sheet, 'claims_reserve') == 860.0
+    assert dict.__getitem__(sheet, 'total_expenses') == 100.0
+    assert [tx['tx_id'] for tx in dict.__getitem__(sheet, 'transactions')] == ['PEER']
+
+
+def test_a_record_read_from_a_row_that_is_gone_by_the_commit_refuses_the_unit(wallets):
+    record = _wallet(100.0)
+    wallets['C1'] = record
+    _seal('health_wallets', 'C1', record)
+    peer = {'balance': 140.0, 'transactions': [{'id': 'PEER', 'amount': 40.0}], 'last_updated': 'peer'}
+    _seal('health_wallets', 'C1', peer, remember=False)
+
+    with pytest.raises(UnitOfWorkError) as refused:
+        with money_uow(label='test') as session:
+            wallets['C1']['balance'] -= 30.0
+            # Removed in this transaction: SQLite lets no other connection write during a unit.
+            session.execute(text(f"DELETE FROM {_table('health_wallets')} WHERE id = 'C1'"))
+
+    assert refused.value.reason == 'conflict'
+    assert record == _wallet(100.0)
+    # The unit was not stored, so its removal was not either.
+    assert _stored('health_wallets', 'C1') == peer
+
+
 def test_a_record_read_from_a_row_that_fails_its_checksum_refuses_the_unit(wallets):
     record = _wallet()
     wallets['C1'] = record
