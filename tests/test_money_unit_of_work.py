@@ -1203,6 +1203,59 @@ def test_an_undisturbed_refresh_is_kept(customers, monkeypatch):
     assert loads == []
 
 
+def test_a_refresh_that_was_overtaken_does_not_replace_the_newer_rows(customers, monkeypatch):
+    """A slow refresh ends after a later one stored the rows as they are now."""
+    assert _name(customers) == 'Before'
+    customers.invalidate_cache()
+    reading = threading.Event()
+    overtaken = threading.Event()
+    real_load = customers._load_rows
+    loads = []
+
+    def slow_load():
+        rows = real_load()
+        loads.append(threading.current_thread() is threading.main_thread())
+        if threading.current_thread() is not threading.main_thread():
+            reading.set()
+            assert overtaken.wait(10)
+        return rows
+
+    monkeypatch.setattr(customers, '_load_rows', slow_load)
+    seen = []
+    peer = threading.Thread(target=lambda: seen.append(_name(customers)))
+    peer.start()
+    assert reading.wait(10)
+    customers[CUSTOMER_ID] = {'name': 'After'}
+    # This read stores the rows as they are after the write.
+    assert _name(customers) == 'After'
+    overtaken.set()
+    peer.join(10)
+    assert seen == ['Before']
+    # The cache still holds the newer rows, and is still fresh.
+    before = len(loads)
+    assert _name(customers) == 'After'
+    assert len(loads) == before
+
+
+def test_an_invalidation_cannot_land_while_a_refresh_stores_its_rows(customers):
+    """Both wait for the same guard, so neither order leaves older rows marked fresh."""
+    assert _name(customers) == 'Before'
+    customers.invalidate_cache()
+    refresh = threading.Thread(target=lambda: _name(customers))
+    invalidate = threading.Thread(target=customers.invalidate_cache)
+    with customers._cache_guard:
+        refresh.start()
+        refresh.join(0.3)
+        invalidate.start()
+        invalidate.join(0.3)
+        assert refresh.is_alive() and invalidate.is_alive()
+        assert not customers._is_cache_fresh()
+    refresh.join(10)
+    invalidate.join(10)
+    assert not refresh.is_alive() and not invalidate.is_alive()
+    assert not customers._is_cache_fresh()
+
+
 # --------------------------------------------------------------------------
 # An open that is interrupted
 # --------------------------------------------------------------------------
