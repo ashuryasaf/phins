@@ -120,6 +120,88 @@ class AgentArtifactRepository(BaseRepository):
             return 'mismatch', None
         return 'ok', payload
 
+    # -- sealed records (money books) ---------------------------------------
+    #
+    # ``upsert`` and ``iter_payloads`` serve advisory agent state: a row whose
+    # checksum fails is skipped on read and replaced on the next write. A money
+    # record needs the opposite: the broken row is named to the caller and is
+    # never written over or deleted.
+
+    def iter_checked(self, agent_id: str, kind: str
+                     ) -> Iterable[Tuple[str, bool, Optional[Any]]]:
+        """Yield ``(id, intact, payload)`` for every row, oldest first.
+
+        ``intact`` is False (and ``payload`` None) for a row whose checksum
+        does not match its payload; the row is reported, not skipped.
+        """
+        try:
+            rows = (self.session.query(AgentArtifact)
+                    .filter(AgentArtifact.agent_id == agent_id, AgentArtifact.kind == kind)
+                    .order_by(AgentArtifact.created_date.asc(), AgentArtifact.id.asc())
+                    .all())
+        except SQLAlchemyError as exc:
+            logger.error("agent_artifacts load failed for %s/%s: %s", agent_id, kind, exc)
+            raise
+        for row in rows:
+            payload = self._verified(row)
+            yield row.id, payload is not None, payload
+
+    def put_checked(self, artifact_id: str, *, agent_id: str, kind: str,
+                    payload: Any) -> str:
+        """Insert or replace one sealed record.
+
+        Returns ``'written'``, ``'unchanged'``, ``'mismatch'`` (the stored row's
+        checksum fails; nothing is written) or ``'foreign'`` (the id belongs to
+        another agent or kind; nothing is written).
+        """
+        text, digest = canonical_payload(payload)
+        try:
+            row = self.session.get(AgentArtifact, artifact_id)
+            if row is None:
+                self.session.add(AgentArtifact(
+                    id=artifact_id, agent_id=agent_id, kind=kind,
+                    payload_json=text, checksum=digest,
+                ))
+                self.session.commit()
+                return 'written'
+            if row.agent_id != agent_id or row.kind != kind:
+                return 'foreign'
+            if self._verified(row) is None:
+                return 'mismatch'
+            if row.payload_json == text:
+                return 'unchanged'
+            row.payload_json = text
+            row.checksum = digest
+            row.updated_date = datetime.utcnow()
+            self.session.commit()
+            return 'written'
+        except SQLAlchemyError as exc:
+            logger.error("agent_artifacts sealed write failed for %s: %s", artifact_id, exc)
+            self.session.rollback()
+            raise
+
+    def delete_checked(self, artifact_id: str, *, agent_id: str, kind: str) -> str:
+        """Delete one sealed record.
+
+        Returns ``'deleted'``, ``'missing'``, ``'mismatch'`` or ``'foreign'``;
+        a row whose checksum fails, or that belongs elsewhere, is left in place.
+        """
+        try:
+            row = self.session.get(AgentArtifact, artifact_id)
+            if row is None:
+                return 'missing'
+            if row.agent_id != agent_id or row.kind != kind:
+                return 'foreign'
+            if self._verified(row) is None:
+                return 'mismatch'
+            self.session.delete(row)
+            self.session.commit()
+            return 'deleted'
+        except SQLAlchemyError as exc:
+            logger.error("agent_artifacts sealed delete failed for %s: %s", artifact_id, exc)
+            self.session.rollback()
+            raise
+
     def delete_artifact(self, artifact_id: str) -> bool:
         try:
             deleted = (self.session.query(AgentArtifact)
