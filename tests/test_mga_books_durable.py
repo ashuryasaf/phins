@@ -5,11 +5,21 @@ import, a treaty, a cession entry and a premium-tax accrual are each one
 checksummed row. A second book object over the same table stands for a
 restarted process or a peer instance: nothing is held in the process, so it
 sees exactly what was written.
+
+Every change is made under one lock. With the database on it is a lease row
+that every instance shares, so an operation that reads a record and then
+writes it cannot run beside another one, and a holder that lost the lease has
+its next write refused.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+import sys
+import threading
 from decimal import Decimal
 
 import pytest
@@ -22,7 +32,8 @@ from services.mga import premium_tax as tax
 from services.mga import remittance as rem
 from services.mga import trust as trust_mod
 from services.mga.book_store import (
-    AGENT_ID, BookIntegrityError, BookUnavailableError, SealedBook,
+    AGENT_ID, BOOK_LOCK, LOCK_KIND, LOCK_ROW_ID, BookBusyError, BookIntegrityError,
+    BookLock, BookUnavailableError, SealedBook,
 )
 
 BINDER = 'BINDER-DURABLE'
@@ -30,14 +41,23 @@ PERIOD = '2031-03'
 
 
 def _rows(kind=None):
+    """The stored book records. The lease row is not a record; see ``_lease``."""
     from database.manager import DatabaseManager
     from database.models import AgentArtifact
     with DatabaseManager() as db:
         query = db.agent_artifacts.session.query(AgentArtifact).filter(
-            AgentArtifact.agent_id == AGENT_ID)
+            AgentArtifact.agent_id == AGENT_ID, AgentArtifact.kind != LOCK_KIND)
         if kind:
             query = query.filter(AgentArtifact.kind == kind)
         return {row.id: (row.payload_json, row.checksum) for row in query.all()}
+
+
+def _lease():
+    """The lease row as stored: ``None`` or its payload."""
+    from database.manager import DatabaseManager
+    with DatabaseManager() as db:
+        found = db.agent_artifacts.read_sealed(LOCK_ROW_ID)
+    return json.loads(found[0]) if found else None
 
 
 def _purge():
@@ -523,10 +543,10 @@ def test_a_broken_trust_row_closes_the_trust_report_with_its_name(db_mode):
                     'reason': 'seal_broken', 'records': [row_id]}
 
     # Settling needs the trust book, so the cash does not move either.
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(BookIntegrityError) as raised:
         rem.settle_remittance_run(
             built['run']['id'], actor='accountant', role='accountant', books=_green_books())
-    assert 'trust' in str(raised.value) or isinstance(raised.value, BookIntegrityError)
+    assert raised.value.records == [row_id]
     assert SealedBook('remittance_run')[built['run']['id']]['status'] == rem.STATUS_PAYABLE
     assert _rows() == before
 
@@ -539,3 +559,390 @@ def test_module_reference_points_at_the_book_store():
     assert isinstance(ces._TREATIES, SealedBook) and isinstance(ces._ENTRIES, SealedBook)
     assert isinstance(tax._ACCRUALS, SealedBook)
     assert book_store.AGENT_ID == 'mga_books'
+
+
+# --------------------------------------------------------------------------
+# A book that cannot be read is never treated as an empty one
+# --------------------------------------------------------------------------
+def test_a_rebuild_deletes_nothing_when_the_settled_runs_cannot_be_read(db_mode, monkeypatch):
+    monkeypatch.setenv('PHINS_MONEY_GATE', '1')
+    monkeypatch.setenv('PHINS_BOOKS_TIED_REQUIRE', '0')
+    built = _build(period_id='2031-09')
+    run = built['run']
+    settled = rem.settle_remittance_run(
+        run['id'], actor='accountant', role='accountant', books=_green_books())
+    assert settled['run']['status'] == rem.STATUS_SETTLED
+    bordereaux_before = _rows('bordereau')
+    assert f"mga:bordereau:{run['bordereau_id']}" in bordereaux_before
+
+    # The run that protects the remitted bordereau can no longer be trusted.
+    run_row = f"mga:remittance_run:{run['id']}"
+    _tamper(run_row, '"status": "settled"', '"status": "payable"')
+    policies, ledger, claims = _inputs('2031-09')
+    ledger.append({'id': 'TX-DUR-LATE', 'type': 'premium_payment', 'amount': 40.0,
+                   'timestamp': '2031-09-25T12:00:00Z', 'customer_id': 'CUST-DUR',
+                   'metadata': {'policy_id': 'POL-DUR-A'}})
+    with pytest.raises(BookIntegrityError) as raised:
+        brd.build_bordereau(
+            binder_id=BINDER, period_id='2031-09', policies=policies,
+            ledger_transactions=ledger, claims=claims, actor='accountant')
+    assert raised.value.records == [run_row]
+    assert _rows('bordereau') == bordereaux_before
+
+
+def test_a_rebuild_deletes_nothing_when_the_settled_lookup_fails(db_mode, monkeypatch):
+    built = _build(period_id='2031-10')
+    before = _rows()
+
+    def unreadable(**_kwargs):
+        raise RuntimeError('ledger offline')
+
+    monkeypatch.setattr(rem, 'list_remittance_runs', unreadable)
+    policies, ledger, claims = _inputs('2031-10')
+    ledger.append({'id': 'TX-DUR-LATE', 'type': 'premium_payment', 'amount': 40.0,
+                   'timestamp': '2031-10-25T12:00:00Z', 'customer_id': 'CUST-DUR',
+                   'metadata': {'policy_id': 'POL-DUR-A'}})
+    rebuilt = brd.build_bordereau(
+        binder_id=BINDER, period_id='2031-10', policies=policies,
+        ledger_transactions=ledger, claims=claims, actor='accountant')
+    assert rebuilt['ae5_ok'] is False
+    assert rebuilt['ae5'] == {'ok': False, 'reason': 'settled_runs_unreadable'}
+    assert rebuilt['id'] != built['bordereau']['id']
+    assert _rows() == before
+
+
+def test_a_book_refusal_on_settle_is_answered_as_one(db_mode):
+    from web_portal import api_mga
+
+    built = _build(period_id='2031-11')
+    movement_id = built['run']['trust_movement_id']
+    row_id = f'mga:trust_movement:{movement_id}'
+    _tamper(row_id, '"kind": "premium_held"', '"kind": "adjustment"')
+    before = _rows()
+
+    status, body = api_mga.dispatch_post(
+        '/api/admin/cashflow/remittance', {'username': 'acct', 'role': 'admin'},
+        {'action': 'settle', 'run_id': built['run']['id']})
+    assert status == 409
+    assert body == {'error': 'mga_book_seal_broken', 'book': 'trust_movement',
+                    'reason': 'seal_broken', 'records': [row_id]}
+    assert _rows() == before
+
+
+def test_a_book_refusal_on_refresh_is_answered_as_one(db_mode):
+    built = _build(period_id='2031-12')
+    movement_id = built['run']['trust_movement_id']
+    row_id = f'mga:trust_movement:{movement_id}'
+    _tamper(row_id, '"kind": "premium_held"', '"kind": "adjustment"')
+    before = _rows('remittance_run')
+
+    policies, ledger, claims = _inputs('2031-12')
+    ledger.append({'id': 'TX-DUR-LATE', 'type': 'premium_payment', 'amount': 40.0,
+                   'timestamp': '2031-12-25T12:00:00Z', 'customer_id': 'CUST-DUR',
+                   'metadata': {'policy_id': 'POL-DUR-A'}})
+    with pytest.raises(BookIntegrityError) as raised:
+        rem.build_and_create(
+            binder_id=BINDER, period_id='2031-12', policies=policies,
+            ledger_transactions=ledger, claims=claims, actor='accountant')
+    assert raised.value.records == [row_id]
+    # The payable is as it was: no refreshed amount without its trust movement.
+    assert _rows('remittance_run') == before
+
+
+def test_a_mode_that_cannot_be_read_is_not_taken_for_memory_mode():
+    def unknown():
+        raise RuntimeError('portal not ready')
+
+    book = SealedBook('unit_book', enabled=unknown)
+    with pytest.raises(BookUnavailableError):
+        book['R-1'] = {'id': 'R-1'}
+    with pytest.raises(BookUnavailableError):
+        book.get('R-1')
+    assert book._memory == {}
+
+
+# --------------------------------------------------------------------------
+# One lock for every change, shared by every instance
+# --------------------------------------------------------------------------
+def _instance(clock=None):
+    """A lock and a book as another instance of the server would hold them."""
+    lock = BookLock(enabled=lambda: True, **({'clock': clock} if clock else {}))
+    return lock, SealedBook('unit_book', enabled=lambda: True, lock=lock)
+
+
+def test_memory_mode_takes_no_lease(memory_mode):
+    with BOOK_LOCK:
+        rem._RUNS['R-1'] = {'id': 'R-1'}
+        assert BOOK_LOCK.leased is False
+    rem._RUNS.clear()
+
+
+def test_a_change_holds_the_lease_and_gives_it_back(db_mode):
+    lock, book = _instance()
+    with lock:
+        assert lock.leased is True
+        held = _lease()
+        assert held['holder'] and held['expires_at'] > 0
+        book['R-1'] = {'id': 'R-1', 'n': 1}
+        renewed = _lease()
+        assert renewed['holder'] == held['holder'] and renewed['seq'] > held['seq']
+    assert lock.leased is False
+    assert _lease()['holder'] is None
+    assert book['R-1'] == {'id': 'R-1', 'n': 1}
+
+
+def test_a_second_instance_waits_and_is_refused_with_nothing_written(db_mode, monkeypatch):
+    monkeypatch.setenv('PHINS_MGA_BOOK_LOCK_WAIT_SECONDS', '0.2')
+    first, first_book = _instance()
+    second, second_book = _instance()
+    with first:
+        first_book['R-1'] = {'id': 'R-1', 'n': 1}
+        with pytest.raises(BookBusyError) as raised:
+            second_book['R-1'] = {'id': 'R-1', 'n': 2}
+        assert raised.value.as_response() == {
+            'error': 'mga_book_busy', 'reason': 'lease_not_acquired'}
+        with pytest.raises(BookBusyError):
+            with second:
+                pass
+    assert first_book['R-1'] == {'id': 'R-1', 'n': 1}
+    with second:
+        second_book['R-1'] = {'id': 'R-1', 'n': 2}
+    assert first_book['R-1'] == {'id': 'R-1', 'n': 2}
+
+
+def test_reading_takes_no_lease(db_mode):
+    built = _build(period_id='2032-01')
+    before = _lease()
+    assert before['holder'] is None
+    assert rem.get_remittance_run(built['run']['id'])['status'] == rem.STATUS_PAYABLE
+    assert len(rem.list_remittance_runs(binder_id=BINDER, period_id='2032-01')) == 1
+    assert brd.get_bordereau(built['bordereau']['id']) is not None
+    assert len(brd.list_bordereaux(binder_id=BINDER, period_id='2032-01')) == 1
+    assert len(trust_mod.list_movements(binder_id=BINDER)) == 1
+    trust_mod.trust_balance(binder_id=BINDER)
+    ces.list_entries(binder_id=BINDER, period_id='2032-01')
+    ces.list_treaties()
+    tax.list_accruals(binder_id=BINDER)
+    assert _lease() == before
+
+
+def test_a_holder_that_lost_its_lease_cannot_write(db_mode):
+    now = [1_000_000.0]
+    stalled, stalled_book = _instance(clock=lambda: now[0])
+    other, other_book = _instance(clock=lambda: now[0])
+    with stalled:
+        stalled_book['R-1'] = {'id': 'R-1', 'status': 'payable'}
+        read_while_payable = dict(stalled_book['R-1'])
+
+        # The holder stalls past its lease; another instance settles the run.
+        now[0] += book_store.lock_ttl_seconds() + 1
+        with other:
+            other_book['R-1'] = {'id': 'R-1', 'status': 'settled'}
+
+        read_while_payable['amount'] = 99.0
+        with pytest.raises(BookBusyError) as raised:
+            stalled_book['R-1'] = read_while_payable
+        assert raised.value.reason == 'lease_lost'
+        with pytest.raises(BookBusyError):
+            stalled_book['R-2'] = {'id': 'R-2'}
+        with pytest.raises(BookBusyError):
+            del stalled_book['R-1']
+    assert other_book['R-1'] == {'id': 'R-1', 'status': 'settled'}
+    assert 'R-2' not in other_book
+
+
+def test_a_lost_lease_is_found_before_a_step_that_is_not_a_book_write(db_mode):
+    now = [1_000_000.0]
+    stalled, _ = _instance(clock=lambda: now[0])
+    other, _ = _instance(clock=lambda: now[0])
+    with stalled:
+        stalled.confirm()
+        now[0] += book_store.lock_ttl_seconds() + 1
+        with other:
+            pass
+        with pytest.raises(BookBusyError):
+            stalled.confirm()
+
+
+def test_reads_under_the_lock_keep_a_long_section_alive(db_mode):
+    now = [1_000_000.0]
+    holder, holder_book = _instance(clock=lambda: now[0])
+    other, _ = _instance(clock=lambda: now[0])
+    ttl = book_store.lock_ttl_seconds()
+    with holder:
+        holder_book['R-1'] = {'id': 'R-1'}
+        for _ in range(6):
+            now[0] += ttl / 2
+            assert holder_book['R-1'] == {'id': 'R-1'}
+        # Three lease times later it is still this holder's.
+        with pytest.raises(BookBusyError):
+            other._acquire_within(0.05)
+        holder_book['R-1'] = {'id': 'R-1', 'n': 2}
+    assert holder_book['R-1'] == {'id': 'R-1', 'n': 2}
+
+
+def test_a_guarded_write_tests_the_lease_in_its_own_transaction(db_mode):
+    from database.manager import DatabaseManager
+
+    wrong = (LOCK_ROW_ID, AGENT_ID, LOCK_KIND, 'f' * 64, {'holder': 'nobody'})
+    with DatabaseManager() as db:
+        state = db.agent_artifacts.put_checked(
+            'mga:unit_book:R-1', agent_id=AGENT_ID, kind='unit_book',
+            payload={'book': 'unit_book', 'key': 'R-1', 'record': {'id': 'R-1'}},
+            guard=wrong)
+    assert state == 'guard_lost'
+    assert _rows('unit_book') == {}
+
+    lock, book = _instance()
+    with lock:
+        book['R-1'] = {'id': 'R-1'}
+    with DatabaseManager() as db:
+        state = db.agent_artifacts.delete_checked(
+            'mga:unit_book:R-1', agent_id=AGENT_ID, kind='unit_book', guard=wrong)
+    assert state == 'guard_lost'
+    assert list(_rows('unit_book')) == ['mga:unit_book:R-1']
+
+
+def test_a_lease_row_that_fails_its_checksum_closes_the_books(db_mode):
+    lock, book = _instance()
+    with lock:
+        book['R-1'] = {'id': 'R-1'}
+    _tamper(LOCK_ROW_ID, '"holder": null', '"holder": "x"')
+    with pytest.raises(BookIntegrityError) as raised:
+        book['R-1'] = {'id': 'R-1', 'n': 2}
+    assert raised.value.records == [LOCK_ROW_ID]
+    assert book['R-1'] == {'id': 'R-1'}
+
+
+def test_two_instances_in_one_process_lose_no_update(db_mode):
+    rounds, workers = 12, 4
+    failures = []
+
+    def work():
+        lock, book = _instance()
+        try:
+            for _ in range(rounds):
+                with lock:
+                    row = book.get('C') or {'n': 0}
+                    book['C'] = {'n': row['n'] + 1}
+        except Exception as exc:  # pragma: no cover - reported below
+            failures.append(repr(exc))
+        finally:
+            from database import get_session_factory
+            get_session_factory().remove()
+
+    threads = [threading.Thread(target=work) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(120)
+    assert failures == []
+    assert SealedBook('unit_book', enabled=lambda: True)['C'] == {'n': rounds * workers}
+
+
+_WORKER = """
+import json, os, sys
+sys.path.insert(0, os.getcwd())
+from services.mga.book_store import BookBusyError, BookLock, BookUnavailableError, SealedBook
+lock = BookLock(enabled=lambda: True)
+book = SealedBook('unit_book', enabled=lambda: True, lock=lock)
+done = 0
+for _ in range(int(sys.argv[1])):
+    try:
+        with lock:
+            row = book.get('C') or {'n': 0}
+            book['C'] = {'n': row['n'] + 1}
+        done += 1
+    except (BookBusyError, BookUnavailableError):
+        pass
+print(json.dumps({'done': done}))
+"""
+
+
+def test_separate_processes_lose_no_update(db_mode):
+    """Three server processes over one database: every counted change is stored."""
+    rounds, workers = 10, 3
+    env = dict(os.environ, PHINS_MGA_BOOK_LOCK_WAIT_SECONDS='60')
+    procs = [subprocess.Popen([sys.executable, '-c', _WORKER, str(rounds)], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for _ in range(workers)]
+    done = 0
+    for proc in procs:
+        out, err = proc.communicate(timeout=180)
+        assert proc.returncode == 0, err[-2000:]
+        done += json.loads(out.strip().splitlines()[-1])['done']
+    assert done > 0
+    assert SealedBook('unit_book', enabled=lambda: True)['C'] == {'n': done}
+    assert _lease()['holder'] is None
+
+
+def test_settle_is_refused_while_another_instance_changes_the_books(db_mode, monkeypatch):
+    from web_portal import api_mga
+
+    built = _build(period_id='2032-02')
+    before = _rows()
+    monkeypatch.setenv('PHINS_MGA_BOOK_LOCK_WAIT_SECONDS', '0.2')
+    other, _ = _instance()
+    with other:
+        status, body = api_mga.dispatch_post(
+            '/api/admin/cashflow/remittance', {'username': 'acct', 'role': 'admin'},
+            {'action': 'settle', 'run_id': built['run']['id']})
+        assert status == 503
+        assert body == {'error': 'mga_book_busy', 'reason': 'lease_not_acquired'}
+        assert _rows() == before
+    status, body = api_mga.dispatch_post(
+        '/api/admin/cashflow/remittance', {'username': 'acct', 'role': 'admin'},
+        {'action': 'settle', 'run_id': built['run']['id']})
+    assert status == 200, body
+    assert SealedBook('remittance_run')[built['run']['id']]['status'] == rem.STATUS_SETTLED
+
+
+def test_a_stale_refresh_cannot_follow_a_settle(db_mode, monkeypatch):
+    """Create reads the run, then refreshes it. Settle must not fit in between."""
+    monkeypatch.setenv('PHINS_MONEY_GATE', '1')
+    monkeypatch.setenv('PHINS_BOOKS_TIED_REQUIRE', '0')
+    built = _build(period_id='2032-03')
+    run_id = built['run']['id']
+    entered, settled_first = threading.Event(), []
+    real_record = trust_mod.record_movement
+
+    def slow_adjust(**kwargs):
+        if kwargs.get('ref_type') == 'remittance_refresh':
+            entered.set()
+            # Give the settle every chance to run while the refresh is half done.
+            settler.join(1.0)
+            settled_first.append(not settler.is_alive())
+        return real_record(**kwargs)
+
+    def settle():
+        try:
+            entered.wait(30)
+            results.append(rem.settle_remittance_run(
+                run_id, actor='accountant', role='accountant', books=_green_books()))
+        finally:
+            from database import get_session_factory
+            get_session_factory().remove()
+
+    results = []
+    settler = threading.Thread(target=settle)
+    monkeypatch.setattr(trust_mod, 'record_movement', slow_adjust)
+    settler.start()
+    policies, ledger, claims = _inputs('2032-03')
+    ledger.append({'id': 'TX-DUR-LATE', 'type': 'premium_payment', 'amount': 40.0,
+                   'timestamp': '2032-03-25T12:00:00Z', 'customer_id': 'CUST-DUR',
+                   'metadata': {'policy_id': 'POL-DUR-A'}})
+    refreshed = rem.build_and_create(
+        binder_id=BINDER, period_id='2032-03', policies=policies,
+        ledger_transactions=ledger, claims=claims, actor='accountant')
+    settler.join(60)
+    monkeypatch.setattr(trust_mod, 'record_movement', real_record)
+
+    assert refreshed.get('refreshed') is True
+    assert settled_first == [False], 'the settle ran inside the refresh'
+    assert results and results[0]['ok'] is True
+    stored = SealedBook('remittance_run')[run_id]
+    # The settle came after the whole refresh, so it paid the refreshed amount.
+    assert stored['status'] == rem.STATUS_SETTLED
+    assert stored['amount'] == pytest.approx(refreshed['run']['amount'])
+    balance = trust_mod.trust_balance(binder_id=BINDER)
+    assert balance['balance'] == pytest.approx(0.0)
