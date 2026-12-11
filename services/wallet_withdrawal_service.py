@@ -161,7 +161,13 @@ def _wallets() -> Dict[str, Dict[str, Any]]:
 def _persist() -> None:
     portal = _portal()
     save = getattr(portal, "save_ledger_data", None) if portal else None
-    if callable(save):
+    if not callable(save):
+        return
+    # Inside a money unit the portal saves once, after the unit is stored.
+    later = getattr(portal, "_save_ledger_data_async", None)
+    if callable(later):
+        later()
+    else:
         threading.Thread(target=save, daemon=True).start()
 
 
@@ -1634,37 +1640,46 @@ def record_retention(withdrawal_id: str, *, actor: str, role: str, method: str, 
 
 
 def release(withdrawal_id: str, *, actor: str, role: str, reference: str = "") -> Dict[str, Any]:
-    """Pay out a held request once its window has ended."""
+    """Pay out a held request once its window has ended.
+
+    With the database on, the payout's ledger row, its NFT row and the
+    closed request are one transaction. When it is not stored the request
+    is still held, as it was, and ``UnitOfWorkError`` (or the ledger's own
+    error) is raised.
+    """
+    from services.erp.unit_of_work import money_uow
+
     customer_id = str(_get(withdrawal_id).get("customer_id") or "")
     with _lock_for(customer_id), _LOCK:
-        record = _get(withdrawal_id)
-        _held(record)
-        window = _window(record)
-        if not window["window_ended"]:
-            raise WithdrawalError(
-                "The retention window has not ended yet", 409, "window_open",
+        with money_uow(label="wallet_withdrawal.release"):
+            record = _get(withdrawal_id)
+            _held(record)
+            window = _window(record)
+            if not window["window_ended"]:
+                raise WithdrawalError(
+                    "The retention window has not ended yet", 409, "window_open",
+                )
+            if decrypt_bank_account(record) is None:
+                raise WithdrawalError("The bank account cannot be read from the vault", 409, "bank_vault_unreadable")
+            amount = _money(record.get("amount"))
+            if amount < 0.01:
+                raise WithdrawalError("Nothing is left to pay out", 409, "nothing_to_pay")
+            ledger_tx = _record_nft(
+                record, "wallet_withdrawal_paid", amount,
+                f"Health wallet withdrawal {record['id']} paid to bank account ending {(record.get('bank') or {}).get('account_last4')}",
+                {"released_by": actor, "payout_reference": str(reference or "")[:80],
+                 "bank_account_last4": (record.get("bank") or {}).get("account_last4")},
             )
-        if decrypt_bank_account(record) is None:
-            raise WithdrawalError("The bank account cannot be read from the vault", 409, "bank_vault_unreadable")
-        amount = _money(record.get("amount"))
-        if amount < 0.01:
-            raise WithdrawalError("Nothing is left to pay out", 409, "nothing_to_pay")
-        ledger_tx = _record_nft(
-            record, "wallet_withdrawal_paid", amount,
-            f"Health wallet withdrawal {record['id']} paid to bank account ending {(record.get('bank') or {}).get('account_last4')}",
-            {"released_by": actor, "payout_reference": str(reference or "")[:80],
-             "bank_account_last4": (record.get("bank") or {}).get("account_last4")},
-        )
-        record["payout"] = {
-            "at": _iso(), "by": str(actor or "")[:120], "amount": amount,
-            "reference": str(reference or "")[:80], "nft_token_id": ledger_tx.get("nft_token_id"),
-        }
-        _append_attempt(record, actor=actor, role=role, method="release", outcome="paid_out",
-                        note=f"${amount:,.2f} released to the bank account.")
-        _close(record, "paid_out", str(actor or "staff"), "")
-        _say(record, "bot", f"${amount:,.2f} was sent to your bank account ending {(record.get('bank') or {}).get('account_last4')}.")
-        _touch(record)
-        _persist()
+            record["payout"] = {
+                "at": _iso(), "by": str(actor or "")[:120], "amount": amount,
+                "reference": str(reference or "")[:80], "nft_token_id": ledger_tx.get("nft_token_id"),
+            }
+            _append_attempt(record, actor=actor, role=role, method="release", outcome="paid_out",
+                            note=f"${amount:,.2f} released to the bank account.")
+            _close(record, "paid_out", str(actor or "staff"), "")
+            _say(record, "bot", f"${amount:,.2f} was sent to your bank account ending {(record.get('bank') or {}).get('account_last4')}.")
+            _touch(record)
+            _persist()
         return get_for_staff(withdrawal_id)
 
 

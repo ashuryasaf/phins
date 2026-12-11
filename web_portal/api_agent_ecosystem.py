@@ -445,6 +445,11 @@ def handle_post(path: str, qs: Dict[str, Any], ctx: Dict[str, Any],
                     payout_id, settled_by=admin, external_payout_reference=reference or None,
                     platform_ledger=data_sources.get("platform_ledger"))
             except Exception as anchor_err:  # anchor write failed: nothing changed (fail closed)
+                from services.erp.unit_of_work import money_unit_refusal
+                refusal = money_unit_refusal(anchor_err)
+                if refusal is not None:
+                    # The transaction was not stored: the run is still calculated.
+                    return 503, {**refusal, "operation": "agent_commission.settle"}
                 return 503, {"error": f"Platform ledger unavailable: {anchor_err}"}
             if ok:
                 return 200, {"payout": result, "ledger_intact": svc.verify_ledger_integrity()}
