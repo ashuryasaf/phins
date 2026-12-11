@@ -17313,6 +17313,11 @@ try:
         record_transaction_func=record_transaction
     )
     supply_chain_enabled = True
+    if supplier_service is not None:
+        # Both services write the one SUPPLIERS store; both charge one rate.
+        supplier_service.commission_percent_for = (
+            lambda supplier: supply_chain_service.supplier_commission_terms(supplier)["commission_rate_pct"]
+        )
     print("✓ Supply Chain Ecosystem service enabled (invitation-only B2B, 11% commission)")
 except ImportError as e:
     print(f"Warning: Supply Chain Ecosystem service not available: {e}")

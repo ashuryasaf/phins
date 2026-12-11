@@ -321,6 +321,57 @@ def test_legacy_order_reads_the_shared_store_rate_in_one_unit():
         assert order["platform_fee"] + order["supplier_payout"] == order["total_amount"], supplier_id
 
 
+def test_legacy_order_charges_the_rate_the_supply_chain_book_shows():
+    from services.supplier_management_service import SupplierManagementService
+    from services.supply_chain_ecosystem_service import (
+        SupplierInvitation,
+        SupplyChainEcosystemService,
+    )
+
+    suppliers, offers, orders, invitations = {}, {}, {}, {}
+    book = SupplyChainEcosystemService(suppliers_store=suppliers, invitations_store=invitations)
+    legacy = SupplierManagementService(suppliers_store=suppliers, offers_store=offers, orders_store=orders)
+    legacy.commission_percent_for = (
+        lambda supplier: book.supplier_commission_terms(supplier)["commission_rate_pct"])
+
+    # A 0.5% lock stored as typed, before sub-1% locks were stored as a fraction.
+    invitations["PHINS-SUP-OLD-L"] = SupplierInvitation(
+        code="PHINS-SUP-OLD-L", created_at="2026-01-01T00:00:00+00:00", created_by="admin",
+        commission_override=0.5, used_by=["SUP-BOTH-OLD"], used_count=1,
+    )
+    rows = [
+        _supplier_row("SUP-BOTH-OLD", 0.5),                       # 0.5%, vouched by the invitation
+        _supplier_row("SUP-BOTH-PTS", 11.0),                      # 11%
+        _supplier_row("SUP-BOTH-FRAC", 0.12),                     # 12%
+        _supplier_row("SUP-BOTH-CAP", 40.0),                      # held at the 25% cap
+        _supplier_row("SUP-BOTH-NONE", None),                     # pharmacy category rate, 9%
+    ]
+    for row in rows:
+        suppliers[row["id"]] = row
+        offer_id = f"OFFER-{row['id']}"
+        offers[offer_id] = {"id": offer_id, "supplier_id": row["id"], "price": 500.0,
+                            "name": "Service", "active": True}
+        shown = book.supplier_commission_terms(row)["commission_rate_pct"]
+        order = orders[legacy.create_order("CUST-BOTH-1", offer_id, {"quantity": 2})["order_id"]]
+        assert order["platform_fee"] == pytest.approx(10.0 * shown), row["id"]
+        assert order["platform_fee"] == book.calculate_order_fees(row["id"], 1000.0)["commission"], row["id"]
+        assert order["platform_fee"] + order["supplier_payout"] == order["total_amount"], row["id"]
+
+    assert orders and [o["platform_fee"] for o in orders.values()] == [5.0, 110.0, 120.0, 250.0, 90.0]
+
+
+def test_portal_binds_the_legacy_order_path_to_the_supply_chain_rate():
+    import web_portal.server as portal
+
+    if not (portal.supply_chain_enabled and portal.supply_chain_service and portal.supplier_service):
+        pytest.skip("supplier services not available")
+    assert portal.supplier_service.suppliers is portal.supply_chain_service.suppliers
+    for rate in (11.0, 0.12, 0.5, 40.0, None):
+        row = _supplier_row("SUP-BIND-1", rate)
+        assert portal.supplier_service._commission_percent(row) == (
+            portal.supply_chain_service.supplier_commission_terms(row)["commission_rate_pct"])
+
+
 def _commission_http(method, path, body=None, token=None):
     import json
     from urllib.error import HTTPError

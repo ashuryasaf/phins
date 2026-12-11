@@ -121,3 +121,26 @@ def test_commission_rate_is_shown_as_the_server_sends_it():
         proc = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout) == expected, name
+
+
+def test_invitation_list_shows_default_for_an_override_registration_ignores():
+    html = _html()
+    assert "${invitationOverrideLabel(i.commission_override)}" in html
+    assert "i.commission_override ? i.commission_override + '%'" not in html
+    assert "i.commission_override != null" not in html
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    default = '<span class="muted-text">Default</span>'
+    cases = [8, 0.5, "8.5", 25, 0, "0", -5, None, "", "abc", True]
+    expected = ["8%", "0.5%", "8.5%", "25%"] + [default] * 7
+    script = (
+        "const esc = (v) => String(v);\n"
+        + _commission_formatter(PAGE, "formatCommissionPct") + "\n"
+        + _commission_formatter(PAGE, "invitationOverrideLabel")
+        + f"\nconsole.log(JSON.stringify({json.dumps(cases)}.map(invitationOverrideLabel)));"
+    )
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == expected

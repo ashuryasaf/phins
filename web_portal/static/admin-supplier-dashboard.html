@@ -1531,6 +1531,13 @@
       return String(Math.round(n * 100) / 100) + '%';
     }
 
+    // Registration applies an override only when it is a percent above 0.
+    // Any other stored value gets the category rate, so it reads Default.
+    function invitationOverrideLabel(override) {
+      const n = (override === null || override === undefined || override === '' || typeof override === 'boolean') ? NaN : Number(override);
+      return Number.isFinite(n) && n > 0 ? esc(formatCommissionPct(n)) : '<span class="muted-text">Default</span>';
+    }
+
     function commissionSourceLabel(supplier) {
       const source = supplier.commission_rate_source === 'supplier_lock'
         ? 'Locked for this supplier'
@@ -1751,7 +1758,7 @@
             <td>${i.supplier_type ? formatSupplierType(i.supplier_type) : '<span class="muted-text">Any</span>'}</td>
             <td>${i.used_count}/${i.max_uses}</td>
             <td>${formatDate(i.expires_at)}</td>
-            <td>${i.commission_override != null ? esc(formatCommissionPct(i.commission_override)) : '<span class="muted-text">Default</span>'}</td>
+            <td>${invitationOverrideLabel(i.commission_override)}</td>
             <td><span class="status-badge ${i.status}">${(i.status || '').toUpperCase()}</span></td>
             <td>
               ${i.status === 'active' ? `
