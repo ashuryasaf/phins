@@ -73,7 +73,22 @@ PLATFORM_OWNERS = frozenset({
     "SYSTEM",
 })
 
-_MINT_LOCK = threading.Lock()
+# Re-entrant: inside a money unit the lock is taken at the first mint and
+# kept until the unit ends, so no other mint can take the same block number
+# or the same place in an owner's chain before the unit's tokens are stored.
+_MINT_LOCK = threading.RLock()
+
+
+def _hold_mint_lock_for_unit() -> None:
+    from database.ambient import ambient_unit
+    unit = ambient_unit()
+    if unit is None or unit.scratch.get("nft_mint_lock_held"):
+        return
+    from services.erp.unit_of_work import UnitOfWorkError, unit_wait_seconds
+    if not _MINT_LOCK.acquire(timeout=unit_wait_seconds()):
+        raise UnitOfWorkError("the NFT ledger is busy", reason="busy")
+    unit.scratch["nft_mint_lock_held"] = True
+    unit.on_end(_MINT_LOCK.release)
 
 
 def canonical_amount(value: Any) -> str:
@@ -252,6 +267,7 @@ def mint_token(
     if not owner_id:
         raise ValueError("owner_id is required")
     transaction_type = str(transaction_type or "").strip() or "record"
+    _hold_mint_lock_for_unit()
     with _MINT_LOCK:
         assigned_id = _new_token_id(ledger, token_id)
         block_number, previous_hash = _allocate_block_and_previous(ledger, owner_id)

@@ -27,6 +27,8 @@ on:
       - 'tests/test_mga_books_durable.py'
       - 'tests/test_money_unit_of_work.py'
       - 'tests/test_money_api_uow.py'
+      - 'tests/test_fiduciary_unit_books.py'
+      - 'tests/test_payout_units.py'
       - 'conftest.py'
       - 'requirements.txt'
       - '.github/workflows/db_financial_ci.yml'
@@ -50,6 +52,8 @@ on:
       - 'tests/test_mga_books_durable.py'
       - 'tests/test_money_unit_of_work.py'
       - 'tests/test_money_api_uow.py'
+      - 'tests/test_fiduciary_unit_books.py'
+      - 'tests/test_payout_units.py'
       - 'conftest.py'
       - 'requirements.txt'
       - '.github/workflows/db_financial_ci.yml'
@@ -119,4 +123,6 @@ jobs:
             tests/test_mga_books_durable.py \
             tests/test_money_unit_of_work.py \
             tests/test_money_api_uow.py \
+            tests/test_fiduciary_unit_books.py \
+            tests/test_payout_units.py \
             -q --tb=line

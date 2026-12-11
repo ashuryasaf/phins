@@ -31,7 +31,7 @@ import tempfile
 import re
 import shutil
 import subprocess
-from typing import Dict, Any, Tuple, Optional, List, Mapping
+from typing import Dict, Any, Tuple, Optional, List, Mapping, Callable
 
 # Ensure repository-root imports work when the server is executed as a script
 # (e.g. `python3 web_portal/server.py` on Railway).
@@ -2726,18 +2726,25 @@ def get_customer_with_fallback(customer_id: str) -> dict:
 # ``services.fiduciary`` (not schema-less). ``fiduciary_mode`` is ``off`` |
 # ``dual`` | ``db``; production should move to ``db`` for AE2 full credit.
 # Medical purchases stay process-local until a dedicated table lands.
-HEALTH_WALLETS: Dict[str, Dict[str, Any]] = {}  # customer_id -> {balance, transactions, monthly_deposit}
+# The five books are ``UnitBook`` / ``UnitRecord`` (dict subclasses): plain
+# dicts outside ``money_uow``; inside one, a thread works on its own copy,
+# which is written to the sealed rows in that transaction and reaches these
+# dicts only after it is stored (``services/fiduciary/unit_books.py``).
+from services.fiduciary.unit_books import UnitBook as _UnitBook, UnitRecord as _UnitRecord
+from database.repositories.fiduciary_repository import BALANCE_SHEET_ID as _BALANCE_SHEET_ID
+
+HEALTH_WALLETS: Dict[str, Dict[str, Any]] = _UnitBook('health_wallets')  # customer_id -> {balance, transactions, monthly_deposit}
 MEDICAL_PURCHASES: Dict[str, Dict[str, Any]] = {}  # purchase_id -> purchase data
-NFT_LEDGER: Dict[str, Dict[str, Any]] = {}  # token_id -> NFT token data for customer ledger
+NFT_LEDGER: Dict[str, Dict[str, Any]] = _UnitBook('nft_ledger')  # token_id -> NFT token data for customer ledger
 # Health-wallet withdrawal requests (services/wallet_withdrawal_service.py). Saved
 # in the same snapshot as HEALTH_WALLETS so a hold and its wallet stay together.
-WALLET_WITHDRAWALS: Dict[str, Dict[str, Any]] = {}  # withdrawal_id -> request
+WALLET_WITHDRAWALS: Dict[str, Dict[str, Any]] = _UnitBook('wallet_withdrawals')  # withdrawal_id -> request
 
 # Customer allocation preferences - adjustable savings/risk percentages
 CUSTOMER_ALLOCATIONS: Dict[str, Dict[str, Any]] = {}  # customer_id -> {savings_pct, risk_pct, index_pct, bonds_pct, crypto_pct, updated_at}
 
 # Investment accounts - additional customer savings deposits
-INVESTMENT_ACCOUNTS: Dict[str, Dict[str, Any]] = {}  # customer_id -> {balance, deposits: [], allocations: [], created_at}
+INVESTMENT_ACCOUNTS: Dict[str, Dict[str, Any]] = _UnitBook('investment_accounts')  # customer_id -> {balance, deposits: [], allocations: [], created_at}
 
 # Transaction ledger - master ledger for all financial transactions
 TRANSACTION_LEDGER: Dict[str, Dict[str, Any]] = {}  # tx_id -> transaction data
@@ -8594,7 +8601,7 @@ MAX_CUSTOMER_INVITATIONS = 10
 # ========== PHINS MAIN BALANCE SHEET (GENERAL RESERVES) ==========
 # Central company balance sheet for all financial operations
 # Accessible by: admin, accountant, underwriter, claims_adjuster
-PHINS_BALANCE_SHEET: Dict[str, Any] = {
+PHINS_BALANCE_SHEET: Dict[str, Any] = _UnitRecord('balance_sheet', _BALANCE_SHEET_ID, {
     'account_id': 'PHINS-MAIN-001',
     'name': 'PHINS General Reserves',
     'created_at': None,  # Set on first use
@@ -8635,7 +8642,7 @@ PHINS_BALANCE_SHEET: Dict[str, Any] = {
     
     # Audit trail
     'audit_log': []  # List of all changes with timestamps and actors
-}
+})
 
 def seed_demo_documents() -> None:
     """Seed demo insurance documents into POLICY_DOCUMENTS for the Document Center.
@@ -9295,7 +9302,7 @@ def record_balance_sheet_transaction(
     )
     
     # Trigger save
-    threading.Thread(target=save_ledger_data, daemon=True).start()
+    _save_ledger_data_async()
     
     return {**transaction, 'nft_token_id': nft_token['token_id']}
 
@@ -9356,6 +9363,7 @@ def process_claim_payment_to_wallet(
     role: str = '',
     break_glass: bool = False,
     break_glass_reason: str = '',
+    mark_paid: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """
     Process an approved claim payment by:
@@ -9373,6 +9381,17 @@ def process_claim_payment_to_wallet(
     U4 Money Gate: any new money movement is authorized here (HTTP pay,
     repair, and ``/api/claim/{id}/pay`` share this chokepoint). Idempotent
     already-posted reads skip the gate.
+
+    With the database on, the reserve, the wallet, the customer ledger row,
+    its NFT row, the accounting journal row and whatever ``mark_paid``
+    writes (the claim's paid status) are one transaction. When it is not
+    stored, none of them is, the books in memory are as they were, and the
+    result is ``{'success': False, 'error': 'money_unit_failed',
+    'reason': ..., 'unit_failed': True}``. ``mark_paid(result)`` is called
+    once with the successful result, also for a claim whose cash was
+    already posted, so a claim left approved with its cash moved can be
+    completed. The Money Gate and its break-glass record stay outside that
+    transaction.
     """
     with _CASHFLOW_REPAIR_LOCK:
         return _post_claim_payment_to_wallet(
@@ -9380,7 +9399,96 @@ def process_claim_payment_to_wallet(
             role=role,
             break_glass=break_glass,
             break_glass_reason=break_glass_reason,
+            mark_paid=mark_paid,
         )
+
+
+class _MoneyUnitAnswer(Exception):
+    """A refusal found inside a money unit, answered after the unit is closed.
+
+    Raising it rolls the unit back, so the response is not written while a
+    commit that can still fail is ahead of it.
+    """
+
+    def __init__(self, status: int, body: Dict[str, Any]):
+        super().__init__(str(body.get('error') or status))
+        self.status = status
+        self.body = body
+
+
+def _money_unit_failed(exc: BaseException, **context: Any) -> Optional[Dict[str, Any]]:
+    """A failed result for an error that means the transaction stored nothing."""
+    from services.erp.unit_of_work import money_unit_refusal
+    body = money_unit_refusal(exc)
+    if body is None:
+        return None
+    print(f"[MONEY-UNIT] Not stored ({body.get('reason')}): {type(exc).__name__}")
+    return {'success': False, **body, 'unit_failed': True, **context}
+
+
+def _claim_payment_references(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Reference and transaction ids of a claim payment.
+
+    From this posting, else from the posting already on the books
+    (``result['posted']``) when the cash had moved before.
+    """
+    posted = result.get('posted') or {}
+    sheet_tx = result.get('balance_sheet_tx') or {}
+    customer_tx = result.get('customer_tx') or {}
+    return {
+        'payment_reference': result.get('payment_reference') or posted.get('payment_reference'),
+        'balance_sheet_tx_id': sheet_tx.get('tx_id') or posted.get('balance_sheet_tx_id'),
+        'customer_tx_id': customer_tx.get('id') or posted.get('customer_tx_id'),
+        'nft_token_id': customer_tx.get('nft_token_id') or posted.get('nft_token_id'),
+    }
+
+
+def _posted_claim_references(claim_id: str, customer_id: str) -> Dict[str, Any]:
+    """The references a claim's cash was posted under. Nothing is written."""
+    found: Dict[str, Any] = {
+        'payment_reference': None,
+        'balance_sheet_tx_id': None,
+        'customer_tx_id': None,
+        'nft_token_id': None,
+    }
+    for tx in PHINS_BALANCE_SHEET.get('transactions') or []:
+        if not isinstance(tx, dict) or str(tx.get('category') or '') != 'claims_paid':
+            continue
+        if str(tx.get('claim_id') or '') != claim_id:
+            continue
+        found['balance_sheet_tx_id'] = tx.get('tx_id')
+        meta = tx.get('metadata') if isinstance(tx.get('metadata'), dict) else {}
+        found['payment_reference'] = meta.get('payment_reference') or found['payment_reference']
+    for tx in TRANSACTION_LEDGER.values():
+        if not isinstance(tx, dict) or str(tx.get('customer_id') or '') != customer_id:
+            continue
+        if str(tx.get('type') or '') not in _CLAIM_LEG_TYPES:
+            continue
+        meta = tx.get('metadata') if isinstance(tx.get('metadata'), dict) else {}
+        if str(meta.get('claim_id') or tx.get('claim_id') or '') != claim_id:
+            continue
+        found['customer_tx_id'] = tx.get('id')
+        found['nft_token_id'] = tx.get('nft_token_id')
+        found['payment_reference'] = found['payment_reference'] or meta.get('payment_reference')
+    return found
+
+
+def _claim_already_posted(claim_id: str, customer_id: str, amount: float) -> Dict[str, Any]:
+    """The result for a claim whose cash is on every book. Nothing is written."""
+    current = HEALTH_WALLETS.get(customer_id) or {}
+    return {
+        'success': True,
+        'already_posted': True,
+        'payment_reference': None,
+        'amount_paid': amount,
+        'customer_id': customer_id,
+        'claim_id': claim_id,
+        'destination': 'health_wallet',
+        'new_wallet_balance': safe_float((current or {}).get('balance'), 0.0),
+        'balance_sheet_tx': None,
+        'customer_tx': None,
+        'claims_reserve_remaining': PHINS_BALANCE_SHEET.get('claims_reserve'),
+    }
 
 
 def _post_claim_payment_to_wallet(
@@ -9392,8 +9500,9 @@ def _post_claim_payment_to_wallet(
     role: str = '',
     break_glass: bool = False,
     break_glass_reason: str = '',
+    mark_paid: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
-    global PHINS_BALANCE_SHEET, HEALTH_WALLETS
+    from services.erp.unit_of_work import money_uow
 
     amount = round(safe_float(amount, 0.0), 2)
     legs = _posted_claim_legs(claim_id, customer_id)
@@ -9401,20 +9510,18 @@ def _post_claim_payment_to_wallet(
     wallet_gap = round(max(0.0, amount - legs['wallet']), 2)
     ledger_gap = round(max(0.0, amount - legs['ledger']), 2)
     if sheet_gap <= 0 and wallet_gap <= 0 and ledger_gap <= 0:
-        current = HEALTH_WALLETS.get(customer_id) or {}
-        return {
-            'success': True,
-            'already_posted': True,
-            'payment_reference': None,
-            'amount_paid': amount,
-            'customer_id': customer_id,
-            'claim_id': claim_id,
-            'destination': 'health_wallet',
-            'new_wallet_balance': safe_float((current or {}).get('balance'), 0.0),
-            'balance_sheet_tx': None,
-            'customer_tx': None,
-            'claims_reserve_remaining': PHINS_BALANCE_SHEET.get('claims_reserve'),
-        }
+        result = _claim_already_posted(claim_id, customer_id, amount)
+        if mark_paid is not None:
+            result['posted'] = _posted_claim_references(claim_id, customer_id)
+            try:
+                with money_uow(label='claim_payout.mark_paid'):
+                    mark_paid(result)
+            except Exception as exc:
+                failed = _money_unit_failed(exc, claim_id=claim_id, customer_id=customer_id)
+                if failed is None:
+                    raise
+                return failed
+        return result
 
     # U4: refuse new claim cash when critical books are red (fail closed).
     try:
@@ -9430,6 +9537,11 @@ def _post_claim_payment_to_wallet(
             platform_ledger=platform_event_ledger,
         )
     except MoneyGateError as gate_exc:
+        # The gate stops new cash. A claim another process has already paid
+        # moves none: it is marked paid, as one this process paid would be.
+        already = _claim_posted_on_stored_books(claim_id, customer_id, amount, mark_paid)
+        if already is not None:
+            return already
         return {
             'success': False,
             'error': GATE_REFUSED_ERROR,
@@ -9438,6 +9550,79 @@ def _post_claim_payment_to_wallet(
             'claim_id': claim_id,
             'customer_id': customer_id,
         }
+
+    try:
+        with money_uow(label='claim_payout'):
+            result = _post_claim_legs(claim_id, customer_id, amount, processed_by)
+            if result.get('success') and mark_paid is not None:
+                if not result.get('balance_sheet_tx') or not result.get('customer_tx'):
+                    # A leg was on the books before; name it for the claim.
+                    result['posted'] = _posted_claim_references(claim_id, customer_id)
+                mark_paid(result)
+            return result
+    except Exception as exc:
+        failed = _money_unit_failed(exc, claim_id=claim_id, customer_id=customer_id)
+        if failed is None:
+            raise
+        return failed
+
+
+def _claim_posted_on_stored_books(
+    claim_id: str,
+    customer_id: str,
+    amount: float,
+    mark_paid: Optional[Callable[[Dict[str, Any]], None]],
+) -> Optional[Dict[str, Any]]:
+    """The already-posted result when the stored books carry every leg.
+
+    ``None`` when a leg is missing or the books could not be read; the caller
+    then keeps its own refusal. When every leg is stored and marking the
+    claim paid is not, the result is that failure, which can be sent again.
+    Nothing is posted here.
+    """
+    from services.erp.unit_of_work import money_uow
+
+    posted = False
+    try:
+        with money_uow(label='claim_payout.mark_paid') as unit_session:
+            if unit_session is None:
+                # No stored books to read: the process's own were just checked.
+                return None
+            legs = _posted_claim_legs(claim_id, customer_id)
+            if min(legs['sheet'], legs['wallet'], legs['ledger']) < amount:
+                return None
+            posted = True
+            result = _claim_already_posted(claim_id, customer_id, amount)
+            if mark_paid is not None:
+                result['posted'] = _posted_claim_references(claim_id, customer_id)
+                mark_paid(result)
+            return result
+    except Exception as exc:
+        failed = _money_unit_failed(exc, claim_id=claim_id, customer_id=customer_id)
+        if failed is None:
+            raise
+        return failed if posted else None
+
+
+def _post_claim_legs(
+    claim_id: str,
+    customer_id: str,
+    amount: float,
+    processed_by: str,
+) -> Dict[str, Any]:
+    """Write the legs of a claim payment that are not on the books yet.
+
+    Runs inside the caller's money unit when the database is on, so the legs
+    are read again here: they are the unit's own view of the books.
+    """
+    legs = _posted_claim_legs(claim_id, customer_id)
+    sheet_gap = round(max(0.0, amount - legs['sheet']), 2)
+    wallet_gap = round(max(0.0, amount - legs['wallet']), 2)
+    ledger_gap = round(max(0.0, amount - legs['ledger']), 2)
+    if sheet_gap <= 0 and wallet_gap <= 0 and ledger_gap <= 0:
+        # The stored books already carry this claim (another process paid
+        # it). No new reference is made for a payment that posts nothing.
+        return _claim_already_posted(claim_id, customer_id, amount)
 
     # Check sufficient reserves for the amount not already on the sheet.
     if sheet_gap > 0 and PHINS_BALANCE_SHEET['claims_reserve'] < sheet_gap:
@@ -10189,7 +10374,84 @@ def save_ledger_data(_periodic: bool = False, *, force_db: bool = False):
     do not take this lock, so a live re-read between seal and file would
     diverge — the freeze closes that gap. A failed flush re-marks dirty and
     skips the file write.
+
+    Inside ``money_uow`` nothing is saved: the unit stores its own changes
+    in its transaction, and one save runs after it is committed. Otherwise
+    the save waits for an open unit to end (``FLUSH_GATE``), so the freeze
+    never holds half of a unit.
     """
+    unit = _open_money_unit()
+    if unit is not None:
+        _save_ledger_after_unit(unit, wait=True, force_db=force_db)
+        return True
+    from services.fiduciary.store import FLUSH_GATE
+    from services.erp.unit_of_work import unit_wait_seconds
+    if not FLUSH_GATE.acquire(timeout=unit_wait_seconds()):
+        # A payout is still being stored. The books stay dirty and the next
+        # save writes them.
+        mark_ledger_dirty()
+        print("[PERSISTENCE] Save skipped: a money unit is still open")
+        return False
+    gate = _HeldGate(FLUSH_GATE)
+    try:
+        return _save_ledger_data_gated(_periodic, force_db=force_db, gate=gate)
+    finally:
+        gate.release()
+
+
+def _open_money_unit():
+    """The money unit of work open on this thread, or ``None``."""
+    try:
+        from database.ambient import ambient_unit
+        return ambient_unit()
+    except Exception:
+        return None
+
+
+def _save_ledger_after_unit(unit, *, wait: bool, force_db: bool = False) -> None:
+    """One ledger save once ``unit`` is stored, however often it was asked for.
+
+    ``wait`` keeps the save on the caller's thread, as a direct
+    ``save_ledger_data()`` call is; otherwise it runs on its own thread.
+    """
+    plan = unit.scratch.get('save_ledger_after_unit')
+    if plan is None:
+        plan = unit.scratch['save_ledger_after_unit'] = {'wait': False, 'force_db': False}
+
+        def run() -> None:
+            if plan['wait']:
+                save_ledger_data(force_db=plan['force_db'])
+            else:
+                threading.Thread(target=save_ledger_data, daemon=True).start()
+
+        unit.after_release(run)
+    plan['wait'] = plan['wait'] or bool(wait)
+    plan['force_db'] = plan['force_db'] or bool(force_db)
+
+
+def _save_ledger_data_async() -> None:
+    """Save the ledger off the caller's thread (after the unit, inside one)."""
+    unit = _open_money_unit()
+    if unit is not None:
+        _save_ledger_after_unit(unit, wait=False)
+        return
+    threading.Thread(target=save_ledger_data, daemon=True).start()
+
+
+class _HeldGate:
+    """A held lock that is released once, however often it is asked to."""
+
+    def __init__(self, lock):
+        self._lock = lock
+        self._held = True
+
+    def release(self) -> None:
+        if self._held:
+            self._held = False
+            self._lock.release()
+
+
+def _save_ledger_data_gated(_periodic: bool = False, *, force_db: bool = False, gate=None):
     global _persistence_dirty
     frozen: list = []
     file_ok = False
@@ -10234,6 +10496,10 @@ def save_ledger_data(_periodic: bool = False, *, force_db: bool = False):
                     # Skip _offer_ledger_snapshot_to_db on purpose: no new
                     # volume freeze means no snapshot copy for this attempt.
                     return False
+        if fiduciary_books is not None and gate is not None:
+            # The file below is written from the freeze, not from the live
+            # books, so a payout no longer has to wait for it.
+            gate.release()
         try:
             file_ok = bool(
                 _save_ledger_data_file(
@@ -12022,7 +12288,7 @@ def record_transaction(
         nft_token['ledger_sequence'] = transaction.get('sequence_no')
 
     # Trigger async save to persist changes
-    threading.Thread(target=save_ledger_data, daemon=True).start()
+    _save_ledger_data_async()
 
     return transaction
 
@@ -60798,6 +61064,31 @@ For claims or questions, please contact:
                         or 'accountant'
                     )
 
+                    def _mark_claim_paid(result):
+                        # Stored with the cash: in the same transaction when
+                        # the database is on.
+                        refs = _claim_payment_references(result)
+                        claim['status'] = 'paid'
+                        claim['payment_date'] = datetime.now().isoformat()
+                        claim['payment_method'] = 'health_wallet_transfer'
+                        claim['payment_reference'] = refs['payment_reference']
+                        claim['paid_amount'] = paid_amount
+                        claim['processed_by'] = processed_by
+                        claim['destination'] = 'health_wallet'
+                        claim['balance_sheet_tx_id'] = refs['balance_sheet_tx_id']
+                        claim['customer_tx_id'] = refs['customer_tx_id']
+                        claim['nft_token_id'] = refs['nft_token_id']
+                        claim['next_stage'] = 'completed'
+                        CLAIMS[claim_id] = claim
+                        persist_claim_update_to_database(claim_id, {
+                            'status': claim.get('status'),
+                            'payment_date': claim.get('payment_date'),
+                            'payment_method': claim.get('payment_method'),
+                            'payment_reference': claim.get('payment_reference'),
+                            'paid_amount': claim.get('paid_amount'),
+                            'processed_by': claim.get('processed_by'),
+                        })
+
                     # U4 Money Gate lives inside process_claim_payment_to_wallet
                     # (also covers repair + /api/claim/{id}/pay).
                     payment_result = process_claim_payment_to_wallet(
@@ -60808,9 +61099,20 @@ For claims or questions, please contact:
                         role=str(effective_role or ''),
                         break_glass=bool(data.get('break_glass')),
                         break_glass_reason=str(data.get('break_glass_reason') or ''),
+                        mark_paid=_mark_claim_paid,
                     )
                     
                     if not payment_result['success']:
+                        if payment_result.get('unit_failed'):
+                            # Nothing was stored: no cash moved and the claim
+                            # is still approved. The request can be repeated.
+                            self._set_json_headers(503)
+                            self.wfile.write(json.dumps({
+                                'error': payment_result.get('error'),
+                                'reason': payment_result.get('reason'),
+                                'operation': 'claim_payout',
+                            }).encode('utf-8'))
+                            return
                         if payment_result.get('failed_checks') is not None:
                             self._set_json_headers(409)
                             self.wfile.write(json.dumps({
@@ -60828,18 +61130,7 @@ For claims or questions, please contact:
                         }).encode('utf-8'))
                         return
                     
-                    # Update claim status
-                    claim['status'] = 'paid'
-                    claim['payment_date'] = datetime.now().isoformat()
-                    claim['payment_method'] = 'health_wallet_transfer'
-                    claim['payment_reference'] = payment_result['payment_reference']
-                    claim['paid_amount'] = paid_amount
-                    claim['processed_by'] = processed_by
-                    claim['destination'] = 'health_wallet'
-                    claim['balance_sheet_tx_id'] = payment_result['balance_sheet_tx']['tx_id']
-                    claim['customer_tx_id'] = payment_result['customer_tx']['id']
-                    claim['nft_token_id'] = payment_result['customer_tx'].get('nft_token_id')
-                    claim['next_stage'] = 'completed'
+                    payment_refs = _claim_payment_references(payment_result)
 
                     # LOOP CLOSURE: attach the payment decision to the fraud
                     # assessment taken at approval time (or snapshot fresh if
@@ -60859,16 +61150,9 @@ For claims or questions, please contact:
                     except Exception as _assess_err:
                         print(f"[ASSESS] Non-fatal: claim payment assessment link failed: {_assess_err}")
 
-                    # Persist to database
+                    # The paid status is stored with the cash (above). This
+                    # keeps the assessment link written just now.
                     CLAIMS[claim_id] = claim
-                    persist_claim_update_to_database(claim_id, {
-                        'status': claim.get('status'),
-                        'payment_date': claim.get('payment_date'),
-                        'payment_method': claim.get('payment_method'),
-                        'payment_reference': claim.get('payment_reference'),
-                        'paid_amount': claim.get('paid_amount'),
-                        'processed_by': claim.get('processed_by'),
-                    })
                     save_ledger_data()
                     
                     if audit:
@@ -60876,8 +61160,8 @@ For claims or questions, please contact:
                             audit.log(processed_by, 'pay', 'claim', claim_id, {
                                 'paid_amount': paid_amount,
                                 'destination': 'health_wallet',
-                                'payment_reference': payment_result['payment_reference'],
-                                'balance_sheet_tx': payment_result['balance_sheet_tx']['tx_id']
+                                'payment_reference': payment_refs['payment_reference'],
+                                'balance_sheet_tx': payment_refs['balance_sheet_tx_id']
                             })
                         except Exception:
                             pass
@@ -60887,14 +61171,14 @@ For claims or questions, please contact:
                         'success': True, 
                         'claim': claim,
                         'message': f'Payment of ${paid_amount:.2f} transferred to customer health wallet.',
-                        'payment_reference': payment_result['payment_reference'],
+                        'payment_reference': payment_refs['payment_reference'],
                         'destination': 'health_wallet',
                         'new_wallet_balance': payment_result['new_wallet_balance'],
                         'claims_reserve_remaining': payment_result['claims_reserve_remaining'],
                         'balance_sheet_tx': payment_result['balance_sheet_tx'],
                         'customer_tx': {
-                            'id': payment_result['customer_tx']['id'],
-                            'nft_token_id': payment_result['customer_tx'].get('nft_token_id')
+                            'id': payment_refs['customer_tx_id'],
+                            'nft_token_id': payment_refs['nft_token_id']
                         }
                     }).encode('utf-8'))
                 elif claim and normalize_claim_status_value(claim.get('status')) == 'paid':
@@ -61338,13 +61622,40 @@ For claims or questions, please contact:
                     if session else 'system'
                 ) or 'system'
                 
+                def _mark_claim_paid(result):
+                    claim['status'] = 'paid'
+                    claim['paid_amount'] = paid_amount
+                    claim['payment_date'] = datetime.now().isoformat()
+                    claim['payment_method'] = 'health_wallet_transfer'
+                    claim['payment_reference'] = _claim_payment_references(result)['payment_reference']
+                    CLAIMS[claim_id] = claim
+                    persist_claim_update_to_database(claim_id, {
+                        'status': claim.get('status'),
+                        'payment_date': claim.get('payment_date'),
+                        'payment_method': claim.get('payment_method'),
+                        'payment_reference': claim.get('payment_reference'),
+                        'paid_amount': claim.get('paid_amount'),
+                        'processed_by': processed_by,
+                    })
+
                 payment_result = process_claim_payment_to_wallet(
                     claim_id=claim_id,
                     customer_id=customer_id,
                     amount=paid_amount,
                     processed_by=processed_by,
                     role=str(effective_role or ''),
+                    mark_paid=_mark_claim_paid,
                 )
+
+                if payment_result.get('unit_failed'):
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps({
+                        'error': payment_result.get('error'),
+                        'reason': payment_result.get('reason'),
+                        'operation': 'claim_payout',
+                        'claim_id': claim_id,
+                    }).encode('utf-8'))
+                    return
 
                 if not payment_result.get('success') and payment_result.get('failed_checks') is not None:
                     self._set_json_headers(409)
@@ -61357,20 +61668,6 @@ For claims or questions, please contact:
                     return
                 
                 if payment_result.get('success'):
-                    claim['status'] = 'paid'
-                    claim['paid_amount'] = paid_amount
-                    claim['payment_date'] = datetime.now().isoformat()
-                    claim['payment_method'] = 'health_wallet_transfer'
-                    claim['payment_reference'] = payment_result.get('payment_reference')
-                    CLAIMS[claim_id] = claim
-                    persist_claim_update_to_database(claim_id, {
-                        'status': claim.get('status'),
-                        'payment_date': claim.get('payment_date'),
-                        'payment_method': claim.get('payment_method'),
-                        'payment_reference': claim.get('payment_reference'),
-                        'paid_amount': claim.get('paid_amount'),
-                        'processed_by': processed_by,
-                    })
                     save_ledger_data()
                     
                     self._set_json_headers()
@@ -61379,7 +61676,7 @@ For claims or questions, please contact:
                         'claim_id': claim_id,
                         'status': 'Paid',
                         'paid_amount': paid_amount,
-                        'payment_reference': payment_result.get('payment_reference')
+                        'payment_reference': claim.get('payment_reference')
                     }).encode('utf-8'))
                 else:
                     self._set_json_headers(400)
@@ -67685,6 +67982,8 @@ For claims or questions, please contact:
         if path == '/api/billing/pay':
             _wallet_hold = None
             _bill_before = None
+            _unit_durable = False
+            from services.erp.unit_of_work import money_uow, money_unit_refusal
             try:
                 data = json.loads(body)
                 bill_id = data.get('bill_id')
@@ -67751,87 +68050,107 @@ For claims or questions, please contact:
                 _bill_lock = named_row_lock(f"bill:{bill_id}")
                 _bill_lock.acquire()
                 try:
-                    bill = BILLING.get(bill_id) or bill
-                    wallet_deduction_info = None
-                    if payment_method == 'health_wallet':
-                        # Check and debit under the same row lock an algo
-                        # transfer holds, so the two cannot spend one balance.
-                        from services.savings_pipeline_service import debit_account_balance
-                        wallet = HEALTH_WALLETS.get(customer_id)
-                        new_wallet_balance = (
-                            debit_account_balance(wallet, amount)
-                            if isinstance(wallet, dict) else None
+                    # With the database on, the wallet debit, the bill, the
+                    # ledger row, its NFT row and the premium revenue are one
+                    # transaction: stored together or not at all.
+                    with money_uow(label='billing.pay') as _unit_session:
+                        _unit_durable = _unit_session is not None
+                        bill = BILLING.get(bill_id) or bill
+                        wallet_deduction_info = None
+                        if payment_method == 'health_wallet':
+                            # Check and debit under the same row lock an algo
+                            # transfer holds, so the two cannot spend one balance.
+                            from services.savings_pipeline_service import debit_account_balance
+                            wallet = HEALTH_WALLETS.get(customer_id)
+                            new_wallet_balance = (
+                                debit_account_balance(wallet, amount)
+                                if isinstance(wallet, dict) else None
+                            )
+                            if new_wallet_balance is None:
+                                wallet_balance = float(wallet.get('balance', 0) or 0) if isinstance(wallet, dict) else 0.0
+                                # Answered once the unit is closed, so a
+                                # request gets one response.
+                                raise _MoneyUnitAnswer(400, {
+                                    'error': 'Insufficient health wallet balance',
+                                    'wallet_balance': wallet_balance,
+                                    'amount_required': amount,
+                                    'shortfall': amount - wallet_balance
+                                })
+
+                            prev_wallet_balance = round(new_wallet_balance + float(amount), 2)
+                            _wallet_hold = (wallet, float(amount), None)
+
+                            wallet_tx = {
+                                'id': f"WAL-PAY-{datetime.now().strftime('%Y%m%d%H%M%S')}-{random.randint(1000, 9999)}",
+                                'type': 'premium_payment',
+                                'amount': -amount,
+                                'bill_id': bill_id,
+                                'policy_id': policy_id,
+                                'description': f"Premium payment for bill {bill_id}",
+                                'previous_balance': prev_wallet_balance,
+                                'balance_after': new_wallet_balance,
+                                'timestamp': datetime.now().isoformat()
+                            }
+                            HEALTH_WALLETS[customer_id].setdefault('transactions', []).append(wallet_tx)
+                            _wallet_hold = (wallet, float(amount), wallet_tx['id'])
+
+                            wallet_deduction_info = {
+                                'previous_balance': prev_wallet_balance,
+                                'amount_deducted': amount,
+                                'new_balance': new_wallet_balance,
+                                'wallet_tx_id': wallet_tx['id']
+                            }
+
+                        prev_paid = bill.get('amount_paid', 0.0)
+                        _bill_before = {
+                            'amount_paid': bill.get('amount_paid', 0.0),
+                            'status': bill.get('status'),
+                            'paid_date': bill.get('paid_date'),
+                            'payment_method': bill.get('payment_method'),
+                        }
+                        bill['amount_paid'] = prev_paid + amount
+                        amount_due = bill.get('amount', bill.get('amount_due', 0))
+                        if bill['amount_paid'] >= amount_due:
+                            bill['status'] = 'paid'
+                            bill['paid_date'] = datetime.now().isoformat()
+                        else:
+                            bill['status'] = 'partial'
+                        bill['payment_method'] = payment_method
+                        BILLING[bill_id] = bill
+
+                        payment_tx = record_transaction(
+                            customer_id=customer_id,
+                            tx_type='premium_payment' if payment_method == 'health_wallet' else 'bill_payment',
+                            amount=amount,
+                            description=f"Bill payment of ${amount:.2f} for bill {bill_id} via {payment_method}",
+                            metadata={
+                                'bill_id': bill_id,
+                                'policy_id': policy_id,
+                                'payment_method': payment_method,
+                                'amount_due': amount_due,
+                                'amount_paid_total': bill['amount_paid'],
+                                'bill_status': bill['status'],
+                                'prev_paid': prev_paid,
+                                'wallet_deduction': wallet_deduction_info
+                            }
                         )
-                        if new_wallet_balance is None:
-                            wallet_balance = float(wallet.get('balance', 0) or 0) if isinstance(wallet, dict) else 0.0
-                            self._set_json_headers(400)
-                            self.wfile.write(json.dumps({
-                                'error': 'Insufficient health wallet balance',
-                                'wallet_balance': wallet_balance,
-                                'amount_required': amount,
-                                'shortfall': amount - wallet_balance
-                            }).encode('utf-8'))
-                            return
-
-                        prev_wallet_balance = round(new_wallet_balance + float(amount), 2)
-                        _wallet_hold = (wallet, float(amount), None)
-
-                        wallet_tx = {
-                            'id': f"WAL-PAY-{datetime.now().strftime('%Y%m%d%H%M%S')}-{random.randint(1000, 9999)}",
-                            'type': 'premium_payment',
-                            'amount': -amount,
-                            'bill_id': bill_id,
-                            'policy_id': policy_id,
-                            'description': f"Premium payment for bill {bill_id}",
-                            'previous_balance': prev_wallet_balance,
-                            'balance_after': new_wallet_balance,
-                            'timestamp': datetime.now().isoformat()
-                        }
-                        HEALTH_WALLETS[customer_id].setdefault('transactions', []).append(wallet_tx)
-                        _wallet_hold = (wallet, float(amount), wallet_tx['id'])
-
-                        wallet_deduction_info = {
-                            'previous_balance': prev_wallet_balance,
-                            'amount_deducted': amount,
-                            'new_balance': new_wallet_balance,
-                            'wallet_tx_id': wallet_tx['id']
-                        }
-
-                    prev_paid = bill.get('amount_paid', 0.0)
-                    _bill_before = {
-                        'amount_paid': bill.get('amount_paid', 0.0),
-                        'status': bill.get('status'),
-                        'paid_date': bill.get('paid_date'),
-                        'payment_method': bill.get('payment_method'),
-                    }
-                    bill['amount_paid'] = prev_paid + amount
-                    amount_due = bill.get('amount', bill.get('amount_due', 0))
-                    if bill['amount_paid'] >= amount_due:
-                        bill['status'] = 'paid'
-                        bill['paid_date'] = datetime.now().isoformat()
-                    else:
-                        bill['status'] = 'partial'
-                    bill['payment_method'] = payment_method
-                    BILLING[bill_id] = bill
-
-                    payment_tx = record_transaction(
-                        customer_id=customer_id,
-                        tx_type='premium_payment' if payment_method == 'health_wallet' else 'bill_payment',
-                        amount=amount,
-                        description=f"Bill payment of ${amount:.2f} for bill {bill_id} via {payment_method}",
-                        metadata={
-                            'bill_id': bill_id,
-                            'policy_id': policy_id,
-                            'payment_method': payment_method,
-                            'amount_due': amount_due,
-                            'amount_paid_total': bill['amount_paid'],
-                            'bill_status': bill['status'],
-                            'prev_paid': prev_paid,
-                            'wallet_deduction': wallet_deduction_info
-                        }
-                    )
-                    # The ledger row is the seal. Revenue is recorded only
-                    # after it returns, so a failed seal does not book income.
+                        # The ledger row is the seal. Revenue is recorded only
+                        # after it returns, so a failed seal does not book income.
+                        if not _unit_durable:
+                            _wallet_hold = None
+                            _bill_before = None
+                        try:
+                            record_premium_revenue(
+                                customer_id=customer_id,
+                                policy_id=policy_id,
+                                amount=amount,
+                                description=f"Premium payment for {bill_id} via {payment_method}"
+                            )
+                        except Exception as bs_err:
+                            if _unit_durable and money_unit_refusal(bs_err) is not None:
+                                raise
+                            print(f"[BALANCE_SHEET] Error recording premium revenue: {bs_err}")
+                    # Stored (or, with the database off, sealed on the ledger).
                     _wallet_hold = None
                     _bill_before = None
                     if status_eq(bill, 'paid'):
@@ -67839,15 +68158,6 @@ For claims or questions, please contact:
                             notify_referral_reward_for_paid_customer(customer_id)
                         except Exception as notify_err:
                             print(f"[REFERRAL] Error notifying paid customer: {notify_err}")
-                    try:
-                        record_premium_revenue(
-                            customer_id=customer_id,
-                            policy_id=policy_id,
-                            amount=amount,
-                            description=f"Premium payment for {bill_id} via {payment_method}"
-                        )
-                    except Exception as bs_err:
-                        print(f"[BALANCE_SHEET] Error recording premium revenue: {bs_err}")
                     save_ledger_data()
                     record_premium_cash_books(
                         customer_id=customer_id,
@@ -67934,6 +68244,12 @@ For claims or questions, please contact:
                     self._set_json_headers(200)
                     self.wfile.write(json.dumps(response_data, default=str).encode('utf-8'))
                 finally:
+                    if _unit_durable:
+                        # The transaction was rolled back: the wallet copy
+                        # never reached the book and the bill row is as it
+                        # was. There is nothing to put back by hand.
+                        _wallet_hold = None
+                        _bill_before = None
                     if _wallet_hold is not None:
                         from services.savings_pipeline_service import credit_account_balance
                         held_wallet, held_amount, held_tx = _wallet_hold
@@ -67953,7 +68269,16 @@ For claims or questions, please contact:
                         BILLING[bill_id] = bill
                         _bill_before = None
                     _bill_lock.release()
+            except _MoneyUnitAnswer as _answer:
+                self._set_json_headers(_answer.status)
+                self.wfile.write(json.dumps(_answer.body).encode('utf-8'))
             except Exception as e:
+                _refusal = money_unit_refusal(e)
+                if _refusal is not None:
+                    # Nothing was stored; the payment can be repeated.
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps({**_refusal, 'operation': 'billing.pay'}).encode('utf-8'))
+                    return
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'Invalid request', 'details': str(e)}).encode('utf-8'))
             return
