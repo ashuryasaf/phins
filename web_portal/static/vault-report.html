@@ -171,6 +171,8 @@
   var STAFF_ROLES = ['admin', 'underwriter', 'underwriting_admin', 'claims', 'claims_adjuster', 'claims_agent', 'claims_manager'];
   var role = String(STORED.role || '').toLowerCase();
   var customerId = '';
+  var uploading = false;
+  var lateFiles = [];
   var documentHtml = '';
 
   if (!TOKEN) { window.location.href = '/login.html'; return; }
@@ -254,11 +256,15 @@
   function loadReport() {
     if (!customerId && isStaff()) { setStatus('report-status', 'Choose a customer first.', 'error'); return Promise.resolve(null); }
     setStatus('report-status', 'Reading the stored documents…');
-    var target = isStaff() ? encodeURIComponent(customerId) : 'me';
+    // The customer this request is for. An answer that arrives after another
+    // customer was chosen is not shown under that customer.
+    var asked = customerId;
+    var target = isStaff() ? encodeURIComponent(asked) : 'me';
     return api('/api/vault/customer/' + target + '/reports/medical').then(function (response) {
       return response.json().then(function (body) { return { ok: response.ok, status: response.status, body: body }; });
     }).then(function (reply) {
       if (reply.status === 401) { window.location.href = '/login.html'; return null; }
+      if (asked !== customerId) return null;
       if (!reply.ok) { setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error'); return null; }
       render(reply.body);
       var when = new Date(reply.body.report.generated_at);
@@ -266,11 +272,14 @@
         ' from the stored documents.', 'ok');
       if (isStaff()) {
         var url = new URL(window.location.href);
-        url.searchParams.set('customer_id', customerId);
+        url.searchParams.set('customer_id', asked);
         window.history.replaceState({}, '', url);
       }
       return reply.body.report;
-    }).catch(function () { setStatus('report-status', 'The report could not be assembled.', 'error'); return null; });
+    }).catch(function () {
+      if (asked === customerId) setStatus('report-status', 'The report could not be assembled.', 'error');
+      return null;
+    });
   }
 
   function readBytes(file) {
@@ -331,19 +340,34 @@
     return { message: parts.join(' '), kind: kind };
   }
 
+  // While files are being stored and compared, the customer cannot be changed and
+  // a second set of files cannot be started.
+  function holdCustomer(held) {
+    uploading = held;
+    ['customer-select', 'customer-id', 'open-customer', 'choose-files'].forEach(function (id) { $(id).disabled = held; });
+  }
+
   function upload(files) {
     files = Array.prototype.slice.call(files || []);
-    if (!files.length) return;
-    if (isStaff() && !customerId) { setStatus('upload-status', 'Choose a customer first.', 'error'); return; }
-    var stored = [], failed = [];
+    if (!files.length) return Promise.resolve();
+    if (uploading) {
+      // Reported with the upload that is running, so a file that was not sent is never passed over in silence.
+      files.forEach(function (file) { lateFiles.push(file.name + ': added while another upload was running, not sent'); });
+      return Promise.resolve();
+    }
+    if (isStaff() && !customerId) { setStatus('upload-status', 'Choose a customer first.', 'error'); return Promise.resolve(); }
+    // Every file of this upload is stored for, and compared with the report of, the customer chosen now.
+    var owner = customerId, stored = [], failed = [];
+    lateFiles = [];
+    holdCustomer(true);
     setStatus('upload-status', 'Storing 0 of ' + files.length + '…');
-    files.reduce(function (chain, file) {
+    return files.reduce(function (chain, file) {
       var chosen = '';
       return chain.then(function () { return readBytes(file); }).then(function (buffer) {
         return sha256Hex(buffer).then(function (digest) { chosen = digest; return toBase64(buffer); });
       }).then(function (data) {
         return api('/api/assessment-center/upload', { method: 'POST', body: JSON.stringify({
-          file_name: file.name, file_data_b64: data, mime_type: file.type || '', category: 'medical', customer_id: customerId
+          file_name: file.name, file_data_b64: data, mime_type: file.type || '', category: 'medical', customer_id: owner
         }) });
       }).then(function (response) {
         // The answer is always read to its end: it names the stored document, and a
@@ -360,9 +384,9 @@
       setStatus('upload-status', 'Comparing the stored copies with your files…');
       return loadReport();
     }).then(function (report) {
-      var summary = uploadSummary(stored, failed, report);
+      var summary = uploadSummary(stored, failed.concat(lateFiles), report);
       setStatus('upload-status', summary.message, summary.kind);
-    });
+    }).then(function () { holdCustomer(false); }, function () { holdCustomer(false); });
   }
 
   $('choose-files').addEventListener('click', function () { $('file-input').click(); });
@@ -388,10 +412,12 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
   });
   $('open-customer').addEventListener('click', function () {
+    if (uploading) return;
     customerId = $('customer-id').value.trim() || $('customer-select').value;
     loadReport();
   });
   $('customer-select').addEventListener('change', function () {
+    if (uploading) { this.value = customerId; return; }
     $('customer-id').value = '';
     customerId = this.value;
     loadReport();

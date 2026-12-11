@@ -774,7 +774,9 @@ def test_the_page_is_served_in_the_unified_shell_and_linked():
     for served in (html, assessment_center):
         assert '<nav class="phins-nav phins-nav-pills">' in served
     surface = requests.get(f"{BASE_URL}/phins-surface.css").text
-    pills = surface[surface.index("body.phins-unified .phins-nav.phins-nav-pills a,"):]
+    # Only the nav's own links are pills: the Assessments menu inside the nav keeps its own links.
+    assert ".phins-nav-pills a" not in surface
+    pills = surface[surface.index("body.phins-unified .phins-nav.phins-nav-pills > a,"):]
     assert "text-decoration: none;" in pills[:pills.index("}")]
     assert "border-radius: 8px;" in pills[:pills.index("}")]
 
@@ -802,12 +804,11 @@ def _page_function(html: str, name: str) -> str:
     raise AssertionError(f"{name} is not closed")
 
 
-def _run_page_script(body: str):
+def _run_page_script(body: str, functions=("toBase64", "sha256Hex", "compareStored", "uploadSummary")):
     import subprocess
 
     html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
-    script = "\n".join([_page_function(html, name) for name in
-                        ("toBase64", "sha256Hex", "compareStored", "uploadSummary")] + [body])
+    script = "\n".join([_page_function(html, name) for name in functions] + [body])
     completed = subprocess.run(["node", "--input-type=module", "-e", script], check=False,
                                capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr
@@ -870,6 +871,96 @@ def test_the_page_says_a_checksum_matches_only_when_it_compared_it():
     assert result["failed"]["kind"] == "error" and "Not stored: e.pdf: 400." in result["failed"]["message"]
     assert "The stored checksum matches" in result["failed"]["message"]
     assert result["nothing"] == {"message": "0 stored. Not stored: e.pdf: not sent.", "kind": "error"}
+
+
+_PAGE_STATE = """
+    var customerId = 'CUST-A', uploading = false, lateFiles = [], staff = true;
+    const elements = {}, statuses = {}, rendered = [], posts = [], reportCalls = [], waiting = [];
+    function $(id) { return elements[id] || (elements[id] = { disabled: false, value: '' }); }
+    function isStaff() { return staff; }
+    function setStatus(id, text, kind) { statuses[id] = { text, kind: kind || '' }; }
+    function render(body) { rendered.push(body.report.customer_id); }
+    function readBytes(file) { return Promise.resolve(file.name); }
+    function sha256Hex(name) { return Promise.resolve('sha-' + name); }
+    function toBase64(name) { return 'b64-' + name; }
+    global.window = { location: { href: 'http://phins.test/vault-report.html' }, history: { replaceState() {} } };
+    const answer = (status, body) => ({ ok: status < 400, status, json: () => Promise.resolve(body) });
+    // Each request waits until the test lets it through, so the test decides what happens in between.
+    function api(path, options) {
+      return new Promise((resolve) => waiting.push({ path, body: options && JSON.parse(options.body), resolve }));
+    }
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    async function next() { await settle(); return waiting.shift(); }
+"""
+
+
+def test_an_upload_stays_with_the_customer_chosen_when_it_started():
+    result = _run_page_script(_PAGE_STATE + """
+        const locks = () => ['customer-select', 'customer-id', 'open-customer', 'choose-files'].map((id) => $(id).disabled);
+        const done = upload([{ name: 'a.pdf', type: 'application/pdf' }, { name: 'b.pdf', type: 'application/pdf' }]);
+        const first = await next();
+        const lockedDuring = locks(), uploadingDuring = uploading;
+        // Files dropped while the upload runs are not sent, and are reported.
+        await upload([{ name: 'late.pdf', type: 'application/pdf' }]);
+        // Even if the selection moved, the remaining files go to the first customer.
+        customerId = 'CUST-B';
+        first.resolve(answer(201, { document_id: 'DOC-a' }));
+        const second = await next();
+        customerId = 'CUST-A';
+        second.resolve(answer(201, { document_id: 'DOC-b' }));
+        const report = await next();
+        report.resolve(answer(200, { report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents: [
+          { document_id: 'DOC-a', sha256: 'sha-a.pdf', integrity: 'verified' },
+          { document_id: 'DOC-b', sha256: 'sha-b.pdf', integrity: 'verified' } ] } }));
+        await done;
+        console.log(JSON.stringify({ lockedDuring, uploadingDuring, lockedAfter: locks(), uploadingAfter: uploading,
+          owners: [first.body.customer_id, second.body.customer_id], reportPath: report.path,
+          nothingElseSent: waiting.length === 0, status: statuses['upload-status'] }));
+    """, functions=("compareStored", "uploadSummary", "loadReport", "holdCustomer", "upload"))
+
+    assert result["lockedDuring"] == [True] * 4 and result["uploadingDuring"] is True
+    assert result["lockedAfter"] == [False] * 4 and result["uploadingAfter"] is False
+    assert result["owners"] == ["CUST-A", "CUST-A"]
+    assert result["reportPath"] == "/api/vault/customer/CUST-A/reports/medical"
+    assert result["nothingElseSent"] is True
+    status = result["status"]
+    assert status["kind"] == "error"
+    assert "2 stored. Each stored checksum matches the file you chose." in status["text"]
+    assert "Not stored: late.pdf: added while another upload was running, not sent." in status["text"]
+
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    assert "if (uploading) return;" in html
+    assert "if (uploading) { this.value = customerId; return; }" in html
+
+
+def test_a_report_that_arrives_after_another_customer_was_chosen_is_not_shown():
+    result = _run_page_script(_PAGE_STATE + """
+        const forA = loadReport();
+        const requestA = await next();
+        customerId = 'CUST-B';
+        const forB = loadReport();
+        const requestB = await next();
+        requestB.resolve(answer(200, { report: { customer_id: 'CUST-B', generated_at: '2026-12-11T09:00:00Z', documents: [] } }));
+        const shownB = await forB;
+        requestA.resolve(answer(200, { report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents: [] } }));
+        const shownA = await forA;
+        // An answer that fails late does not put an error under the other customer either.
+        customerId = 'CUST-A';
+        const failing = loadReport();
+        const requestFailing = await next();
+        customerId = 'CUST-B';
+        const before = statuses['report-status'].text;
+        requestFailing.resolve(answer(503, { error: 'The access record could not be written.' }));
+        const shownFailing = await failing;
+        console.log(JSON.stringify({ paths: [requestA.path, requestB.path], rendered,
+          shownA, shownB: shownB && shownB.customer_id, shownFailing,
+          statusKept: statuses['report-status'].text === before }));
+    """, functions=("loadReport",))
+
+    assert result["paths"] == ["/api/vault/customer/CUST-A/reports/medical", "/api/vault/customer/CUST-B/reports/medical"]
+    assert result["rendered"] == ["CUST-B"]
+    assert result["shownB"] == "CUST-B" and result["shownA"] is None and result["shownFailing"] is None
+    assert result["statusKept"] is True
 
 
 def test_the_upload_answer_names_the_document_the_report_lists_with_the_files_own_checksum(served_customer):
