@@ -916,7 +916,7 @@ def test_an_upload_stays_with_the_customer_chosen_when_it_started():
         console.log(JSON.stringify({ lockedDuring, uploadingDuring, lockedAfter: locks(), uploadingAfter: uploading,
           owners: [first.body.customer_id, second.body.customer_id], reportPath: report.path,
           nothingElseSent: waiting.length === 0, status: statuses['upload-status'] }));
-    """, functions=("compareStored", "uploadSummary", "loadReport", "holdCustomer", "upload"))
+    """, functions=("reportKey", "compareStored", "uploadSummary", "loadReport", "holdCustomer", "upload"))
 
     assert result["lockedDuring"] == [True] * 4 and result["uploadingDuring"] is True
     assert result["lockedAfter"] == [False] * 4 and result["uploadingAfter"] is False
@@ -955,12 +955,68 @@ def test_a_report_that_arrives_after_another_customer_was_chosen_is_not_shown():
         console.log(JSON.stringify({ paths: [requestA.path, requestB.path], rendered,
           shownA, shownB: shownB && shownB.customer_id, shownFailing,
           statusKept: statuses['report-status'].text === before }));
-    """, functions=("loadReport",))
+    """, functions=("reportKey", "loadReport"))
 
     assert result["paths"] == ["/api/vault/customer/CUST-A/reports/medical", "/api/vault/customer/CUST-B/reports/medical"]
     assert result["rendered"] == ["CUST-B"]
     assert result["shownB"] == "CUST-B" and result["shownA"] is None and result["shownFailing"] is None
     assert result["statusKept"] is True
+
+
+def test_a_customers_own_report_is_shown_when_their_id_arrives_while_it_loads():
+    """A customer reads `me`; learning their id meanwhile is not another customer being chosen."""
+    result = _run_page_script(_PAGE_STATE + """
+        staff = false; customerId = '';
+        const own = loadReport();
+        const request = await next();
+        customerId = 'CUST-A';
+        request.resolve(answer(200, { report: { customer_id: 'CUST-A', generated_at: '2026-12-11T09:00:00Z', documents: [] } }));
+        const shown = await own;
+        console.log(JSON.stringify({ path: request.path, rendered, shown: shown && shown.customer_id }));
+    """, functions=("reportKey", "loadReport"))
+
+    assert result == {"path": "/api/vault/customer/me/reports/medical", "rendered": ["CUST-A"], "shown": "CUST-A"}
+
+
+def test_the_address_the_page_was_opened_with_does_not_replace_a_customer_staff_chose_meanwhile():
+    script = _PAGE_STATE + """
+        var role = 'admin', STORED = {};
+        const esc = (text) => String(text);
+        global.window.location.href = 'http://phins.test/vault-report.html?customer_id=CUST-URL';
+        customerId = CHOSEN;
+        start();
+        (await next()).resolve(answer(200, { role: 'admin' }));
+        const list = await next();
+        const done = CHOSEN ? upload([{ name: 'a.pdf', type: 'application/pdf' }]) : null;
+        const post = CHOSEN ? await next() : null;
+        list.resolve(answer(200, { items: [{ customer_id: 'CUST-URL' }, { customer_id: 'CUST-TYPED' }] }));
+        await settle(); await settle();
+        const afterList = customerId, selected = $('customer-select').value;
+        let reportPath = null;
+        if (post) {
+          post.resolve(answer(201, { document_id: 'DOC-a' }));
+          const report = await next();
+          reportPath = report.path;
+          report.resolve(answer(200, { report: { customer_id: 'CUST-TYPED', generated_at: '2026-12-11T09:00:00Z',
+            documents: [{ document_id: 'DOC-a', sha256: 'sha-a.pdf', integrity: 'verified' }] } }));
+          await done;
+        } else {
+          reportPath = (await next()).path;
+        }
+        console.log(JSON.stringify({ afterList, selected, reportPath, sentFor: post && post.body.customer_id,
+          status: statuses['upload-status'] || null }));
+    """
+    functions = ("reportKey", "compareStored", "uploadSummary", "loadReport", "holdCustomer", "upload", "start")
+
+    chosen = _run_page_script(script.replace("CHOSEN", "'CUST-TYPED'"), functions=functions)
+    assert chosen["afterList"] == "CUST-TYPED" and chosen["selected"] == "CUST-TYPED"
+    assert chosen["sentFor"] == "CUST-TYPED"
+    assert chosen["reportPath"] == "/api/vault/customer/CUST-TYPED/reports/medical"
+    assert chosen["status"] == {"text": "1 stored. The stored checksum matches the file you chose.", "kind": "ok"}
+
+    untouched = _run_page_script(script.replace("CHOSEN", "''"), functions=functions)
+    assert untouched["afterList"] == "CUST-URL" and untouched["selected"] == "CUST-URL"
+    assert untouched["reportPath"] == "/api/vault/customer/CUST-URL/reports/medical"
 
 
 def test_the_upload_answer_names_the_document_the_report_lists_with_the_files_own_checksum(served_customer):

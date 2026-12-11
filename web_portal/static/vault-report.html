@@ -253,18 +253,21 @@
     $('open-document').disabled = false;
   }
 
+  // Whose report the page is showing: the chosen customer for staff, the caller's own otherwise.
+  function reportKey() { return isStaff() ? customerId : 'me'; }
+
   function loadReport() {
     if (!customerId && isStaff()) { setStatus('report-status', 'Choose a customer first.', 'error'); return Promise.resolve(null); }
     setStatus('report-status', 'Reading the stored documents…');
-    // The customer this request is for. An answer that arrives after another
+    // The report this request is for. An answer that arrives after another
     // customer was chosen is not shown under that customer.
-    var asked = customerId;
+    var asked = reportKey();
     var target = isStaff() ? encodeURIComponent(asked) : 'me';
     return api('/api/vault/customer/' + target + '/reports/medical').then(function (response) {
       return response.json().then(function (body) { return { ok: response.ok, status: response.status, body: body }; });
     }).then(function (reply) {
       if (reply.status === 401) { window.location.href = '/login.html'; return null; }
-      if (asked !== customerId) return null;
+      if (asked !== reportKey()) return null;
       if (!reply.ok) { setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error'); return null; }
       render(reply.body);
       var when = new Date(reply.body.report.generated_at);
@@ -277,7 +280,7 @@
       }
       return reply.body.report;
     }).catch(function () {
-      if (asked === customerId) setStatus('report-status', 'The report could not be assembled.', 'error');
+      if (asked === reportKey()) setStatus('report-status', 'The report could not be assembled.', 'error');
       return null;
     });
   }
@@ -453,7 +456,12 @@
           select.innerHTML = '<option value="">— choose —</option>' + items.map(function (item) {
             return '<option value="' + esc(item.customer_id) + '">' + esc(item.customer_id) + '</option>';
           }).join('');
-          if (wanted) {
+          // A customer staff opened while this list was loading stays chosen: the
+          // address the page was opened with does not replace it, least of all mid-upload.
+          if (customerId) {
+            select.value = customerId;
+            if (select.value !== customerId) select.value = '';
+          } else if (wanted) {
             customerId = wanted;
             select.value = wanted;
             if (select.value !== wanted) $('customer-id').value = wanted;
