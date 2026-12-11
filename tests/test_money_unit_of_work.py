@@ -1084,6 +1084,48 @@ def test_a_read_the_repository_swallowed_outside_a_unit_changes_nothing(customer
     assert set(_artifacts()) == {'uow-1'}
 
 
+def test_a_batch_read_that_failed_and_was_read_again_does_not_stop_the_commit(customers, monkeypatch):
+    """The batch raised and the retry read the real rows, so nothing was decided blind."""
+    from database import data_access
+    from sqlalchemy.orm import Session
+
+    real_query = Session.query
+    failures = []
+
+    def failing_once(self, *args, **kwargs):
+        if not failures:
+            failures.append(True)
+            raise _database_down()
+        return real_query(self, *args, **kwargs)
+
+    monkeypatch.setattr(data_access, 'RETRY_DELAY', 0)
+    with money_uow(label='test'):
+        _put('uow-1', {'n': 1})
+        with monkeypatch.context() as patch:
+            patch.setattr(Session, 'query', failing_once)
+            rows = customers.get_many([CUSTOMER_ID])
+        assert failures == [True]
+        assert rows[CUSTOMER_ID]['name'] == 'Before'
+    assert set(_artifacts()) == {'uow-1'}
+
+
+def test_a_batch_read_that_keeps_failing_is_read_key_by_key(customers, monkeypatch):
+    from database import data_access
+    from sqlalchemy.orm import Session
+
+    def failing(self, *args, **kwargs):
+        raise _database_down()
+
+    monkeypatch.setattr(data_access, 'RETRY_DELAY', 0)
+    with money_uow(label='test'):
+        _put('uow-1', {'n': 1})
+        with monkeypatch.context() as patch:
+            patch.setattr(Session, 'query', failing)
+            rows = customers.get_many([CUSTOMER_ID])
+        assert rows[CUSTOMER_ID]['name'] == 'Before'
+    assert set(_artifacts()) == {'uow-1'}
+
+
 # --------------------------------------------------------------------------
 # A refresh that was reading the rows while a write was stored
 # --------------------------------------------------------------------------

@@ -127,7 +127,8 @@ class BaseRepository(Generic[T]):
         except SQLAlchemyError as e:
             logger.error(f"Error fetching {self.model_class.__name__} by ids: {e}")
             self.session.rollback()
-            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
+            # Raised, not answered as "none found": the caller knows the
+            # read failed and may read again, so a unit is not marked here.
             raise
 
     def get_all(self, limit: Optional[int] = None, offset: int = 0) -> List[T]:
