@@ -765,7 +765,16 @@ def test_the_page_is_served_in_the_unified_shell_and_linked():
         assert asset in html
     assert "/api/vault/customer/" in html and "/api/assessment-center/upload" in html
     assert "mislaka" not in html.lower()
-    assert 'href="/vault-report.html"' in requests.get(f"{BASE_URL}/assessment-center.html").text
+    assessment_center = requests.get(f"{BASE_URL}/assessment-center.html").text
+    assert 'href="/vault-report.html"' in assessment_center
+
+    # Both headers use the dashboard's pill navigation, from the shared surface stylesheet.
+    for served in (html, assessment_center):
+        assert '<nav class="phins-nav phins-nav-pills">' in served
+    surface = requests.get(f"{BASE_URL}/phins-surface.css").text
+    pills = surface[surface.index("body.phins-unified .phins-nav.phins-nav-pills a,"):]
+    assert "text-decoration: none;" in pills[:pills.index("}")]
+    assert "border-radius: 8px;" in pills[:pills.index("}")]
 
     from security import access_hierarchy
     assert "/vault-report.html" in access_hierarchy.SHARED_OPERATIONAL_PAGES
