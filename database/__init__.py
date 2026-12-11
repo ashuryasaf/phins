@@ -54,7 +54,10 @@ def reset_connection():
     Thread-safe using global lock.
     """
     global _engine, _session_factory
-    
+
+    from database.ambient import note_connection_reset
+    note_connection_reset()
+
     with _connection_lock:
         logger.warning("Resetting database connection...")
         
@@ -181,6 +184,13 @@ def get_db_session(max_retries: int = 3, retry_delay: float = 0.5) -> Session:
     Raises:
         Exception: If connection fails after all retries
     """
+    # Inside a money unit of work every caller on this thread shares the
+    # unit's session, so its writes commit or roll back with the unit.
+    from database.ambient import ambient_session
+    unit_session = ambient_session()
+    if unit_session is not None:
+        return unit_session
+
     last_error = None
     
     for attempt in range(max_retries):
