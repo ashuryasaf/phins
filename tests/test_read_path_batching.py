@@ -415,6 +415,40 @@ def test_row_tampered_after_the_batch_read_is_not_overwritten(wallets):
         db.close()
 
 
+def test_row_removed_after_the_batch_read_is_written_again(wallets):
+    """A row that is gone by the time it is written is inserted, not an error."""
+    ids, book = wallets
+    expected = {cid: _digest(book[cid]) for cid in ids}
+    mine = dict(book)
+    mine[ids[6]] = {**book[ids[6]], 'balance': 3.0}
+
+    db = DatabaseManager()
+    repo = db.health_wallets
+    real_preload = repo._preload
+
+    def _preload_then_peer_removes(record_ids, chunk_size=500):
+        rows = real_preload(record_ids, chunk_size)
+        with get_engine().begin() as conn:
+            conn.execute(HealthWallet.__table__.delete().where(HealthWallet.id == ids[6]))
+        return rows
+
+    repo._preload = _preload_then_peer_removes
+    try:
+        result = repo.replace_mapping(mine, expected_checksums=expected)
+        assert result['errors'] == 0 and result['withheld_ids'] == []
+        assert ids[6] in result['written_ids']
+    finally:
+        db.close()
+
+    db = DatabaseManager()
+    try:
+        assert db.health_wallets.get_payload(ids[6]) == mine[ids[6]]
+        row = db.health_wallets.session.get(HealthWallet, ids[6])
+        assert row.checksum == _digest(mine[ids[6]])
+    finally:
+        db.close()
+
+
 def test_failed_batch_read_falls_back_to_row_by_row(wallets, monkeypatch):
     ids, book = wallets
     db = DatabaseManager()

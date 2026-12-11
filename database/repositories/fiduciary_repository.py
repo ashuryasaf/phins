@@ -12,7 +12,7 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
 
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError, SQLAlchemyError
 
 from database.fiduciary_models import (
     BalanceSheetCounters,
@@ -77,7 +77,14 @@ class SealedFiduciaryRepository(BaseRepository):
                 if sealed and row.payload_json == text:
                     return True
                 self._batch_read_ids.discard(record_id)
-                self.session.refresh(row)
+                try:
+                    self.session.refresh(row)
+                except InvalidRequestError:
+                    # The row was removed after the batch read. It is written
+                    # as a new row, as it was when every id was read alone.
+                    self.session.expunge(row)
+                    row = None
+                    batch_read = False
             if row is not None:
                 existing_digest = hashlib.sha256(
                     (row.payload_json or '').encode('utf-8')
