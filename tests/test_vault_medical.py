@@ -760,7 +760,7 @@ def test_the_page_is_served_in_the_unified_shell_and_linked():
     page = requests.get(f"{BASE_URL}/vault-report.html")
     assert page.status_code == 200
     html = page.text
-    assert '<body class="phins-unified">' in html
+    assert '<body class="phins-unified" data-phins-vqa="header">' in html
     for asset in ("/phins-theme.css", "/phins-surface.css", "/ui-clarity.js", "/assessments-nav.js", "/phins-logo.svg"):
         assert asset in html
     assert "/api/vault/customer/" in html and "/api/assessment-center/upload" in html
