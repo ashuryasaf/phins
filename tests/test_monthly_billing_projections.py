@@ -764,6 +764,95 @@ class TestEdgeCases:
         assert 'error' in result
 
 
+class TestProjectionRouteEmptyState:
+    """`/api/billing/projections` for a customer who has no policy yet."""
+
+    BASE_URL = os.environ.get('TEST_BASE_URL') or f"http://127.0.0.1:{os.environ.get('TEST_PORT', '8000')}"
+    URL = BASE_URL + '/api/billing/projections'
+
+    @pytest.fixture
+    def portal(self):
+        import web_portal.server as portal
+        portal.CUSTOMERS['CUST-PROJ-EMPTY'] = {
+            'id': 'CUST-PROJ-EMPTY', 'name': 'Noa Empty', 'email': 'noa.empty@example.com'}
+        marked = getattr(portal, '_TEST_PORTS_INITIALIZED', None)
+        if isinstance(marked, set):
+            marked.add(int(os.environ.get('TEST_PORT', '8000')))
+        return portal
+
+    @staticmethod
+    def _session(portal, role, username, customer_id=None):
+        token = f'phins_projection-{role}-{customer_id or "staff"}'
+        portal.SESSIONS[token] = {'username': username, 'role': role, 'customer_id': customer_id,
+                                  'expires': '2099-01-01T00:00:00'}
+        if role == 'customer':
+            portal.USERS[username] = {**portal.hash_password('does-not-matter'), 'role': 'customer',
+                                      'name': 'Noa Empty', 'customer_id': customer_id}
+        return {'Authorization': f'Bearer {token}'}
+
+    def test_resolve_customer_id_tells_on_record_from_unknown(self):
+        service = MonthlyBillingProjectionService(
+            customers={'CUST001': {'id': 'CUST001', 'email': 'Test@phins.ai'}}, policies={}, billing={})
+        assert service.resolve_customer_id('CUST001') == 'CUST001'
+        assert service.resolve_customer_id(None, 'test@PHINS.ai') == 'CUST001'
+        assert service.resolve_customer_id('CUST404') is None
+        assert service.resolve_customer_id(None, 'nobody@phins.ai') is None
+        assert service.resolve_customer_id() is None
+        assert service.get_customer_billing_projection(customer_id='CUST001') == []
+        assert service.get_customer_billing_projection(customer_id='CUST404') == []
+
+    def test_a_customer_with_no_policy_gets_an_empty_schedule(self, portal):
+        import requests
+        headers = self._session(portal, 'customer', 'noa.empty@example.com', 'CUST-PROJ-EMPTY')
+        response = requests.get(self.URL, headers=headers, params={'customer_id': 'CUST-PROJ-EMPTY', 'months': 6})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body['success'] is True
+        assert body['projections'] == [] and body['total_policies'] == 0
+        assert body['projection_months'] == 6
+
+        posted = requests.post(self.URL, headers=headers, json={'months': 6})
+        assert posted.status_code == 200, posted.text
+        assert posted.json()['projections'] == []
+
+    def test_a_customer_asking_for_another_customer_still_reads_only_their_own(self, portal):
+        import requests
+        portal.CUSTOMERS['CUST-PROJ-OTHER'] = {'id': 'CUST-PROJ-OTHER', 'email': 'other@example.com'}
+        portal.POLICIES['POL-PROJ-OTHER'] = {
+            'id': 'POL-PROJ-OTHER', 'customer_id': 'CUST-PROJ-OTHER', 'status': 'active',
+            'monthly_premium': 120.0, 'annual_premium': 1440.0, 'start_date': '2026-01-01'}
+        try:
+            headers = self._session(portal, 'customer', 'noa.empty@example.com', 'CUST-PROJ-EMPTY')
+            response = requests.get(self.URL, headers=headers, params={'customer_id': 'CUST-PROJ-OTHER'})
+            assert response.status_code == 200, response.text
+            assert response.json()['projections'] == []
+            assert 'POL-PROJ-OTHER' not in response.text
+        finally:
+            portal.POLICIES.pop('POL-PROJ-OTHER', None)
+            portal.CUSTOMERS.pop('CUST-PROJ-OTHER', None)
+
+    def test_an_unknown_customer_or_policy_is_still_not_found(self, portal):
+        import requests
+        admin = self._session(portal, 'admin', 'projection-admin')
+        missing = requests.get(self.URL, headers=admin, params={'customer_id': 'CUST-PROJ-NOBODY'})
+        assert missing.status_code == 404 and 'error' in missing.json()
+        by_email = requests.get(self.URL, headers=admin, params={'customer_email': 'nobody@example.com'})
+        assert by_email.status_code == 404 and 'error' in by_email.json()
+        policy = requests.get(self.URL, headers=admin,
+                              params={'customer_id': 'CUST-PROJ-EMPTY', 'policy_id': 'POL-PROJ-NOPE'})
+        assert policy.status_code == 404 and 'error' in policy.json()
+        on_record = requests.get(self.URL, headers=admin, params={'customer_id': 'CUST-PROJ-EMPTY'})
+        assert on_record.status_code == 200 and on_record.json()['projections'] == []
+        assert requests.get(self.URL, headers=admin).status_code == 400
+
+    def test_a_caller_with_no_session_cannot_tell_a_customer_on_record_from_an_unknown_one(self, portal):
+        import requests
+        on_record = requests.get(self.URL, params={'customer_email': 'noa.empty@example.com'})
+        unknown = requests.get(self.URL, params={'customer_email': 'nobody@example.com'})
+        assert on_record.status_code == unknown.status_code == 404
+        assert set(on_record.json()) == set(unknown.json())
+
+
 def main():
     """Run tests"""
     pytest.main([__file__, '-v', '--tb=short'])

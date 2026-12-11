@@ -405,6 +405,21 @@ class MonthlyBillingProjectionService:
         
         return dates
     
+    def resolve_customer_id(self, customer_id: str = None, customer_email: str = None) -> Optional[str]:
+        """The id of the customer on record for this id, or for this email when no id is given.
+
+        ``None`` when there is no such customer. A customer on record who has
+        no policy has an empty projection, which is not the same answer.
+        """
+        if not customer_id and customer_email:
+            for cust_id, cust in self.customers.items():
+                if cust.get('email', '').lower() == customer_email.lower():
+                    customer_id = cust_id
+                    break
+        if not customer_id or not self.customers.get(customer_id):
+            return None
+        return customer_id
+
     def get_customer_billing_projection(self,
                                         customer_id: str = None,
                                         customer_email: str = None,
@@ -426,21 +441,15 @@ class MonthlyBillingProjectionService:
         Returns:
             List of CustomerBillingProjection objects (one per policy)
         """
-        # Find customer by email if ID not provided
-        if not customer_id and customer_email:
-            for cust_id, cust in self.customers.items():
-                if cust.get('email', '').lower() == customer_email.lower():
-                    customer_id = cust_id
-                    break
-        
-        if not customer_id:
-            logger.warning(f"Customer not found: email={customer_email}")
+        resolved_id = self.resolve_customer_id(customer_id, customer_email)
+        if not resolved_id:
+            if customer_id:
+                logger.warning(f"Customer not found: id={customer_id}")
+            else:
+                logger.warning(f"Customer not found: email={customer_email}")
             return []
-        
+        customer_id = resolved_id
         customer = self.customers.get(customer_id)
-        if not customer:
-            logger.warning(f"Customer not found: id={customer_id}")
-            return []
         
         customer_email = customer.get('email', '')
         customer_name = customer.get('name', '') or f"{customer.get('first_name', '')} {customer.get('last_name', '')}".strip()

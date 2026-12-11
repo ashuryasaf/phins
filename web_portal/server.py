@@ -28052,6 +28052,17 @@ For claims or questions, please contact:
             marketing_state = marketing_state_dict()
             requested_campaign_id = str(qs.get('campaign_id', [''])[0]).strip()
             latest_campaign = get_marketing_campaign_entry(requested_campaign_id)
+            if not latest_campaign and not requested_campaign_id:
+                # Nothing generated yet is an empty answer. 404 is for a named campaign that is not there.
+                self._set_json_headers(200)
+                self.wfile.write(json.dumps({
+                    'success': True,
+                    'latest_campaign': None,
+                    'published_count': len(marketing_state.get('published_campaigns', [])),
+                    'social_connections': marketing_state.get('social_connections', {}),
+                    'video_job_summary': {'total': 0, 'completed': 0, 'active': 0, 'failed': 0},
+                }, default=str).encode('utf-8'))
+                return
             if not latest_campaign:
                 self._set_json_headers(404)
                 self.wfile.write(json.dumps({'error': 'No generated campaign found'}).encode('utf-8'))
@@ -36904,7 +36915,12 @@ For claims or questions, please contact:
                     projection_months=projection_months
                 )
                 
-                if not projections:
+                # A signed-in caller reading a customer on record who has no policy
+                # gets an empty schedule (200). 404 stays for a customer or a named
+                # policy that is not there, and for a caller with no session, who
+                # must not learn from this route whether a customer is on record.
+                if not projections and (not session or policy_id or not billing_projection_service.resolve_customer_id(
+                        requested_customer_id, customer_email)):
                     self._set_json_headers(404)
                     self.wfile.write(json.dumps({
                         'error': 'No projections found for customer',
@@ -68590,7 +68606,8 @@ For claims or questions, please contact:
                     include_all_policies=include_all_policies
                 )
                 
-                if not projections:
+                if not projections and (not session or policy_id or not billing_projection_service.resolve_customer_id(
+                        requested_customer_id, customer_email)):
                     self._set_json_headers(404)
                     self.wfile.write(json.dumps({
                         'error': 'No projections found for customer',

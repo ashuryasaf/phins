@@ -6272,7 +6272,9 @@
             : 'Generated. Click "Publish to Media" to sync briefs, or generate videos directly.';
           setMarketingStatus(`Campaign ${campaignId} loaded. ${statusHint}`, 'success');
         } else {
-          setMarketingStatus('No campaign payload returned from server.', 'warning');
+          setMarketingStatus('No generated campaign yet. Click "Generate Agent Plan" to begin.', 'info');
+          await capabilitiesPromise;
+          await loadSolutionWalkthroughBlueprints();
         }
       } catch (err) {
         setMarketingStatus(`Failed to load latest campaign: ${err.message}`, 'error');
