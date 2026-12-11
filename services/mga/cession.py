@@ -13,16 +13,17 @@ import json
 import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence
 
 from services.mga import bordereaux as brd
+from services.mga.book_store import SealedBook
 
 SCHEMA = 'phins.mga_cession.v1'
 DEFAULT_TREATY_ID = 'TRTY-DEFAULT'
 
 _LOCK = threading.RLock()
-_TREATIES: Dict[str, Dict[str, Any]] = {}
-_ENTRIES: Dict[str, Dict[str, Any]] = {}
+_TREATIES: MutableMapping[str, Dict[str, Any]] = SealedBook('cession_treaty')
+_ENTRIES: MutableMapping[str, Dict[str, Any]] = SealedBook('cession_entry')
 
 _CENT = Decimal('0.01')
 

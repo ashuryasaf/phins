@@ -51,7 +51,27 @@ def _qs_first(qs: Dict[str, List[str]], key: str, default: str = '') -> str:
     return str((qs.get(key) or [default])[0] or default)
 
 
+def _book_refusal(exc: Exception) -> Result:
+    """A book that cannot be trusted or reached is named, never read around."""
+    from services.mga.book_store import BookIntegrityError, BookUnavailableError
+    if isinstance(exc, BookIntegrityError):
+        return 409, exc.as_response()
+    if isinstance(exc, BookUnavailableError):
+        return 503, exc.as_response()
+    return None
+
+
 def dispatch_get(path: str, session: Optional[Dict[str, Any]], qs: Dict[str, List[str]]) -> Result:
+    try:
+        return _dispatch_get(path, session, qs)
+    except Exception as exc:
+        refusal = _book_refusal(exc)
+        if refusal is None:
+            raise
+        return refusal
+
+
+def _dispatch_get(path: str, session: Optional[Dict[str, Any]], qs: Dict[str, List[str]]) -> Result:
     path = path.rstrip('/')
     if not path.startswith('/api/admin/cashflow/'):
         return None
@@ -203,6 +223,9 @@ def dispatch_post(
     except RemittanceError as exc:
         return 409, getattr(exc, 'as_response', lambda: {'error': str(exc)})()
     except Exception as exc:
+        refusal = _book_refusal(exc)
+        if refusal is not None:
+            return refusal
         return 500, {'error': 'remittance action failed', 'detail': str(exc)}
 
 

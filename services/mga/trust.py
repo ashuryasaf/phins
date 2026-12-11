@@ -13,9 +13,10 @@ import json
 import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence
 
 from services.mga import bordereaux as brd
+from services.mga.book_store import SealedBook
 
 SCHEMA = 'phins.mga_trust.v1'
 KIND_PREMIUM_HELD = 'premium_held'
@@ -24,9 +25,9 @@ KIND_ADJUSTMENT = 'adjustment'  # audited only; never silent fill
 
 _LOCK = threading.RLock()
 # movement_id -> sealed movement
-_MOVEMENTS: Dict[str, Dict[str, Any]] = {}
+_MOVEMENTS: MutableMapping[str, Dict[str, Any]] = SealedBook('trust_movement')
 # binder_id -> last bank import snapshot (optional)
-_BANK: Dict[str, Dict[str, Any]] = {}
+_BANK: MutableMapping[str, Dict[str, Any]] = SealedBook('trust_bank_import')
 
 _CENT = Decimal('0.01')
 

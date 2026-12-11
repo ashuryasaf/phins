@@ -14,9 +14,10 @@ import logging
 import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, MutableMapping, Optional
 
 from services.mga import bordereaux as brd
+from services.mga.book_store import SealedBook
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ EVENT_SETTLED = 'mga.remittance_settled'
 OP_SETTLE = 'remittance.settle'
 
 _LOCK = threading.RLock()
-_RUNS: Dict[str, Dict[str, Any]] = {}
+_RUNS: MutableMapping[str, Dict[str, Any]] = SealedBook('remittance_run')
 
 _CENT = Decimal('0.01')
 
