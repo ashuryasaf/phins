@@ -539,7 +539,7 @@ Preferred file-by-task:
 | Remittance + bordereaux (U9) | `services/mga/bordereaux.py`, `services/mga/remittance.py`, `services/jobs/bordereaux_job.py`; sealed binder/period bordereaux from kernel pins + ledger cash (AE5); remittance payable → settle via Money Gate `remittance.settle`; binder default `PHINS-DEFAULT`; never reads `_EXPENSE_WEIGHTS` as cash; `GET`/`POST /api/admin/cashflow/remittance`; badge on `/cashflow-integrity.html` (`remittance-badge.js`); tests in `tests/test_remittance_bordereaux.py` |
 | Trust + RI cession (U10) | `services/mga/trust.py`, `services/mga/cession.py`, `services/jobs/trust_recon_job.py`; trust hold on remittance create / release on settle; Trust Recon flags deficit and never invents cash; treaty cession cash book + `analytical_divergence_report` vs `_EXPENSE_WEIGHTS` (KTD5); `GET /api/admin/cashflow/trust`; badge `trust-badge.js`; tests in `tests/test_trust_cession.py` |
 | Premium tax (U11) | `services/mga/premium_tax.py`; jurisdiction rates; additive accrual on bordereau premium cash; never rewrites billed premium; remittance schedule; `GET /api/admin/cashflow/premium-tax`; tests in `tests/test_premium_tax.py` |
-| MGA book storage (U9–U11 records) | `services/mga/book_store.py` (`SealedBook`), `AgentArtifactRepository.{iter_checked,put_checked,delete_checked}`; payable runs, bordereaux, trust movements, the bank import, treaties, cession entries and premium-tax accruals are one checksummed `agent_artifacts` row each (`agent_id` `mga_books`) when the database is on, and a plain dict otherwise. The table is read on every access, so there is no process copy to go stale. A write that cannot be stored raises and the operation stops. A row whose checksum fails is named in `BookIntegrityError`, is not returned, overwritten or deleted, and closes every listing of that book (409 `mga_book_seal_broken`; 503 `mga_book_unavailable` when the table cannot be reached). A record must be whole-record assigned (`book[key] = record`) and survive a JSON round trip unchanged; editing a fetched record in place stores nothing. `clear()` removes stored rows only under `PHINS_TEST_MODE`. U10 stays `partial` on the scorecard until the first-class trust tables land; tests in `tests/test_mga_books_durable.py` |
+| MGA book storage (U9–U11 records) | `services/mga/book_store.py` (`SealedBook`), `AgentArtifactRepository.{iter_checked,put_checked,delete_checked}`; payable runs, bordereaux, trust movements, the bank import, treaties, cession entries and premium-tax accruals are one checksummed `agent_artifacts` row each (`agent_id` `mga_books`) when the database is on, and a plain dict otherwise. The table is read on every access, so there is no process copy to go stale. A write that cannot be stored raises and the operation stops. A row whose checksum fails is named in `BookIntegrityError`, is not returned, overwritten or deleted, and closes every listing of that book (409 `mga_book_seal_broken`; 503 `mga_book_unavailable` when the table cannot be reached). A record must be whole-record assigned (`book[key] = record`) and survive a JSON round trip unchanged; editing a fetched record in place stores nothing. `clear()` removes stored rows only under `PHINS_TEST_MODE`. Every change runs under `book_store.BOOK_LOCK` (the five modules' `_LOCK`): `with _LOCK:` for a section that writes, `with _LOCK.reading:` for one that only reads. With the database on, a writing section holds the lease row `mga:#lock` (kind `book_lock`), taken by compare-and-swap and shared by every instance, and each book write tests and renews it in its own transaction (`guard=` on `put_checked` / `delete_checked`). A holder that lost the lease has every later write in that section refused; a caller that cannot get it in time gets 503 `mga_book_busy` and nothing is written. Call `_LOCK.confirm()` before a step under the lock that is not a book write (the ledger mirror). A new `except Exception` around a book call must let `BOOK_ERRORS` through first. U10 stays `partial` on the scorecard until the first-class trust tables land; tests in `tests/test_mga_books_durable.py` |
 | Money APIs + UoW (U12) | `web_portal/api_finance.py`, `api_fiduciary.py`, `api_mga.py`; `services/erp/unit_of_work.py`; thin strangler dispatch from `server.py`; tests in `tests/test_money_api_uow.py` |
 | Binder / entity tenancy (U13) | `services/mga/tenancy.py`; `binder_id` / `entity_id` on `database/models.py` Policy (default `PHINS-DEFAULT` / `PHINS-PLATFORM`); single ledger chain; tests in `tests/test_tenant_isolation.py` |
 | Snapshot SLOs + Durability Guard (U14) | incremental shards in `services/ledger_snapshot_store.py`; `AgentJobQueue.slo_report` (pending age + DLQ); `services/jobs/durability_guard_job.py`; tests in `tests/test_ledger_snapshot_slos.py` |
@@ -1286,6 +1286,11 @@ Environment variables commonly used:
  `PHINS_CUSTOMER_MESSAGING_CONSENT_ENFORCED` (default on; off skips only the
  consent check for relational copy — an explicit opt-out and the cap still
  apply)
+- **MGA book lock:** `PHINS_MGA_BOOK_LOCK_WAIT_SECONDS` (how long a
+  remittance, trust, cession or premium-tax change waits for the lease
+  before 503 `mga_book_busy`, default 10, 0–120),
+  `PHINS_MGA_BOOK_LOCK_TTL_SECONDS` (how long a lease lasts without a book
+  write or renewal before another instance may take it, default 30, 1–600)
 - **Wallet withdrawal:** `PHINS_WITHDRAWAL_RETENTION_DAYS` (days a filed
   health wallet withdrawal is held for customer relations before payout,
   default 3, range 0–14)
@@ -1478,7 +1483,8 @@ USE_DATABASE=true USE_SQLITE=true PHINS_FIDUCIARY_MODE=dual pytest \
   tests/test_financial_unification.py tests/test_cashflow_unified_report.py \
   tests/test_balance_sheet_integrity.py tests/test_money_flow_integrity.py \
   tests/test_wallet_withdrawal.py \
-  tests/test_accounting_engine.py tests/test_premium_flow_reconciliation.py -q
+  tests/test_accounting_engine.py tests/test_premium_flow_reconciliation.py \
+  tests/test_mga_books_durable.py -q
 ```
 
 Important test harness facts:

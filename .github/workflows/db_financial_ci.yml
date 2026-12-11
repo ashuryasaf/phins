@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths:
       - 'web_portal/server.py'
+      - 'web_portal/api_mga.py'
       - 'services/**'
       - 'database/**'
       - 'billing_engine.py'
@@ -21,12 +22,14 @@ on:
       - 'tests/test_wallet_withdrawal.py'
       - 'tests/test_accounting_engine.py'
       - 'tests/test_premium_flow_reconciliation.py'
+      - 'tests/test_mga_books_durable.py'
       - 'conftest.py'
       - 'requirements.txt'
       - '.github/workflows/db_financial_ci.yml'
   pull_request:
     paths:
       - 'web_portal/server.py'
+      - 'web_portal/api_mga.py'
       - 'services/**'
       - 'database/**'
       - 'billing_engine.py'
@@ -38,6 +41,7 @@ on:
       - 'tests/test_wallet_withdrawal.py'
       - 'tests/test_accounting_engine.py'
       - 'tests/test_premium_flow_reconciliation.py'
+      - 'tests/test_mga_books_durable.py'
       - 'conftest.py'
       - 'requirements.txt'
       - '.github/workflows/db_financial_ci.yml'
@@ -104,4 +108,5 @@ jobs:
             tests/test_wallet_withdrawal.py \
             tests/test_accounting_engine.py \
             tests/test_premium_flow_reconciliation.py \
+            tests/test_mga_books_durable.py \
             -q --tb=line
