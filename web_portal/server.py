@@ -9403,6 +9403,19 @@ def process_claim_payment_to_wallet(
         )
 
 
+class _MoneyUnitAnswer(Exception):
+    """A refusal found inside a money unit, answered after the unit is closed.
+
+    Raising it rolls the unit back, so the response is not written while a
+    commit that can still fail is ahead of it.
+    """
+
+    def __init__(self, status: int, body: Dict[str, Any]):
+        super().__init__(str(body.get('error') or status))
+        self.status = status
+        self.body = body
+
+
 def _money_unit_failed(exc: BaseException, **context: Any) -> Optional[Dict[str, Any]]:
     """A failed result for an error that means the transaction stored nothing."""
     from services.erp.unit_of_work import money_unit_refusal
@@ -68013,14 +68026,14 @@ For claims or questions, please contact:
                             )
                             if new_wallet_balance is None:
                                 wallet_balance = float(wallet.get('balance', 0) or 0) if isinstance(wallet, dict) else 0.0
-                                self._set_json_headers(400)
-                                self.wfile.write(json.dumps({
+                                # Answered once the unit is closed, so a
+                                # request gets one response.
+                                raise _MoneyUnitAnswer(400, {
                                     'error': 'Insufficient health wallet balance',
                                     'wallet_balance': wallet_balance,
                                     'amount_required': amount,
                                     'shortfall': amount - wallet_balance
-                                }).encode('utf-8'))
-                                return
+                                })
 
                             prev_wallet_balance = round(new_wallet_balance + float(amount), 2)
                             _wallet_hold = (wallet, float(amount), None)
@@ -68214,6 +68227,9 @@ For claims or questions, please contact:
                         BILLING[bill_id] = bill
                         _bill_before = None
                     _bill_lock.release()
+            except _MoneyUnitAnswer as _answer:
+                self._set_json_headers(_answer.status)
+                self.wfile.write(json.dumps(_answer.body).encode('utf-8'))
             except Exception as e:
                 _refusal = money_unit_refusal(e)
                 if _refusal is not None:

@@ -452,6 +452,26 @@ def test_a_wallet_that_cannot_cover_the_bill_is_refused_and_nothing_is_stored(ad
     assert _stored('health_wallets', customer_id) is None
 
 
+def test_a_refused_bill_is_answered_once_when_its_transaction_cannot_be_stored(admin, monkeypatch):
+    """The refusal is written after the unit is closed, so nothing can follow it."""
+    customer_id, policy_id, _, bill_id = _names()
+    _bill(customer_id, policy_id, bill_id, wallet=50.0)
+    before = _books(customer_id)
+
+    with monkeypatch.context() as patch:
+        _refuse_commit(patch, 'billing.pay')
+        status, body = _http('POST', '/api/billing/pay', admin, {
+            'bill_id': bill_id, 'amount': 120.0, 'payment_method': 'health_wallet'})
+
+    assert status == 400, body
+    assert body == {
+        'error': 'Insufficient health wallet balance',
+        'wallet_balance': 50.0, 'amount_required': 120.0, 'shortfall': 70.0,
+    }
+    assert _books(customer_id) == before
+    assert _stored('health_wallets', customer_id) is None
+
+
 # --------------------------------------------------------------------------
 # Wallet-withdrawal release
 # --------------------------------------------------------------------------
