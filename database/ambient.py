@@ -45,6 +45,16 @@ def note_write_failure(reason: str, session: Optional[Any] = None) -> None:
         _state.failed = str(reason)
 
 
+def note_read_failure(reason: str, session: Optional[Any] = None) -> None:
+    """A read on the unit's session failed and its caller may carry on.
+
+    Repository reads log a database error and answer "not there" (``None``,
+    an empty list, zero). Inside a unit the rest of the operation would then
+    decide on a row it never read, so the unit refuses to commit.
+    """
+    note_write_failure(reason, session)
+
+
 def note_connection_reset() -> None:
     """The engine was reset on this thread while a unit was open.
 
@@ -63,6 +73,7 @@ __all__ = [
     'ambient_unit',
     'set_ambient_session',
     'note_connection_reset',
+    'note_read_failure',
     'note_write_failure',
     'write_failure',
 ]

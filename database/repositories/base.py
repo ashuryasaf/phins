@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 import logging
 
-from database.ambient import note_write_failure
+from database.ambient import note_read_failure, note_write_failure
 
 T = TypeVar('T')
 
@@ -93,6 +93,9 @@ class BaseRepository(Generic[T]):
             return self.session.get(self.model_class, id_value)
         except SQLAlchemyError as e:
             logger.error(f"Error fetching {self.model_class.__name__} by id {id_value}: {e}")
+            # "Not found" here is an error, not an answer: a money unit that
+            # went on from it would decide on a row it never read.
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return None
     
     def get_many_by_id(self, id_values: Iterable[Any], chunk_size: int = 500) -> List[T]:
@@ -124,6 +127,8 @@ class BaseRepository(Generic[T]):
         except SQLAlchemyError as e:
             logger.error(f"Error fetching {self.model_class.__name__} by ids: {e}")
             self.session.rollback()
+            # Raised, not answered as "none found": the caller knows the
+            # read failed and may read again, so a unit is not marked here.
             raise
 
     def get_all(self, limit: Optional[int] = None, offset: int = 0) -> List[T]:
@@ -146,6 +151,7 @@ class BaseRepository(Generic[T]):
             return query.all()
         except SQLAlchemyError as e:
             logger.error(f"Error fetching all {self.model_class.__name__}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return []
     
     def update(self, id_value: Any, **kwargs) -> Optional[T]:
@@ -211,6 +217,7 @@ class BaseRepository(Generic[T]):
             return self.session.query(self.model_class).count()
         except SQLAlchemyError as e:
             logger.error(f"Error counting {self.model_class.__name__}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return 0
     
     def exists(self, id_value: Any) -> bool:
@@ -228,6 +235,7 @@ class BaseRepository(Generic[T]):
             return self.get_by_id(id_value) is not None
         except SQLAlchemyError as e:
             logger.error(f"Error checking existence of {self.model_class.__name__} {id_value}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return False
     
     def filter_by(self, **kwargs) -> List[T]:
@@ -244,6 +252,7 @@ class BaseRepository(Generic[T]):
             return self.session.query(self.model_class).filter_by(**kwargs).all()
         except SQLAlchemyError as e:
             logger.error(f"Error filtering {self.model_class.__name__}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return []
     
     def find_one_by(self, **kwargs) -> Optional[T]:
@@ -260,4 +269,5 @@ class BaseRepository(Generic[T]):
             return self.session.query(self.model_class).filter_by(**kwargs).first()
         except SQLAlchemyError as e:
             logger.error(f"Error finding {self.model_class.__name__}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return None

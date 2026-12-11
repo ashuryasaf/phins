@@ -982,3 +982,392 @@ def test_write_listeners_hear_of_a_unit_write_when_it_is_stored(customers):
         assert heard == [('customers', 'set'), ('customers', 'set')]
     finally:
         data_access.remove_write_listener(listener)
+
+
+# --------------------------------------------------------------------------
+# A read that fails inside a unit
+# --------------------------------------------------------------------------
+def _database_down():
+    from sqlalchemy.exc import OperationalError
+    return OperationalError('SELECT 1', {}, Exception('database unreachable'))
+
+
+def _fail_session_reads(monkeypatch):
+    """Every primary-key read fails the way a lost connection fails it."""
+    from sqlalchemy.orm import Session
+
+    def failing(self, *args, **kwargs):
+        raise _database_down()
+
+    monkeypatch.setattr(Session, 'get', failing)
+
+
+def _fail_dict_reads(monkeypatch, store):
+    """The store cannot reach its repository at all."""
+    from database import data_access
+
+    def failing(db):
+        raise _database_down()
+
+    monkeypatch.setattr(store, '_get_repository', failing)
+    monkeypatch.setattr(data_access, 'RETRY_DELAY', 0)
+
+
+def test_outside_a_unit_a_failed_read_is_still_answered_from_the_cache(customers, monkeypatch):
+    assert _name(customers) == 'Before'
+    with monkeypatch.context() as patch:
+        _fail_dict_reads(patch, customers)
+        assert customers.get(CUSTOMER_ID)['name'] == 'Before'
+        assert CUSTOMER_ID in customers
+        assert len(customers) >= 1
+
+
+@pytest.mark.parametrize('read', [
+    lambda store: store.get(CUSTOMER_ID),
+    lambda store: CUSTOMER_ID in store,
+    lambda store: len(store),
+], ids=['get', 'contains', 'len'])
+def test_inside_a_unit_a_failed_read_is_not_answered_from_the_cache(customers, monkeypatch, read):
+    from sqlalchemy.exc import OperationalError
+
+    assert _name(customers) == 'Before'
+    with pytest.raises(OperationalError):
+        with money_uow(label='test'):
+            _put('uow-1', {'n': 1})
+            with monkeypatch.context() as patch:
+                _fail_dict_reads(patch, customers)
+                read(customers)
+    assert _artifacts() == {}
+
+
+def test_a_unit_that_caught_a_failed_read_does_not_commit(customers, monkeypatch):
+    """The caller swallowed the error; the unit still refuses to store its rows."""
+    assert _name(customers) == 'Before'
+    with pytest.raises(UnitOfWorkError) as raised:
+        with money_uow(label='test'):
+            _put('uow-1', {'n': 1})
+            with monkeypatch.context() as patch:
+                _fail_dict_reads(patch, customers)
+                try:
+                    customers.get(CUSTOMER_ID)
+                except Exception:
+                    pass
+            _put('uow-2', {'n': 2})
+    assert raised.value.reason == 'doomed'
+    assert _artifacts() == {}
+
+
+def test_a_read_the_repository_swallowed_stops_the_commit(customers, monkeypatch):
+    """A repository logs a failed read and answers None; the unit does not decide on that."""
+    with pytest.raises(UnitOfWorkError) as raised:
+        with money_uow(label='test'):
+            _put('uow-1', {'n': 1})
+            with monkeypatch.context() as patch:
+                _fail_session_reads(patch)
+                # "Not there" is what the repository answered for a row that is there.
+                assert customers.get(CUSTOMER_ID) is None
+                assert CUSTOMER_ID not in customers
+    assert raised.value.reason == 'doomed'
+    assert _artifacts() == {}
+    assert _name(customers) == 'Before'
+
+
+def test_a_read_the_repository_swallowed_outside_a_unit_changes_nothing(customers, monkeypatch):
+    from database.ambient import write_failure
+
+    with monkeypatch.context() as patch:
+        _fail_session_reads(patch)
+        assert customers.get(CUSTOMER_ID) is None
+    assert write_failure() is None
+    with money_uow(label='test'):
+        _put('uow-1', {'n': 1})
+    assert set(_artifacts()) == {'uow-1'}
+
+
+def test_a_batch_read_that_failed_and_was_read_again_does_not_stop_the_commit(customers, monkeypatch):
+    """The batch raised and the retry read the real rows, so nothing was decided blind."""
+    from database import data_access
+    from sqlalchemy.orm import Session
+
+    real_query = Session.query
+    failures = []
+
+    def failing_once(self, *args, **kwargs):
+        if not failures:
+            failures.append(True)
+            raise _database_down()
+        return real_query(self, *args, **kwargs)
+
+    monkeypatch.setattr(data_access, 'RETRY_DELAY', 0)
+    with money_uow(label='test'):
+        _put('uow-1', {'n': 1})
+        with monkeypatch.context() as patch:
+            patch.setattr(Session, 'query', failing_once)
+            rows = customers.get_many([CUSTOMER_ID])
+        assert failures == [True]
+        assert rows[CUSTOMER_ID]['name'] == 'Before'
+    assert set(_artifacts()) == {'uow-1'}
+
+
+def test_a_batch_read_that_keeps_failing_is_read_key_by_key(customers, monkeypatch):
+    from database import data_access
+    from sqlalchemy.orm import Session
+
+    def failing(self, *args, **kwargs):
+        raise _database_down()
+
+    monkeypatch.setattr(data_access, 'RETRY_DELAY', 0)
+    with money_uow(label='test'):
+        _put('uow-1', {'n': 1})
+        with monkeypatch.context() as patch:
+            patch.setattr(Session, 'query', failing)
+            rows = customers.get_many([CUSTOMER_ID])
+        assert rows[CUSTOMER_ID]['name'] == 'Before'
+    assert set(_artifacts()) == {'uow-1'}
+
+
+# --------------------------------------------------------------------------
+# A refresh that was reading the rows while a write was stored
+# --------------------------------------------------------------------------
+def test_a_refresh_that_was_reading_when_a_unit_committed_is_not_kept_as_fresh(customers, monkeypatch):
+    """A peer read the rows before the commit and finishes after it."""
+    assert _name(customers) == 'Before'
+    customers.invalidate_cache()
+    reading = threading.Event()
+    committed = threading.Event()
+    real_load = customers._load_rows
+
+    def slow_load():
+        rows = real_load()
+        if threading.current_thread() is not threading.main_thread():
+            # These rows are from before the commit; hold them until it is done.
+            reading.set()
+            assert committed.wait(10)
+        return rows
+
+    monkeypatch.setattr(customers, '_load_rows', slow_load)
+    seen = []
+    peer = threading.Thread(target=lambda: seen.append(_name(customers)))
+    with money_uow(label='test'):
+        customers[CUSTOMER_ID] = {'name': 'After'}
+        peer.start()
+        assert reading.wait(10)
+    committed.set()
+    peer.join(10)
+    assert seen == ['Before']
+    monkeypatch.setattr(customers, '_load_rows', real_load)
+    assert _name(customers) == 'After'
+    assert _peer(lambda: _name(customers)) == 'After'
+
+
+def test_a_refresh_that_was_reading_during_a_plain_write_is_not_kept_as_fresh(customers, monkeypatch):
+    assert _name(customers) == 'Before'
+    customers.invalidate_cache()
+    reading = threading.Event()
+    written = threading.Event()
+    real_load = customers._load_rows
+
+    def slow_load():
+        rows = real_load()
+        if threading.current_thread() is not threading.main_thread():
+            reading.set()
+            assert written.wait(10)
+        return rows
+
+    monkeypatch.setattr(customers, '_load_rows', slow_load)
+    seen = []
+    peer = threading.Thread(target=lambda: seen.append(_name(customers)))
+    peer.start()
+    assert reading.wait(10)
+    customers[CUSTOMER_ID] = {'name': 'After'}
+    written.set()
+    peer.join(10)
+    assert seen == ['Before']
+    monkeypatch.setattr(customers, '_load_rows', real_load)
+    assert _name(customers) == 'After'
+
+
+def test_an_undisturbed_refresh_is_kept(customers, monkeypatch):
+    """With no write in between, the next bulk read does not go to the database."""
+    customers.invalidate_cache()
+    assert _name(customers) == 'Before'
+    loads = []
+    real_load = customers._load_rows
+
+    def counting():
+        loads.append(True)
+        return real_load()
+
+    monkeypatch.setattr(customers, '_load_rows', counting)
+    assert _name(customers) == 'Before'
+    assert loads == []
+
+
+def test_a_refresh_that_was_overtaken_does_not_replace_the_newer_rows(customers, monkeypatch):
+    """A slow refresh ends after a later one stored the rows as they are now."""
+    assert _name(customers) == 'Before'
+    customers.invalidate_cache()
+    reading = threading.Event()
+    overtaken = threading.Event()
+    real_load = customers._load_rows
+    loads = []
+
+    def slow_load():
+        rows = real_load()
+        loads.append(threading.current_thread() is threading.main_thread())
+        if threading.current_thread() is not threading.main_thread():
+            reading.set()
+            assert overtaken.wait(10)
+        return rows
+
+    monkeypatch.setattr(customers, '_load_rows', slow_load)
+    seen = []
+    peer = threading.Thread(target=lambda: seen.append(_name(customers)))
+    peer.start()
+    assert reading.wait(10)
+    customers[CUSTOMER_ID] = {'name': 'After'}
+    # This read stores the rows as they are after the write.
+    assert _name(customers) == 'After'
+    overtaken.set()
+    peer.join(10)
+    assert seen == ['Before']
+    # The cache still holds the newer rows, and is still fresh.
+    before = len(loads)
+    assert _name(customers) == 'After'
+    assert len(loads) == before
+
+
+def test_a_refresh_that_was_overtaken_still_moves_the_content_version(customers, monkeypatch):
+    """Its rows are not stored, so an unchanged version must not say "nothing changed".
+
+    The invalidation here is the one a staff claims list makes: it does not
+    write, so nothing else moves the version before the reader gets its answer.
+    """
+    assert _name(customers) == 'Before'
+    version = customers.content_version()
+    customers.invalidate_cache()
+    assert customers.content_version() > version
+    version = customers.content_version()
+    monkeypatch.setattr('database.data_access.DATABASE_DICT_CACHE_TTL_SECONDS', 0.0)
+    reading = threading.Event()
+    invalidated = threading.Event()
+    real_load = customers._load_rows
+
+    def slow_load():
+        rows = real_load()
+        if threading.current_thread() is not threading.main_thread():
+            reading.set()
+            assert invalidated.wait(10)
+        return rows
+
+    monkeypatch.setattr(customers, '_load_rows', slow_load)
+    seen = []
+    peer = threading.Thread(target=lambda: seen.append(customers.content_version()))
+    peer.start()
+    assert reading.wait(10)
+    customers.invalidate_cache()
+    invalidated.set()
+    peer.join(10)
+    assert len(seen) == 1 and seen[0] > version
+
+
+def test_an_undisturbed_refresh_of_the_same_rows_keeps_the_content_version(customers, monkeypatch):
+    """A derived view is not recomputed just because the cache lifetime ended."""
+    assert _name(customers) == 'Before'
+    version = customers.content_version()
+    loads = []
+    real_load = customers._load_rows
+
+    def counting():
+        loads.append(True)
+        return real_load()
+
+    monkeypatch.setattr(customers, '_load_rows', counting)
+    monkeypatch.setattr('database.data_access.DATABASE_DICT_CACHE_TTL_SECONDS', 0.0)
+    assert customers.content_version() == version
+    assert loads == [True]
+
+
+def test_an_invalidation_does_not_wait_for_a_refresh_to_compare_its_rows(customers, monkeypatch):
+    """The row comparison is done before the guard is taken."""
+    assert _name(customers) == 'Before'
+    monkeypatch.setattr('database.data_access.DATABASE_DICT_CACHE_TTL_SECONDS', 0.0)
+    comparing = threading.Event()
+    release = threading.Event()
+
+    class SlowRows(dict):
+        def __ne__(self, other):
+            comparing.set()
+            assert release.wait(10)
+            return dict.__ne__(self, other)
+
+    real_load = customers._load_rows
+    monkeypatch.setattr(customers, '_load_rows', lambda: SlowRows(real_load()))
+    peer = threading.Thread(target=lambda: _name(customers))
+    peer.start()
+    assert comparing.wait(10)
+    invalidate = threading.Thread(target=customers.invalidate_cache)
+    invalidate.start()
+    invalidate.join(5)
+    landed = not invalidate.is_alive()
+    release.set()
+    peer.join(10)
+    invalidate.join(10)
+    assert landed
+
+
+def test_an_invalidation_cannot_land_while_a_refresh_stores_its_rows(customers):
+    """Both wait for the same guard, so neither order leaves older rows marked fresh."""
+    assert _name(customers) == 'Before'
+    customers.invalidate_cache()
+    refresh = threading.Thread(target=lambda: _name(customers))
+    invalidate = threading.Thread(target=customers.invalidate_cache)
+    with customers._cache_guard:
+        refresh.start()
+        refresh.join(0.3)
+        invalidate.start()
+        invalidate.join(0.3)
+        assert refresh.is_alive() and invalidate.is_alive()
+        assert not customers._is_cache_fresh()
+    refresh.join(10)
+    invalidate.join(10)
+    assert not refresh.is_alive() and not invalidate.is_alive()
+    assert not customers._is_cache_fresh()
+
+
+# --------------------------------------------------------------------------
+# An open that is interrupted
+# --------------------------------------------------------------------------
+class _Interrupt(BaseException):
+    """Stands in for KeyboardInterrupt / SystemExit arriving mid-open."""
+
+
+def test_an_open_that_is_interrupted_gives_the_chain_and_the_connection_back(db_mode, monkeypatch):
+    from sqlalchemy.engine import Connection
+
+    released = []
+    real_release = uow._release_connection
+
+    def release(connection, restore_isolation):
+        released.append(connection)
+        return real_release(connection, restore_isolation)
+
+    def interrupted(self, *args, **kwargs):
+        raise _Interrupt()
+
+    ran = []
+    with monkeypatch.context() as patch:
+        patch.setattr(uow, '_release_connection', release)
+        patch.setattr(Connection, 'begin', interrupted)
+        with pytest.raises(_Interrupt):
+            with money_uow(label='test'):
+                ran.append(True)
+    assert ran == []
+    assert len(released) == 1 and released[0].closed
+    assert current_unit() is None
+    assert CHAIN_LOCK.acquire(timeout=1)
+    CHAIN_LOCK.release()
+    # The next unit opens and stores as usual.
+    with money_uow(label='test'):
+        _put('uow-1', {'n': 1})
+    assert set(_artifacts()) == {'uow-1'}

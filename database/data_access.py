@@ -14,6 +14,7 @@ from typing import Dict, Any, Optional, List
 from datetime import datetime
 from sqlalchemy.exc import OperationalError, DatabaseError, DisconnectionError
 import logging
+import threading
 import time
 
 from database.manager import DatabaseManager
@@ -683,6 +684,13 @@ class DatabaseDict:
         # filed on Process A visible to an admin GET on Process B without
         # having to wait for an unrelated write to invalidate the cache.
         self._cache_loaded_at: float = 0.0
+        # Moved by every invalidation. A refresh that was reading the rows
+        # while one landed does not put what it read in the cache.
+        self._cache_epoch: int = 0
+        # Held for the few assignments of an invalidation and of a refresh
+        # storing its rows, never across a database call, so that one cannot
+        # land between the other's check and its stores.
+        self._cache_guard = threading.Lock()
         # Bumped whenever the content this dict exposes may differ from what
         # a reader last saw: on every local write and on every refresh that
         # loaded different rows (another process wrote). Readers that cache
@@ -704,7 +712,8 @@ class DatabaseDict:
         return self._content_version
 
     def _bump_content_version(self) -> None:
-        self._content_version += 1
+        with self._cache_guard:
+            self._content_version += 1
 
     def _is_cache_fresh(self) -> bool:
         """Return True if the cache is both marked valid and within the TTL."""
@@ -718,8 +727,10 @@ class DatabaseDict:
 
     def invalidate_cache(self) -> None:
         """Public hook to force the next bulk read to refresh from the DB."""
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
+        with self._cache_guard:
+            self._cache_epoch += 1
+            self._cache_valid = False
+            self._cache_loaded_at = 0.0
 
     @staticmethod
     def _unit():
@@ -728,8 +739,7 @@ class DatabaseDict:
         return ambient_unit()
 
     def _after_write(self, operation: str) -> None:
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
+        self.invalidate_cache()
         self._bump_content_version()
         unit = self._unit()
         if unit is None:
@@ -758,6 +768,20 @@ class DatabaseDict:
         unit.on_rollback(ended)
         unit.after_commit(stored)
 
+    def _refuse_cache_in_unit(self, operation: str) -> None:
+        """Inside a unit a read that failed is not answered from the cache.
+
+        Called while the read's error is being handled. The shared cache
+        holds stored rows only, never what the unit has written, so it could
+        show a row the unit deleted or miss one it created. The unit is
+        marked so that it does not commit, and the error is raised again.
+        """
+        if self._unit() is None:
+            return
+        from database.ambient import note_read_failure
+        note_read_failure(f'{self.repository_name} {operation} failed')
+        raise
+
     def _load_rows(self) -> Dict[str, Dict[str, Any]]:
         with DatabaseManager() as db:
             repo = self._get_repository(db)
@@ -775,7 +799,7 @@ class DatabaseDict:
         unit = self._unit()
         if unit is None:
             if not self._is_cache_fresh():
-                self._refresh_cache()
+                return self._refresh_cache()
             return self._cache
         held = unit.scratch.get(('database_dict', id(self)))
         ttl = DATABASE_DICT_CACHE_TTL_SECONDS
@@ -823,29 +847,49 @@ class DatabaseDict:
         logger.error(f"Database operation failed after {MAX_RETRIES} attempts")
         raise last_error
     
-    def _refresh_cache(self):
-        """Refresh cache from database"""
+    def _refresh_cache(self) -> Dict[str, Dict[str, Any]]:
+        """Read the rows from the database; returns the rows to answer with.
+
+        The rows go into the shared cache unless an invalidation landed while
+        they were being read. Then they may be older than that write: they
+        answer this read only, and the cache is left as it is, so rows a
+        later refresh stored are not replaced by older ones.
+        """
         if self._unit() is not None:
             # A unit's own rows are not stored yet and stay out of the cache
             # every thread reads.
-            return
+            return self._cache
 
         def _do_refresh():
+            epoch = self._cache_epoch
+            current = self._cache
             loaded = self._load_rows()
-            # Only a real content change bumps the version, so a derived
-            # view is not recomputed just because the TTL elapsed.
-            if not self._cache_valid or loaded != self._cache:
-                self._bump_content_version()
-            self._cache = loaded
-            self._cache_valid = True
-            self._cache_loaded_at = time.monotonic()
-        
+            # Compared before the guard is taken, so an invalidation never
+            # waits for a walk over every row.
+            changed = loaded != current
+            with self._cache_guard:
+                if self._cache_epoch != epoch:
+                    # These rows are not stored, so whoever derives something
+                    # from the version (BI digests) has to read again rather
+                    # than take an unchanged number as "nothing changed".
+                    self._content_version += 1
+                    return loaded
+                # Only a real content change bumps the version, so a derived
+                # view is not recomputed just because the TTL elapsed.
+                if changed or not self._cache_valid or self._cache is not current:
+                    self._content_version += 1
+                self._cache = loaded
+                self._cache_valid = True
+                self._cache_loaded_at = time.monotonic()
+            return loaded
+
         try:
-            self._execute_with_retry(_do_refresh)
+            return self._execute_with_retry(_do_refresh)
         except Exception as e:
             logger.error(f"Failed to refresh cache for {self.repository_name}: {e}")
             # Keep stale cache rather than clearing it
-    
+            return self._cache
+
     def __getitem__(self, key: str) -> Dict[str, Any]:
         """Get item by key with automatic retry"""
         def _do_get():
@@ -947,6 +991,7 @@ class DatabaseDict:
         try:
             return self._execute_with_retry(_do_contains)
         except Exception:
+            self._refuse_cache_in_unit('contains')
             # On failure, fall back to cache if available
             if self._cache_valid:
                 return key in self._cache
@@ -962,6 +1007,7 @@ class DatabaseDict:
         try:
             return self._execute_with_retry(_do_len)
         except Exception:
+            self._refuse_cache_in_unit('len')
             # On failure, fall back to cache if available
             if self._cache_valid:
                 return len(self._cache)
@@ -990,6 +1036,7 @@ class DatabaseDict:
         except KeyError:
             return default
         except (OperationalError, DatabaseError, DisconnectionError) as e:
+            self._refuse_cache_in_unit('get')
             logger.warning(f"Database error getting {self.repository_name}[{key}], returning default: {e}")
             # Try from cache if available
             if self._cache_valid and key in self._cache:

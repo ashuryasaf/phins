@@ -155,13 +155,17 @@ def _open(label: str) -> MoneyUnit:
             autoflush=False,
             expire_on_commit=False,
         )
-    except Exception as exc:
+        unit = MoneyUnit(label, session, connection, transaction)
+        unit.restore_isolation = restore_isolation
+    except BaseException as exc:
+        # An interrupt gives the chain and the connection back as well: a
+        # chain left held would stop every later unit and ledger append.
         if connection is not None:
             _release_connection(connection, restore_isolation)
         CHAIN_LOCK.release()
+        if not isinstance(exc, Exception):
+            raise
         raise UnitOfWorkError(f'{label}: transaction not opened: {exc}', reason='unavailable') from exc
-    unit = MoneyUnit(label, session, connection, transaction)
-    unit.restore_isolation = restore_isolation
     set_ambient_session(session, unit)
     return unit
 
@@ -259,8 +263,8 @@ def money_uow(*, label: str = 'money') -> Iterator[Optional[Any]]:
         yield None
         return
 
-    unit = _open(label)
     from services.platform_event_ledger_service import CHAIN_LOCK
+    unit = _open(label)
     try:
         try:
             yield unit.session
