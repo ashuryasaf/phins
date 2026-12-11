@@ -32,6 +32,7 @@ from services import agent_ecosystem_service as agents
 from services import wallet_withdrawal_service as withdrawals
 from services.erp import unit_of_work as uow
 from services.erp.unit_of_work import UnitOfWorkError, current_unit, money_uow
+from services.fiduciary.store import wait_for_ledger_saves
 from services.platform_event_ledger_service import PlatformEventLedgerService
 from tests.test_fiduciary_unit_books import _FailingCommit, _execute, _purge, _query, _stored
 from tests.test_wallet_withdrawal import CUSTOMER as WDR_CUSTOMER
@@ -81,12 +82,16 @@ def db_mode(monkeypatch):
     init_database()
     monkeypatch.setattr(hs, 'db_mode_enabled', lambda: True)
     monkeypatch.setenv('PHINS_FIDUCIARY_MODE', 'dual')
+    # A payout asks for its save on another thread. One left running by an
+    # earlier test would write its rows after the purge.
+    assert wait_for_ledger_saves()
     _purge()
     sheet_before = copy.deepcopy(dict(portal.PHINS_BALANCE_SHEET))
     portal.initialize_balance_sheet()
     portal.PHINS_BALANCE_SHEET['claims_reserve'] = RESERVE
     yield
     assert current_unit() is None
+    assert wait_for_ledger_saves()
     dict.clear(portal.PHINS_BALANCE_SHEET)
     dict.update(portal.PHINS_BALANCE_SHEET, sheet_before)
     _purge()
@@ -168,7 +173,9 @@ def test_a_claim_payment_stores_the_reserve_the_wallet_and_the_tokens_together(d
     assert [tx['claim_id'] for tx in wallet_row['transactions']] == [claim_id]
     sheet_row = _stored('balance_sheet', BALANCE_SHEET_ID)
     assert sheet_row['claims_reserve'] == RESERVE - 250.0
-    assert [tx['claim_id'] for tx in sheet_row['transactions'] if tx.get('category') == 'claims_paid'] == [claim_id]
+    # The sheet keeps the payments of earlier tests in this process.
+    assert [tx['claim_id'] for tx in sheet_row['transactions']
+            if tx.get('category') == 'claims_paid' and tx.get('claim_id') == claim_id] == [claim_id]
 
     customer_tx = result['customer_tx']
     token_row = _stored('nft_ledger', customer_tx['nft_token_id'])

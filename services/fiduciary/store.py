@@ -6,6 +6,7 @@ import copy
 import logging
 import os
 import threading
+import time
 from typing import Any, Dict, Iterable, Mapping, MutableMapping, Optional
 
 from services.hydrated_store import db_mode_enabled
@@ -84,18 +85,40 @@ def reset_fiduciary_baseline() -> None:
 
 
 
+def wait_for_ledger_saves(timeout: float = 15.0) -> bool:
+    """Wait for ledger saves that are running on their own thread (tests).
+
+    A payout asks for its save on a separate thread, so the save of one test
+    can still be writing sealed rows when the next test starts. Returns
+    ``False`` when one is still running after ``timeout`` seconds.
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    me = threading.current_thread()
+    finished = True
+    for thread in threading.enumerate():
+        # ``Thread(target=save_ledger_data)`` carries the target in its name.
+        if thread is me or 'save_ledger_data' not in thread.name:
+            continue
+        thread.join(max(0.0, deadline - time.monotonic()))
+        finished = finished and not thread.is_alive()
+    return finished
+
+
 def clear_fiduciary_tables_for_tests() -> int:
     """Empty the sealed fiduciary tables under ``PHINS_TEST_MODE``.
 
     Production never calls this. Suites share one database and reuse customer
     ids; a wallet row left by one test would be read by the next test's money
     unit, which looks a record up in its sealed row when memory does not hold
-    it. The baselines are cleared with the rows.
+    it. The baselines are cleared with the rows. A save the previous test left
+    running is waited for first, so it cannot write its rows back afterwards.
     """
     if str(os.environ.get('PHINS_TEST_MODE') or '').strip().lower() not in (
         '1', 'true', 'yes', 'on',
     ):
         return 0
+    if fiduciary_mode() != 'off':
+        wait_for_ledger_saves()
     reset_fiduciary_baseline()
     if fiduciary_mode() == 'off':
         return 0
