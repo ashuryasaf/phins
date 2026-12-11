@@ -1,0 +1,826 @@
+"""The private model reader for court papers, credit reports, payslips and policy schedules.
+
+Covers when it is on, what is sent (masked lines of eligible documents only),
+what is kept (a value written on its cited line), what is stored (write-once,
+encrypted, sealed; a broken record is withheld and not replaced), and who may
+read or start a reading through the API.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import run_data_assessment_baseline as corpus  # noqa: E402
+
+from services import customer_identity_service as identity  # noqa: E402
+from services.document_processing_service import DocumentProcessingService  # noqa: E402
+from services.llm_providers import LLMValidationError, OpenAICompatibleProvider  # noqa: E402
+from services.vault import model_reader, model_reader_store  # noqa: E402
+from services.vault.reading import DocumentReading, _lines  # noqa: E402
+
+import web_portal.server as portal  # noqa: E402
+from web_portal import api_customer_vault  # noqa: E402
+
+BASE_URL = os.environ.get("TEST_BASE_URL", "http://localhost:8000")
+NATIONAL_ID = corpus.NATIONAL_ID
+OTHER_ID = corpus._israeli_id("98765432")
+CUSTOMER = "CUST-VMR-1"
+LOCAL = "http://127.0.0.1:11434/v1/chat/completions"
+
+CREDIT_REPLY = [
+    {"label": "Credit score", "value": "742", "line": 3},
+    {"label": "Mortgage outstanding", "value": "864300", "line": 7},
+    {"label": "Late payments", "value": "2", "line": 14},
+    {"label": "Negative events", "value": "No bankruptcies", "line": 13},
+    # None of these is written on the line the model cites.
+    {"label": "Late payments", "value": "3", "line": 14},
+    {"label": "Original mortgage", "value": "200", "line": 7},
+    {"label": "Customer ID", "value": NATIONAL_ID, "line": 2},
+    {"label": "Heading", "value": "ACTIVE FACILITIES", "line": 5},
+    {"label": "Credit score", "value": "742", "line": 3},
+]
+LEGAL_REPLY = [
+    {"label": "Amount of claim", "value": "NIS 486,000", "line": 9},
+    {"label": "Insurer's ground", "value": "pre-existing back condition", "line": 14},
+    {"label": "Rejection date", "value": "18 November 2025", "line": 14},
+    {"label": "Plaintiff's position", "value": "non-disclosure", "line": 15},
+    {"label": "Counsel licence", "value": "54321", "line": 18},
+    {"label": "Case number", "value": "45871-03-26", "line": 4},
+]
+
+
+class Scripted:
+    """A model that answers from a script, keyed by a word in the lines it is sent."""
+
+    def __init__(self, replies, fail_on=None):
+        self.replies, self.fail_on, self.sent = replies, fail_on, []
+
+    def structured_completion(self, system_prompt, user_content, schema):
+        self.sent.append(user_content)
+        if self.fail_on and self.fail_on in user_content:
+            raise LLMValidationError("reply did not match the schema")
+        for word, facts in self.replies.items():
+            if word in user_content:
+                return {"facts": facts}
+        return {"facts": []}
+
+
+def _settings(**changes) -> model_reader.ReaderConfig:
+    values = {"endpoint": LOCAL, "model": "test-model", "batch_lines": 60}
+    values.update(changes)
+    return model_reader.ReaderConfig(**values)
+
+
+def _reading(text: str, name: str = "paper.txt") -> DocumentReading:
+    return DocumentReading(document_id="DOC-T", file_name=name, sha256="0" * 64, text=text,
+                           lines=_lines(text, []), method="plain text")
+
+
+@pytest.fixture
+def customer():
+    customers = {CUSTOMER: {"id": CUSTOMER, "name": "Daniel Levi", "dob": "1968-03-14"}}
+    identity.set_identity(customers, CUSTOMER, NATIONAL_ID, "IL", source="admin", actor="test")
+    return customers[CUSTOMER]
+
+
+@pytest.fixture(autouse=True)
+def _clean_store(monkeypatch):
+    """Readings are kept in this process for these tests; the database store has its own test below."""
+    monkeypatch.setattr(model_reader_store, "_db_mode", lambda: False)
+    model_reader_store.reset_memory_store()
+    yield
+    model_reader_store.reset_memory_store()
+
+
+@pytest.fixture
+def vault(tmp_path, customer):
+    """A real document service in a temp folder and a reader service driven by a scripted model."""
+    documents = DocumentProcessingService(storage_root=str(tmp_path / "documents"))
+
+    def upload(name: str, data, customer_id: str = CUSTOMER):
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        return documents.upload_document(
+            file_name=name, file_data_b64=base64.b64encode(raw).decode("ascii"), customer_id=customer_id,
+            uploaded_by="test", uploaded_by_role="admin", skip_processing=True).document_id
+
+    model = Scripted({"CREDIT DATA REPORT": CREDIT_REPLY, "STATEMENT OF CLAIM": LEGAL_REPLY})
+    state = {"settings": _settings()}
+    service = model_reader_store.ModelReaderService(
+        provider_factory=lambda settings, context: model, settings=lambda: state["settings"])
+    return documents, upload, service, model, state
+
+
+def _read(service, documents, customer, document_id):
+    status, body = service.request_read(CUSTOMER, customer, documents, document_id)
+    assert service.wait_idle(20)
+    return status, body
+
+
+def _row(service, documents, customer, document_id, staff=True):
+    view = service.overview(CUSTOMER, customer, documents, staff=staff)
+    return next(row for row in view["documents"] if row["document_id"] == document_id), view
+
+
+# ── Whether the reader is on ──────────────────────────────────────────────────
+
+def test_the_reader_is_off_until_an_address_and_a_model_are_set(monkeypatch):
+    for name in (model_reader.ENDPOINT_ENV, model_reader.MODEL_ENV):
+        monkeypatch.delenv(name, raising=False)
+    # The assessment AI's settings do not switch this reader on.
+    monkeypatch.setenv("PHINS_ASSESSMENT_AI_ENABLED", "true")
+    monkeypatch.setenv("PHINS_ASSESSMENT_AI_ENDPOINT", "https://llm.example.com/v1/chat/completions")
+    monkeypatch.setenv("PHINS_ASSESSMENT_AI_MODEL", "some-model")
+    monkeypatch.setenv("PHINS_ASSESSMENT_AI_API_KEY", "key")
+    settings = model_reader.config()
+    assert not settings.enabled and settings.endpoint == "" and settings.api_key == ""
+    assert settings.public(staff=True)["reason"]
+
+    monkeypatch.setenv(model_reader.ENDPOINT_ENV, LOCAL)
+    assert not model_reader.config().enabled
+    monkeypatch.setenv(model_reader.MODEL_ENV, "local-model")
+    settings = model_reader.config()
+    assert settings.enabled and settings.where == "this machine"
+    assert settings.public() == {"enabled": True, "model": "local-model"}
+    assert settings.public(staff=True)["where"] == "this machine"
+
+
+@pytest.mark.parametrize("address, allowed, where", [
+    ("http://127.0.0.1:8080/v1/chat/completions", True, "this machine"),
+    ("http://localhost:11434/v1/chat/completions", True, "this machine"),
+    ("https://models.internal.example/v1/chat/completions", True, "models.internal.example"),
+    ("http://models.internal.example/v1/chat/completions", False, ""),
+    ("http://10.0.0.7:8080/v1/chat/completions", False, ""),
+    ("ftp://127.0.0.1/model", False, ""),
+])
+def test_the_address_rule_is_the_platforms(monkeypatch, address, allowed, where):
+    monkeypatch.setenv(model_reader.ENDPOINT_ENV, address)
+    monkeypatch.setenv(model_reader.MODEL_ENV, "m")
+    settings = model_reader.config()
+    assert settings.enabled is allowed
+    assert settings.public(staff=True)["where"] == where
+
+
+def test_the_method_names_the_model_and_the_prompt():
+    method = model_reader.method(_settings())
+    template = model_reader.prompt()
+    assert method["model"] == "test-model" and method["prompt_sha256"] == template.sha256
+    assert method["prompt_id"] == "vault-model-reader-v1"
+    assert model_reader.method(_settings(model="other")) != method
+
+
+# ── What a line may carry ─────────────────────────────────────────────────────
+
+def test_a_value_must_be_a_whole_figure_or_whole_words_on_its_line():
+    late = "2 late payments over 30 days (Isracard, 03/2025 and 07/2025)."
+    assert model_reader.find_on_line("2", late) and not model_reader.find_on_line("3", late)
+    row = "Bank Leumi      Mortgage     1,200,000    864,300       5,480     Current"
+    assert model_reader.find_on_line("864300", row) and model_reader.find_on_line("864,300", row)
+    assert not model_reader.find_on_line("200", row) and not model_reader.find_on_line("64,300", row)
+    assert not model_reader.find_on_line("art", "the other party")
+    assert model_reader.find_on_line("אלביט מערכות", 'מעסיק: אלביט מערכות בע"מ')
+    assert model_reader.find_on_line("28,900.00", "ברוטו: 28,900.00")
+    assert not model_reader.find_on_line("8,900.00", "ברוטו: 28,900.00")
+
+
+def test_identity_numbers_are_hidden_before_a_line_is_sent(customer):
+    for text in (corpus.CREDIT_EN, corpus.LEGAL_EN, corpus.PAYSLIP_HE):
+        reading = _reading(text)
+        masked = "\n".join(model_reader.mask_lines(reading.lines, customer))
+        assert NATIONAL_ID not in masked and NATIONAL_ID[-4:] in masked
+    # Written with separators, and another person's number under an ID label, are hidden too.
+    spaced = f"Subject: Daniel Levi, {NATIONAL_ID[:3]}-{NATIONAL_ID[3:6]}-{NATIONAL_ID[6:]}\nSpouse ID: {OTHER_ID}\n"
+    masked = "\n".join(model_reader.mask_lines(_reading(spaced).lines, customer))
+    assert NATIONAL_ID[:3] + "-" not in masked and OTHER_ID not in masked
+    # Amounts, dates and policy numbers are left as written.
+    assert "864,300" in "\n".join(model_reader.mask_lines(_reading(corpus.CREDIT_EN).lines, customer))
+
+
+@pytest.mark.parametrize("text, expected", [
+    (corpus.CREDIT_EN, "credit_report"), (corpus.LEGAL_EN, "legal_claim"),
+    (corpus.PAYSLIP_HE, "payslip"), (corpus.POLICY_EN, "policy_schedule"),
+    ("Dear Daniel,\nThank you for your letter of 3 May.\nYours, Maya\n", model_reader.OTHER),
+])
+def test_the_document_type_is_decided_by_rules(text, expected):
+    kind = model_reader.document_type(_reading(text).lines)
+    assert kind["type"] == expected
+    assert kind["evidence"] and kind["evidence"].startswith("no heading") is (expected == model_reader.OTHER)
+
+
+def test_ownership_is_decided_by_the_identity_on_record(customer):
+    assert model_reader.check_owner(_reading(corpus.CREDIT_EN).lines, customer)["status"] == "confirmed"
+    assert model_reader.check_owner(_reading(corpus.POLICY_EN).lines, customer)["status"] == "unconfirmed"
+    another = corpus.CREDIT_EN.replace(NATIONAL_ID, OTHER_ID)
+    held = model_reader.check_owner(_reading(another).lines, customer)
+    assert held["status"] == "held" and held["disagrees"]
+    assert OTHER_ID not in json.dumps(held)
+    assert model_reader.check_owner(_reading(corpus.CREDIT_EN).lines, {"id": "X"})["status"] == "unconfirmed"
+
+
+# ── Reading ───────────────────────────────────────────────────────────────────
+
+def _read_text(text, replies, customer, **settings):
+    reading = _reading(text)
+    model = Scripted(replies)
+    content = model_reader.read(
+        reading, customer, kind=model_reader.document_type(reading.lines),
+        owner=model_reader.check_owner(reading.lines, customer), settings=_settings(**settings), provider=model)
+    return content, model
+
+
+def test_only_values_written_on_their_line_are_kept(customer):
+    content, model = _read_text(corpus.CREDIT_EN, {"CREDIT DATA REPORT": CREDIT_REPLY}, customer)
+    kept = {(fact["label"], fact["value"], fact["line"]) for fact in content["facts"]}
+    assert kept == {("Credit score", "742", 3), ("Mortgage outstanding", "864,300", 7), ("Late payments", "2", 14),
+                    ("Negative events", "No bankruptcies", 13)}
+    reasons = {(item["label"], item["value"]): item["reason"] for item in content["dropped"]}
+    # "3" is written on line 16, as the number of credit inquiries: it is not moved there under the model's name.
+    assert reasons[("Late payments", "3")] == "the value is not written on the cited line"
+    assert reasons[("Original mortgage", "200")] == "the value is not written in the document"
+    assert "not written" in reasons[("Customer ID", "•••••" + NATIONAL_ID[-4:])]
+    assert reasons[("Heading", "ACTIVE FACILITIES")] == "the value is a heading, not a value"
+    assert reasons[("Credit score", "742")] == "repeats an item already kept"
+    assert len(content["dropped"]) == 5
+
+    # Every kept item is a proposal that names the model, and carries the line it was read from.
+    for fact in content["facts"]:
+        assert fact["status"] == "proposed" and fact["extractor"] == "model:test-model"
+        assert model_reader.find_on_line(fact["value"], fact["snippet"])
+    # The full ID was not sent, is not kept and is not in what was dropped.
+    assert NATIONAL_ID not in "\n".join(model.sent) and NATIONAL_ID not in json.dumps(content)
+    assert content["coverage"] == {"lines": 13, "lines_sent": 13, "batches": 1, "not_sent": [], "lines_cut": 0}
+
+
+def test_denied_and_alleged_items_carry_a_caution(customer):
+    content, _model = _read_text(corpus.CREDIT_EN, {"CREDIT DATA REPORT": CREDIT_REPLY}, customer)
+    notes = {fact["label"]: fact["cautions"] for fact in content["facts"]}
+    assert notes["Negative events"] == [model_reader.DENIED]
+    assert notes["Credit score"] == [] and notes["Late payments"] == []
+
+    content, _model = _read_text(corpus.LEGAL_EN, {"STATEMENT OF CLAIM": LEGAL_REPLY}, customer)
+    notes = {fact["label"]: fact["cautions"] for fact in content["facts"]}
+    assert notes["Insurer's ground"] == [model_reader.ALLEGED]
+    assert notes["Plaintiff's position"] == [model_reader.DENIED]
+    assert notes["Rejection date"] == [] and notes["Amount of claim"] == [] and notes["Counsel licence"] == []
+    # A value the model tied to the wrong line is kept on the only line that carries it, and says so.
+    case = next(fact for fact in content["facts"] if fact["label"] == "Case number")
+    assert case["line"] == 2 and case["cautions"] == [model_reader.TIED.format(cited=4, line=2)]
+
+
+def test_a_hebrew_payslip_is_not_given_false_cautions(customer):
+    reply = [{"label": "ביטוח לאומי", "value": "1,410.00", "line": 9}, {"label": "ברוטו", "value": "28900.00", "line": 7},
+             {"label": "מעסיק", "value": "אלביט מערכות", "line": 2}, {"label": "ח.פ.", "value": "520043027", "line": 2}]
+    content, _model = _read_text(corpus.PAYSLIP_HE, {"תלוש שכר": reply}, customer)
+    assert [(fact["value"], fact["cautions"]) for fact in content["facts"]] == [
+        ("אלביט מערכות", []), ("28,900.00", []), ("1,410.00", [])]
+    # The employer's company number is a long digit run: it is sent hidden, so it cannot be kept in full.
+    assert "not written" in content["dropped"][0]["reason"]
+
+
+def test_a_long_document_is_sent_in_batches_and_the_rest_is_stated(customer, monkeypatch):
+    text = "CREDIT DATA REPORT\n" + "".join(f"Facility {n}: outstanding {1000 + n} ILS\n" for n in range(1, 30))
+    reading = _reading(text)
+    monkeypatch.setattr(model_reader, "MAX_BATCHES", 2)
+    model = Scripted({"Facility 12:": [{"label": "Facility 12", "value": "1012", "line": 13}]})
+    content = model_reader.read(reading, customer, kind={"type": "credit_report"}, owner={"status": "unconfirmed"},
+                                settings=_settings(batch_lines=10), provider=model)
+    assert len(model.sent) == 2 and model.sent[1].startswith("Lines 11 to 20 of one document.")
+    assert content["coverage"]["lines_sent"] == 20 and content["coverage"]["batches"] == 2
+    assert content["coverage"]["not_sent"][0]["from"] == 21 and content["coverage"]["not_sent"][0]["to"] == 30
+    assert [fact["value"] for fact in content["facts"]] == ["1012"]
+
+
+def test_a_failed_batch_fails_the_whole_reading(customer):
+    reading = _reading(corpus.CREDIT_EN)
+    model = Scripted({"CREDIT DATA REPORT": CREDIT_REPLY}, fail_on="Total outstanding debt")
+    with pytest.raises(model_reader.ReadFailed) as failure:
+        model_reader.read(reading, customer, kind={"type": "credit_report"}, owner={"status": "confirmed"},
+                          settings=_settings(batch_lines=8), provider=model)
+    assert "lines 10 to 16" in str(failure.value)
+    assert NATIONAL_ID not in str(failure.value)
+
+
+# ── The provider ──────────────────────────────────────────────────────────────
+
+class _Model(BaseHTTPRequestHandler):
+    requests_seen: list = []
+    reply: dict = {"facts": []}
+
+    def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        type(self).requests_seen.append({"body": body, "authorization": self.headers.get("Authorization")})
+        payload = json.dumps({"choices": [{"message": {"content": json.dumps(type(self).reply)}}],
+                              "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.fixture
+def model_server():
+    from services.external_call_gateway import reset_gateway
+
+    reset_gateway()
+    _Model.requests_seen, _Model.reply = [], {"facts": []}
+    server = HTTPServer(("127.0.0.1", 0), _Model)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
+    server.shutdown()
+    server.server_close()
+    reset_gateway()
+
+
+def test_the_reader_asks_the_runtime_for_the_schema_and_sends_no_key_it_was_not_given(model_server, customer):
+    _Model.reply = {"facts": CREDIT_REPLY[:3]}
+    settings = _settings(endpoint=model_server, max_tokens=1234)
+    reading = _reading(corpus.CREDIT_EN)
+    content = model_reader.read(reading, customer, kind={"type": "credit_report"}, owner={"status": "confirmed"},
+                                settings=settings, provider=model_reader.build_provider(settings, {"customer_id": CUSTOMER}))
+    assert [fact["value"] for fact in content["facts"]] == ["742", "864,300", "2"]
+
+    sent = _Model.requests_seen[0]
+    body = sent["body"]
+    assert sent["authorization"] is None
+    assert body["model"] == "test-model" and body["max_tokens"] == 1234 and body["temperature"] == 0.0
+    assert body["response_format"]["type"] == "json_schema"
+    assert body["response_format"]["json_schema"]["schema"] == model_reader.prompt().response_schema
+    assert body["messages"][0]["content"].startswith(model_reader.prompt().system_prompt)
+    lines = body["messages"][1]["content"]
+    assert "[3] Credit score: 742" in lines
+    assert NATIONAL_ID not in json.dumps(body) and "•" in lines
+
+
+def test_the_assessment_ai_request_is_unchanged(model_server):
+    provider = OpenAICompatibleProvider(endpoint=model_server, api_key="secret", model="m")
+    _Model.reply = {"facts": []}
+    provider.structured_completion("system", "user", {"type": "object"})
+    sent = _Model.requests_seen[0]
+    assert sent["authorization"] == "Bearer secret"
+    assert set(sent["body"]) == {"model", "messages", "temperature"}
+
+
+# ── What is stored ────────────────────────────────────────────────────────────
+
+def test_a_reading_is_stored_encrypted_and_sealed(vault, customer):
+    documents, upload, service, _model, _state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    status, body = _read(service, documents, customer, document_id)
+    assert status == 202 and body["state"] == "queued"
+
+    [(key, state, record)] = service.store.for_customer(CUSTOMER)
+    assert state == "ok" and key == body["reading_id"] and record["id"] == key
+    assert record["document_id"] == document_id and record["proposed"] == 4 and record["not_kept"] == 5
+    stored = json.dumps(record)
+    # What was read is not in the stored record in the clear.
+    assert "864,300" not in stored and "Credit score" not in stored and NATIONAL_ID not in stored
+    intact, content = model_reader_store.open_record(record)
+    assert intact and len(content["facts"]) == 4
+
+    row, view = _row(service, documents, customer, document_id)
+    assert row["state"] == "read" and row["by_current_model"] and not row["can_request"]
+    assert row["reading"]["record_sha256"] == record["record_sha256"]
+    assert view["summary"]["proposals"] == 4 and view["summary"]["readings_withheld"] == 0
+    assert NATIONAL_ID not in json.dumps(view)
+    # The customer sees the proposals and how many items were not kept, not the items the model made up.
+    own, _view = _row(service, documents, customer, document_id, staff=False)
+    assert len(own["reading"]["facts"]) == 4 and own["reading"]["dropped"] == [] and own["reading"]["dropped_count"] == 5
+
+
+def test_a_reading_is_written_once(vault, customer):
+    documents, upload, service, model, _state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    _read(service, documents, customer, document_id)
+    asked = len(model.sent)
+    status, body = _read(service, documents, customer, document_id)
+    assert status == 200 and body["state"] == "read" and len(model.sent) == asked
+
+    [(key, _state_, record)] = service.store.for_customer(CUSTOMER)
+    changed = dict(record, proposed=99)
+    assert service.store.add(changed) is False
+    assert service.store.get(key) == ("ok", record)
+
+
+def test_a_new_model_adds_a_reading_and_replaces_none(vault, customer):
+    documents, upload, service, _model, state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    _read(service, documents, customer, document_id)
+    first = service.store.for_customer(CUSTOMER)[0][2]
+
+    state["settings"] = _settings(model="newer-model")
+    row, _view = _row(service, documents, customer, document_id)
+    assert row["state"] == "read" and not row["by_current_model"] and row["can_request"]
+    assert row["reading"]["method"]["model"] == "test-model"
+
+    status, _body = _read(service, documents, customer, document_id)
+    assert status == 202
+    stored = service.store.for_customer(CUSTOMER)
+    assert len(stored) == 2 and first in [record for _key, _state, record in stored]
+    row, _view = _row(service, documents, customer, document_id)
+    assert row["by_current_model"] and row["reading"]["method"]["model"] == "newer-model" and row["other_readings"] == 1
+
+
+def _tamper(key, change):
+    with model_reader_store._MEMORY_LOCK:
+        customer_id, text, checksum = model_reader_store._MEMORY[key]
+        model_reader_store._MEMORY[key] = change(customer_id, text, checksum)
+
+
+@pytest.mark.parametrize("how", ["row", "seal", "content"])
+def test_a_reading_that_fails_a_check_is_withheld_and_not_replaced(vault, customer, how):
+    import hashlib
+
+    documents, upload, service, model, _state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    _read(service, documents, customer, document_id)
+    key = service.store.for_customer(CUSTOMER)[0][0]
+
+    def change(customer_id, text, checksum):
+        if how == "row":  # the stored bytes no longer match the row checksum
+            return customer_id, text.replace('"proposed": 4', '"proposed": 7'), checksum
+        record = json.loads(text)
+        if how == "seal":  # rewritten together with its row checksum: the record's own seal catches it
+            record["proposed"] = 7
+        else:  # the encrypted content replaced by another valid blob
+            from security.vault import encrypt_json
+            record["content"] = encrypt_json({"facts": [{"label": "Credit score", "value": "999"}]}).to_json()
+            body = {k: v for k, v in record.items() if k != "record_sha256"}
+            record["record_sha256"] = model_reader_store._sha256(body)
+        text = json.dumps(record, sort_keys=True, ensure_ascii=False, default=str)
+        return customer_id, text, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    _tamper(key, change)
+    before = model_reader_store._MEMORY[key]
+    row, view = _row(service, documents, customer, document_id)
+    assert row["state"] == "withheld" and row["reading"] is None and "not replaced" in row["state_reason"]
+    assert not row["can_request"] and view["summary"]["readings_withheld"] == 1 and view["summary"]["proposals"] == 0
+    assert "999" not in json.dumps(view)
+
+    asked = len(model.sent)
+    status, body = _read(service, documents, customer, document_id)
+    assert status == 409 and "withheld" in body["error"] and len(model.sent) == asked
+    assert model_reader_store._MEMORY[key] == before
+
+
+def test_nothing_is_stored_without_a_vault_key(vault, customer, monkeypatch):
+    from security import vault as security_vault
+
+    documents, upload, service, _model, _state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    monkeypatch.setattr(security_vault, "encrypt_json",
+                        lambda data: security_vault.VaultBlob(scheme="plain", ciphertext=json.dumps(data)))
+    _read(service, documents, customer, document_id)
+    assert service.store.for_customer(CUSTOMER) == []
+    row, _view = _row(service, documents, customer, document_id)
+    assert row["state"] == "failed" and "no vault key" in row["state_reason"] and row["can_request"]
+
+
+def test_a_failed_reading_stores_nothing_and_can_be_tried_again(vault, customer):
+    documents, upload, service, model, _state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    model.fail_on = "CREDIT DATA REPORT"
+    _read(service, documents, customer, document_id)
+    assert service.store.for_customer(CUSTOMER) == []
+    row, _view = _row(service, documents, customer, document_id)
+    assert row["state"] == "failed" and "Nothing was stored" in row["state_reason"] and row["can_request"]
+    assert service.progress(CUSTOMER) == [
+        {"document_id": document_id, "state": "failed", "reason": row["state_reason"]}]
+
+    model.fail_on = None
+    status, _body = _read(service, documents, customer, document_id)
+    assert status == 202 and service.progress(CUSTOMER) == []
+    row, _view = _row(service, documents, customer, document_id)
+    assert row["state"] == "read" and len(row["reading"]["facts"]) == 4
+
+
+def test_only_eligible_documents_are_sent(vault, customer):
+    documents, upload, service, model, _state = vault
+    medical = upload("discharge_summary.txt", corpus.MEDICAL_EN)
+    letter = upload("letter.txt", "Dear Daniel,\nThank you for your letter of 3 May.\nYours, Maya\n")
+    another = upload("their_credit.txt", corpus.CREDIT_EN.replace(NATIONAL_ID, OTHER_ID))
+    credit = upload("credit_report.txt", corpus.CREDIT_EN)
+    someone_else = upload("other_customer.txt", corpus.LEGAL_EN, customer_id="CUST-OTHER")
+
+    for document_id, why in ((medical, "medical"), (letter, "not a court paper"), (another, "held")):
+        status, body = _read(service, documents, customer, document_id)
+        assert status == 409 and why in body["error"]
+    status, body = _read(service, documents, customer, someone_else)
+    assert status == 404
+    status, body = _read(service, documents, customer, "DOC-NOT-THERE")
+    assert status == 404
+    assert model.sent == []
+
+    view = service.overview(CUSTOMER, customer, documents, staff=True)
+    rows = {row["document_id"]: row for row in view["documents"]}
+    assert set(rows) == {medical, letter, another, credit}
+    assert [rows[d]["eligible"] for d in (medical, letter, another, credit)] == [False, False, False, True]
+    assert rows[medical]["type"] == model_reader.MEDICAL and rows[another]["owner"]["status"] == "held"
+    assert rows[credit]["state"] == "not_read" and rows[credit]["can_request"]
+    assert view["summary"]["documents_the_model_may_read"] == 1
+    assert OTHER_ID not in json.dumps(view) and NATIONAL_ID not in json.dumps(view)
+    # Looking at the list sends nothing and stores nothing.
+    assert model.sent == [] and service.store.for_customer(CUSTOMER) == []
+
+
+def test_a_request_is_refused_while_the_reader_is_off(vault, customer):
+    documents, upload, service, model, state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    _read(service, documents, customer, document_id)
+    state["settings"] = model_reader.ReaderConfig(reason="no model address is set")
+    status, body = service.request_read(CUSTOMER, customer, documents, document_id)
+    assert status == 409 and "off" in body["error"]
+    # A reading stored while it was on is still shown.
+    row, view = _row(service, documents, customer, document_id)
+    assert view["reader"]["enabled"] is False and row["state"] == "read" and not row["can_request"]
+
+
+def test_a_request_that_cannot_be_recorded_sends_nothing(vault, customer):
+    documents, upload, service, model, _state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+
+    def refuse(_candidate, _settings_):
+        raise RuntimeError("audit store is down")
+
+    with pytest.raises(RuntimeError):
+        service.request_read(CUSTOMER, customer, documents, document_id, before_queue=refuse)
+    assert service.wait_idle(5) and model.sent == [] and service.progress(CUSTOMER) == []
+
+
+@pytest.fixture
+def artifact_sessions(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from database.models import AgentArtifact, Base
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'readings.db'}")
+    Base.metadata.create_all(engine, tables=[AgentArtifact.__table__])
+    yield sessionmaker(bind=engine)
+    engine.dispose()
+
+
+def test_the_database_store_keeps_withholds_and_never_replaces(vault, customer, artifact_sessions, monkeypatch):
+    from database.models import AgentArtifact
+    from database.repositories.agent_artifact_repository import AgentArtifactRepository
+
+    class Manager:
+        """What ``DatabaseManager()`` gives the store: a session that commits on leaving."""
+
+        def __enter__(self):
+            self.session = artifact_sessions()
+            self.agent_artifacts = AgentArtifactRepository(self.session)
+            return self
+
+        def __exit__(self, failed, *_rest):
+            self.session.rollback() if failed else self.session.commit()
+            self.session.close()
+
+    monkeypatch.setattr(model_reader_store, "_db_mode", lambda: True)
+    monkeypatch.setattr(model_reader_store, "_db", Manager)
+    documents, upload, service, model, _state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    status, body = _read(service, documents, customer, document_id)
+    assert status == 202 and model_reader_store._MEMORY == {}
+
+    session = artifact_sessions()
+    row = session.get(AgentArtifact, body["reading_id"])
+    assert (row.agent_id, row.kind, row.subject_type, row.subject_id) == (
+        model_reader.AGENT_ID, model_reader_store.ARTIFACT_KIND, "customer", CUSTOMER)
+    assert "864,300" not in row.payload_json and NATIONAL_ID not in row.payload_json
+    # A second service, as after a restart, reads the same stored reading.
+    restarted = model_reader_store.ModelReaderService(provider_factory=lambda s, c: model, settings=_settings)
+    shown, _view = _row(restarted, documents, customer, document_id)
+    assert shown["state"] == "read" and len(shown["reading"]["facts"]) == 4
+    assert restarted.request_read(CUSTOMER, customer, documents, document_id)[0] == 200
+
+    row.payload_json = row.payload_json.replace('"proposed": 4', '"proposed": 7')
+    session.commit()
+    changed, asked = row.payload_json, len(model.sent)
+    shown, view = _row(restarted, documents, customer, document_id)
+    assert shown["state"] == "withheld" and shown["reading"] is None and view["summary"]["readings_withheld"] == 1
+    status, body = _read(restarted, documents, customer, document_id)
+    assert status == 409 and len(model.sent) == asked
+    session.expire_all()
+    assert session.get(AgentArtifact, row.id).payload_json == changed
+    session.close()
+
+
+def test_the_repository_inserts_once_and_reports_a_changed_row(artifact_sessions):
+    from database.models import AgentArtifact
+    from database.repositories.agent_artifact_repository import AgentArtifactRepository
+
+    session = artifact_sessions()
+    repository = AgentArtifactRepository(session)
+    record = model_reader_store.seal(CUSTOMER, "DOC-1", "a" * 64, model_reader.method(_settings()),
+                                     {"facts": [{"label": "Score", "value": "742"}], "dropped": []}, "2026-12-11T00:00:00+00:00")
+    arguments = {"agent_id": model_reader.AGENT_ID, "kind": model_reader_store.ARTIFACT_KIND, "payload": record,
+                 "subject_type": "customer", "subject_id": CUSTOMER}
+    assert repository.insert_new(record["id"], **arguments) is True
+    session.commit()
+    assert repository.insert_new(record["id"], **dict(arguments, payload=dict(record, proposed=9))) is False
+    session.commit()
+    assert repository.load_checked(record["id"]) == ("ok", record)
+    assert repository.checked_for_subject(model_reader.AGENT_ID, model_reader_store.ARTIFACT_KIND, "customer", CUSTOMER) == [
+        (record["id"], "ok", record)]
+
+    # A row changed behind the repository is reported as a mismatch, is not served, and stays as it is.
+    row = session.get(AgentArtifact, record["id"])
+    row.payload_json = row.payload_json.replace("742", "999") if "742" in row.payload_json else row.payload_json + " "
+    session.commit()
+    changed = session.get(AgentArtifact, record["id"]).payload_json
+    assert repository.load_checked(record["id"]) == ("mismatch", None)
+    assert repository.checked_for_subject(model_reader.AGENT_ID, model_reader_store.ARTIFACT_KIND, "customer", CUSTOMER) == [
+        (record["id"], "mismatch", None)]
+    assert repository.insert_new(record["id"], **arguments) is False
+    session.commit()
+    assert session.get(AgentArtifact, record["id"]).payload_json == changed
+    session.close()
+
+
+# ── The API ───────────────────────────────────────────────────────────────────
+
+def _keep_sessions() -> None:
+    marked = getattr(portal, "_TEST_PORTS_INITIALIZED", None)
+    if isinstance(marked, set):
+        marked.add(int(os.environ.get("TEST_PORT", "8000")))
+
+
+def _session(role: str, username: str, customer_id=None) -> dict:
+    token = f"phins_vmr-{role}-{customer_id or 'staff'}"
+    portal.SESSIONS[token] = portal._stamp_session_payload(
+        {"username": username, "role": role, "customer_id": customer_id, "expires": "2099-01-01T00:00:00"})
+    if role == "customer":
+        portal.USERS[username] = {**portal.hash_password("does-not-matter"), "role": "customer",
+                                  "name": "Daniel Levi", "customer_id": customer_id}
+    _keep_sessions()
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """A portal customer with a credit report and a discharge summary, and a scripted model behind the service."""
+    customer_id = "CUST-VMR-API"
+    portal.CUSTOMERS[customer_id] = {"id": customer_id, "name": "Daniel Levi", "dob": "1968-03-14",
+                                     "email": "vmr.api@example.com"}
+    identity.set_identity(portal.CUSTOMERS, customer_id, NATIONAL_ID, "IL", source="admin", actor="test")
+    headers = _session("customer", "vmr.api@example.com", customer_id)
+    ids = {}
+    for name, text in (("credit_report.txt", corpus.CREDIT_EN), ("discharge_summary.txt", corpus.MEDICAL_EN)):
+        response = requests.post(f"{BASE_URL}/api/assessment-center/upload", headers=headers, json={
+            "file_name": name, "mime_type": "text/plain", "category": "general", "customer_id": customer_id,
+            "file_data_b64": base64.b64encode(text.encode("utf-8")).decode("ascii")})
+        assert response.status_code == 201, response.text
+        ids[name] = response.json()["document_id"]
+
+    model = Scripted({"CREDIT DATA REPORT": CREDIT_REPLY})
+    service = model_reader_store.ModelReaderService(
+        provider_factory=lambda settings, context: model, settings=lambda: _settings())
+    monkeypatch.setattr(model_reader_store, "_SERVICE", service)
+    return customer_id, headers, ids, service, model
+
+
+def _api(customer: str, tail: str = "") -> str:
+    return f"{BASE_URL}/api/vault/customer/{customer}/model-reader{tail}"
+
+
+def test_api_staff_send_a_document_and_the_customer_reads_the_proposals(served):
+    customer_id, headers, ids, service, _model = served
+    admin = _session("admin", "admin")
+
+    listed = requests.get(_api(customer_id), headers=admin)
+    assert listed.status_code == 200, listed.text
+    rows = {row["file_name"]: row for row in listed.json()["documents"]}
+    assert rows["credit_report.txt"]["eligible"] and rows["credit_report.txt"]["can_request"]
+    assert not rows["discharge_summary.txt"]["eligible"]
+    assert listed.json()["reader"] == {"enabled": True, "model": "test-model", "where": "this machine", "reason": ""}
+
+    sent = requests.post(_api(customer_id, "/read"), headers=admin, json={"document_id": ids["credit_report.txt"]})
+    assert sent.status_code == 202 and sent.json()["state"] == "queued", sent.text
+    assert service.wait_idle(20)
+    status = requests.get(_api(customer_id, "/status"), headers=admin)
+    assert status.status_code == 200 and status.json() == {"customer_id": customer_id, "documents": []}
+
+    own = requests.get(_api("me"), headers=headers)
+    assert own.status_code == 200, own.text
+    body = own.json()
+    assert body["reader"] == {"enabled": True, "model": "test-model"}
+    row = next(row for row in body["documents"] if row["file_name"] == "credit_report.txt")
+    assert row["state"] == "read" and not row["can_request"]
+    assert {fact["value"] for fact in row["reading"]["facts"]} == {"742", "864,300", "2", "No bankruptcies"}
+    assert all(fact["status"] == "proposed" for fact in row["reading"]["facts"])
+    assert NATIONAL_ID not in own.text and NATIONAL_ID not in listed.text
+
+    again = requests.post(_api(customer_id, "/read"), headers=admin, json={"document_id": ids["credit_report.txt"]})
+    assert again.status_code == 200 and again.json()["state"] == "read"
+    medical = requests.post(_api(customer_id, "/read"), headers=admin, json={"document_id": ids["discharge_summary.txt"]})
+    assert medical.status_code == 409 and "medical" in medical.json()["error"]
+
+
+def test_api_a_customer_cannot_start_a_reading_or_read_another_customers(served):
+    customer_id, headers, ids, service, model = served
+    refused = requests.post(_api(customer_id, "/read"), headers=headers, json={"document_id": ids["credit_report.txt"]})
+    assert refused.status_code == 403 and "error" in refused.json()
+    assert requests.post(_api("me", "/read"), headers=headers, json={"document_id": ids["credit_report.txt"]}).status_code == 403
+    assert service.wait_idle(5) and model.sent == []
+
+    portal.CUSTOMERS["CUST-VMR-OTHER"] = {"id": "CUST-VMR-OTHER", "name": "Maya Levi"}
+    assert requests.get(_api("CUST-VMR-OTHER"), headers=headers).status_code == 403
+    assert requests.get(_api("CUST-VMR-OTHER", "/status"), headers=headers).status_code == 403
+    assert requests.get(_api(customer_id)).status_code == 401
+    assert requests.post(_api(customer_id, "/read"), json={"document_id": "x"}).status_code == 401
+
+
+def test_api_roles_and_bad_requests(served):
+    customer_id, _headers, ids, _service, _model = served
+    for role in ("actuary", "accountant", "analyst", "agent", "supplier"):
+        session = {"role": role, "username": role}
+        assert api_customer_vault.dispatch_get(f"/api/vault/customer/{customer_id}/model-reader", session, {})[0] == 403
+        assert api_customer_vault.dispatch_post(
+            f"/api/vault/customer/{customer_id}/model-reader/read", session, {"document_id": "x"})[0] == 403
+    admin = {"role": "admin", "username": "admin"}
+    path = f"/api/vault/customer/{customer_id}/model-reader/read"
+    assert api_customer_vault.dispatch_post(path, admin, {}) == (400, {"error": "document_id required"})
+    assert api_customer_vault.dispatch_post(path, admin, {"document_id": "DOC-NOT-THERE"})[0] == 404
+    assert api_customer_vault.dispatch_post(
+        "/api/vault/customer/CUST-NOBODY/model-reader/read", admin, {"document_id": "x"})[0] == 404
+    assert api_customer_vault.dispatch_post("/api/vault/customer/x/reports/medical", admin, {})[0] == 404
+    for role in sorted(api_customer_vault.MEDICAL_STAFF_ROLES):
+        status, body = api_customer_vault.dispatch_get(
+            f"/api/vault/customer/{customer_id}/model-reader", {"role": role, "username": role}, {})
+        assert status == 200 and body["reader"]["where"] == "this machine"
+
+
+def test_api_staff_reads_and_requests_are_on_the_audit_trail(served, monkeypatch):
+    customer_id, _headers, ids, service, model = served
+    rows = []
+
+    class Recording:
+        def log(self, **row):
+            rows.append(row)
+
+    monkeypatch.setattr(portal, "audit", Recording())
+    admin = {"role": "claims", "username": "claims.desk"}
+    path = f"/api/vault/customer/{customer_id}/model-reader"
+    assert api_customer_vault.dispatch_get(path, admin, {})[0] == 200
+    assert api_customer_vault.dispatch_post(path + "/read", admin, {"document_id": ids["credit_report.txt"]})[0] == 202
+    assert service.wait_idle(20)
+    assert [row["action"] for row in rows] == [
+        "vault.model_reader.read", "vault.model_reader.requested", "vault.model_reader.stored"]
+    requested = rows[1]
+    assert requested["actor"] == "claims.desk" and requested["entity_id"] == customer_id
+    assert requested["details"]["document_id"] == ids["credit_report.txt"]
+    assert requested["details"]["model"] == "test-model" and requested["details"]["where"] == "this machine"
+    assert NATIONAL_ID not in json.dumps(rows) and "864" not in json.dumps(rows)
+
+
+def test_api_nothing_is_served_or_sent_when_the_audit_row_is_refused(served, monkeypatch):
+    customer_id, headers, ids, service, model = served
+
+    class Refusing:
+        def log(self, **_row):
+            raise RuntimeError("audit store is down")
+
+    monkeypatch.setattr(portal, "audit", Refusing())
+    admin = {"role": "admin", "username": "admin"}
+    path = f"/api/vault/customer/{customer_id}/model-reader"
+    status, body = api_customer_vault.dispatch_get(path, admin, {})
+    assert status == 503 and "documents" not in body
+    status, body = api_customer_vault.dispatch_post(path + "/read", admin, {"document_id": ids["credit_report.txt"]})
+    assert status == 503 and "error" in body
+    assert service.wait_idle(5) and model.sent == [] and service.progress(customer_id) == []
+    # The customer's own read needs no staff access record.
+    own = {"role": "customer", "username": "vmr.api@example.com", "customer_id": customer_id}
+    assert api_customer_vault.dispatch_get(path, own, {})[0] == 200
+
+
+# ── The page ──────────────────────────────────────────────────────────────────
+
+def test_the_page_shows_the_readings_as_proposals():
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    assert "mislaka" not in html.lower()
+    assert 'id="tab-model"' in html and 'id="panel-model" hidden' in html
+    assert "/model-reader'" in html and "/model-reader/read'" in html and "/model-reader/status'" in html
+    assert '<span class="vault-chip review">Proposal</span>' in html
+    assert "Every item is a proposal until staff or a second" in html
+    # Only staff are given the button, and the page does not send a document on its own.
+    assert "if (button && isStaff()) requestRead(" in html
+    assert len(re.findall(r"requestRead\(", html)) == 2
+    served = requests.get(f"{BASE_URL}/vault-report.html")
+    assert served.status_code == 200 and 'id="tab-model"' in served.text
