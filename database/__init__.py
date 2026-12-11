@@ -54,7 +54,10 @@ def reset_connection():
     Thread-safe using global lock.
     """
     global _engine, _session_factory
-    
+
+    from database.ambient import note_connection_reset
+    note_connection_reset()
+
     with _connection_lock:
         logger.warning("Resetting database connection...")
         
@@ -181,6 +184,13 @@ def get_db_session(max_retries: int = 3, retry_delay: float = 0.5) -> Session:
     Raises:
         Exception: If connection fails after all retries
     """
+    # Inside a money unit of work every caller on this thread shares the
+    # unit's session, so its writes commit or roll back with the unit.
+    from database.ambient import ambient_session
+    unit_session = ambient_session()
+    if unit_session is not None:
+        return unit_session
+
     last_error = None
     
     for attempt in range(max_retries):
@@ -188,9 +198,10 @@ def get_db_session(max_retries: int = 3, retry_delay: float = 0.5) -> Session:
             session_factory = get_session_factory()
             session = session_factory()
             
-            # Test the session with a simple query to ensure connection is valid
-            from sqlalchemy import text
-            session.execute(text("SELECT 1"))
+            # Checking a connection out is the liveness test: the pool pings it
+            # (pool_pre_ping) and a dead database raises here, inside the retry
+            # loop. A second "SELECT 1" on top doubled every read's round trips.
+            session.connection()
             
             return session
             

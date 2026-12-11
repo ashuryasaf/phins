@@ -290,11 +290,18 @@ def _assess_units(root: Path) -> List[UnitEvidence]:
         _exists(root, 'services/mga/trust.py')
         and _exists(root, 'services/mga/cession.py')
     )
-    # Trust/cession remain process-memory until first-class tables land;
-    # file presence alone is partial (assessment #807).
+    # File presence alone is partial (assessment #807). Landed needs the
+    # first-class trust tables the plan names. Sealed rows in the generic
+    # agent_artifacts table (services/mga/book_store.py) keep the records
+    # across a restart and are reported in the note; they do not move the
+    # status.
     u10_durable = u10_core and (
         _exists(root, 'database/repositories/trust_ledger_repository.py')
         or _grep_file(root / 'services' / 'mga' / 'trust.py', '_restore_')
+    )
+    u10_sealed_rows = u10_core and (
+        _grep_file(root / 'services' / 'mga' / 'trust.py', 'SealedBook(')
+        and _grep_file(root / 'services' / 'mga' / 'cession.py', 'SealedBook(')
     )
     units.append(UnitEvidence(
         unit_id='U10',
@@ -308,7 +315,12 @@ def _assess_units(root: Path) -> List[UnitEvidence]:
         notes=(
             'trust deficit fail-closed; cession ≠ _EXPENSE_WEIGHTS'
             if u10_durable else
-            'modules present; durable trust/cession restore not landed'
+            (
+                'trust and cession records kept as sealed rows across a restart; '
+                'first-class trust tables not landed'
+                if u10_sealed_rows else
+                'modules present; durable trust/cession restore not landed'
+            )
         ),
     ))
     u11_files = [

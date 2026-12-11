@@ -10,6 +10,9 @@ on:
     branches: [main]
     paths:
       - 'web_portal/server.py'
+      - 'web_portal/api_mga.py'
+      - 'web_portal/api_finance.py'
+      - 'web_portal/api_fiduciary.py'
       - 'services/**'
       - 'database/**'
       - 'billing_engine.py'
@@ -21,12 +24,20 @@ on:
       - 'tests/test_wallet_withdrawal.py'
       - 'tests/test_accounting_engine.py'
       - 'tests/test_premium_flow_reconciliation.py'
+      - 'tests/test_mga_books_durable.py'
+      - 'tests/test_money_unit_of_work.py'
+      - 'tests/test_money_api_uow.py'
+      - 'tests/test_fiduciary_unit_books.py'
+      - 'tests/test_payout_units.py'
       - 'conftest.py'
       - 'requirements.txt'
       - '.github/workflows/db_financial_ci.yml'
   pull_request:
     paths:
       - 'web_portal/server.py'
+      - 'web_portal/api_mga.py'
+      - 'web_portal/api_finance.py'
+      - 'web_portal/api_fiduciary.py'
       - 'services/**'
       - 'database/**'
       - 'billing_engine.py'
@@ -38,6 +49,11 @@ on:
       - 'tests/test_wallet_withdrawal.py'
       - 'tests/test_accounting_engine.py'
       - 'tests/test_premium_flow_reconciliation.py'
+      - 'tests/test_mga_books_durable.py'
+      - 'tests/test_money_unit_of_work.py'
+      - 'tests/test_money_api_uow.py'
+      - 'tests/test_fiduciary_unit_books.py'
+      - 'tests/test_payout_units.py'
       - 'conftest.py'
       - 'requirements.txt'
       - '.github/workflows/db_financial_ci.yml'
@@ -104,4 +120,9 @@ jobs:
             tests/test_wallet_withdrawal.py \
             tests/test_accounting_engine.py \
             tests/test_premium_flow_reconciliation.py \
+            tests/test_mga_books_durable.py \
+            tests/test_money_unit_of_work.py \
+            tests/test_money_api_uow.py \
+            tests/test_fiduciary_unit_books.py \
+            tests/test_payout_units.py \
             -q --tb=line

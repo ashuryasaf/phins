@@ -1,9 +1,9 @@
 """Static HTML dashboards must revalidate on every navigation.
 
-They are served without ETag/Last-Modified, so without an explicit
-Cache-Control browsers apply heuristic caching and can keep showing the
-pre-deploy page (seen on admin.html after a release). Non-HTML assets keep
-their existing policy.
+Without an explicit Cache-Control browsers apply heuristic caching and can
+keep showing the pre-deploy page (seen on admin.html after a release). The
+ETag a public page carries (tests/test_static_delivery.py) only makes that
+revalidation cheap. Pictures keep a policy of their own.
 """
 
 import os

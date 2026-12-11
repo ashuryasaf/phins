@@ -223,6 +223,14 @@ def pytest_runtest_setup(item):  # type: ignore[no-redef]
         except Exception:
             pass
 
+    # With the database on, the sealed fiduciary rows go with the books just
+    # cleared: a money unit reads a record from its row when memory has none.
+    try:
+        from services.fiduciary.store import clear_fiduciary_tables_for_tests
+        clear_fiduciary_tables_for_tests()
+    except Exception:
+        pass
+
     # Reset business-inquiry hydrate TTL so each test starts with a cold cache.
     try:
         portal._BUSINESS_INQUIRY_LAST_HYDRATE = 0.0

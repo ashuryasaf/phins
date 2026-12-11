@@ -244,10 +244,20 @@ def dispatch_post(path: str, session: Optional[Dict[str, Any]], body: Dict[str, 
                     )
                 except MoneyGateError as gate_exc:
                     return 409, http_refuse(gate_exc)
-                view = withdrawals.release(
-                    withdrawal_id, actor=_actor(session), role=_role(session),
-                    reference=str(body.get("reference") or ""),
-                )
+                try:
+                    view = withdrawals.release(
+                        withdrawal_id, actor=_actor(session), role=_role(session),
+                        reference=str(body.get("reference") or ""),
+                    )
+                except WithdrawalError:
+                    raise
+                except Exception as exc:
+                    from services.erp.unit_of_work import money_unit_refusal
+                    refusal = money_unit_refusal(exc)
+                    if refusal is None:
+                        raise
+                    # Nothing was stored: the request is still held.
+                    return 503, {**refusal, "operation": "wallet_withdrawal.release"}
                 _audit("wallet_withdrawal.released", session, withdrawal_id, {"amount": view.get("amount")})
             elif action == "decline":
                 denied = _staff(session, PAYOUT_ROLES)

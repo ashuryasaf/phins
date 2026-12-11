@@ -1191,6 +1191,21 @@ _WATCH_FLAGS = frozenset({
 _PLATFORM_IDS = frozenset({"PHINS-CORPORATE", "PHINS", "SYSTEM"})
 
 
+def _records_for(store: Any, keys: Iterable[Any]) -> Dict[Any, Any]:
+    """The records for ``keys``: one batch when the store offers it.
+
+    The database-backed store answers ``get_many`` in a single read; a plain
+    mapping is read key by key, as before.
+    """
+    wanted = list(keys)
+    batch = getattr(store, "get_many", None)
+    if callable(batch):
+        return batch(wanted)
+    if not hasattr(store, "get"):
+        return {}
+    return {key: store.get(key) for key in wanted}
+
+
 def _ids_from(rows: Iterable[Any], *keys: str) -> List[str]:
     found: List[str] = []
     seen = set()
@@ -1321,8 +1336,9 @@ def monitoring_report(
         balance_sheet=balance_sheet,
     )
     attention = 0
+    customer_records = _records_for(customers, ordered)
     for customer_id in ordered:
-        record = customers.get(customer_id) if hasattr(customers, "get") else None
+        record = customer_records.get(customer_id)
         name = ""
         if isinstance(record, Mapping):
             name = str(record.get("name") or record.get("full_name") or "")

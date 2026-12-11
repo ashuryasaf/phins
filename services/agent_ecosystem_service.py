@@ -1225,10 +1225,11 @@ def recompute_commissions(policies: Dict[str, Any],
             before = len(COMMISSIONS)
             accrue_for_policy(policy)
             created += max(0, len(COMMISSIONS) - before)
-        for bill in list((bills or {}).values()):
-            if not isinstance(bill, dict):
-                continue
-            policy = policies.get(bill.get("policy_id"))
+        bill_rows = [b for b in list((bills or {}).values()) if isinstance(b, dict)]
+        from database.data_access import fetch_many
+        bill_policies = fetch_many(policies, [b.get("policy_id") for b in bill_rows])
+        for bill in bill_rows:
+            policy = bill_policies.get(bill.get("policy_id"))
             if not isinstance(policy, dict):
                 continue
             before = len(COMMISSIONS)
@@ -1622,6 +1623,10 @@ def _verify_payout_set(pay: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+class _SettleRefused(Exception):
+    """A settle that stops inside its transaction, so the transaction is not stored."""
+
+
 def settle_payout(payout_id: str, *, settled_by: str = "admin",
                    external_payout_reference: Optional[str] = None,
                    platform_ledger: Any = None) -> Tuple[bool, Any]:
@@ -1632,7 +1637,10 @@ def settle_payout(payout_id: str, *, settled_by: str = "admin",
     chain) and the platform-ledger anchor is written *before* any status moves;
     if no platform ledger is available, or the anchor write raises, nothing
     changes — a payout is never marked settled without its anchor. Idempotent: settling an
-    already-settled run returns it unchanged (``already_settled``). Like
+    already-settled run returns it unchanged (``already_settled``). With the
+    database on, the anchor, the run and its commission rows are one
+    transaction; when it is not stored the run is still ``calculated``, no
+    anchor is left, and ``UnitOfWorkError`` is raised. Like
     ``supplier_settlement_service.execute_settlement_run`` this records the
     external payout reference; it never calls a payment rail itself.
     """
@@ -1653,56 +1661,74 @@ def settle_payout(payout_id: str, *, settled_by: str = "admin",
         ledger = platform_ledger if platform_ledger is not None else _platform_ledger_fallback()
         if ledger is None:
             return False, "Platform event ledger unavailable; settlement refused (nothing changed)"
-        # Deterministic entry id: append_event is idempotent on it, so a
-        # retried settlement re-uses the same anchor instead of a duplicate.
-        anchored = ledger.append_event(
-            event_type="agent.payout.settled",
-            entity_type="agent_payout",
-            entity_id=pay["id"],
-            actor=settled_by,
-            amount=float(pay.get("gross_amount") or 0.0),
-            currency=pay.get("currency") or "USD",
-            payload={**_payout_ledger_payload(pay),
-                     "external_payout_reference": external_payout_reference,
-                     "settled_by": settled_by},
-            entry_id=f"AGPAY-{pay['id']}",
-        )
-        anchor_id = anchored.get("id")
-        anchor_hash = anchored.get("entry_hash")
-        if not anchor_id or not anchor_hash:
-            return False, "Platform event ledger did not return an anchor; settlement refused (nothing changed)"
 
-        pay["status"] = "settled"
-        pay["settled_by"] = settled_by
-        pay["settled_at"] = now
-        pay["external_payout_reference"] = external_payout_reference
-        pay["platform_ledger_entry_id"] = anchor_id
-        pay["platform_entry_hash"] = anchor_hash
-        pay["updated_at"] = now
-        entry = _ledger_append("agent.payout.settled", pay["agent_id"], pay["gross_amount"],
+        comms = [COMMISSIONS[cid] for cid in pay["commission_ids"]]
+        before_pay = dict(pay)
+        before_comms = [dict(comm) for comm in comms]
+        before_ledger = len(COMMISSION_LEDGER)
+
+        def put_back() -> None:
+            pay.clear()
+            pay.update(before_pay)
+            for comm, before in zip(comms, before_comms):
+                comm.clear()
+                comm.update(before)
+            del COMMISSION_LEDGER[before_ledger:]
+
+        from services.erp.unit_of_work import money_uow
+        # With the database on, the anchor, the run and its commission rows
+        # are one transaction: a settle that is not stored leaves no anchor.
+        try:
+            with money_uow(label="agent_commission.settle"):
+                # Deterministic entry id: append_event is idempotent on it, so a
+                # retried settlement re-uses the same anchor instead of a duplicate.
+                anchored = ledger.append_event(
+                    event_type="agent.payout.settled",
+                    entity_type="agent_payout",
+                    entity_id=pay["id"],
+                    actor=settled_by,
+                    amount=float(pay.get("gross_amount") or 0.0),
+                    currency=pay.get("currency") or "USD",
+                    payload={**_payout_ledger_payload(pay),
+                             "external_payout_reference": external_payout_reference,
+                             "settled_by": settled_by},
+                    entry_id=f"AGPAY-{pay['id']}",
+                )
+                anchor_id = anchored.get("id")
+                anchor_hash = anchored.get("entry_hash")
+                if not anchor_id or not anchor_hash:
+                    raise _SettleRefused(
+                        "Platform event ledger did not return an anchor; settlement refused (nothing changed)")
+
+                pay["status"] = "settled"
+                pay["settled_by"] = settled_by
+                pay["settled_at"] = now
+                pay["external_payout_reference"] = external_payout_reference
+                pay["platform_ledger_entry_id"] = anchor_id
+                pay["platform_entry_hash"] = anchor_hash
+                pay["updated_at"] = now
+                _ledger_append("agent.payout.settled", pay["agent_id"], pay["gross_amount"],
                                {**_payout_ledger_payload(pay),
                                 "external_payout_reference": external_payout_reference,
                                 "platform_ledger_entry_id": anchor_id},
                                mirror=False)
-        comms = [COMMISSIONS[cid] for cid in pay["commission_ids"]]
-        for comm in comms:
-            comm["status"] = "paid"
-            comm["paid_at"] = now
-            comm["updated_at"] = now
-        # Run and commissions move to settled/paid in one durable write: a
-        # partial write would strand ``paid`` rows under a run no later settle
-        # can pick up. The anchor is idempotent on its entry id, so a retry
-        # re-uses it rather than double-anchoring.
-        if not _persist_records([("payout", pay)] + [("commission", c) for c in comms]):
-            for comm in comms:
-                comm["status"] = "payable"
-                comm["paid_at"] = None
-            pay.update({"status": "calculated", "settled_by": None, "settled_at": None,
-                        "external_payout_reference": None, "platform_ledger_entry_id": None,
-                        "platform_entry_hash": None})
-            if COMMISSION_LEDGER and COMMISSION_LEDGER[-1]["id"] == entry["id"]:
-                COMMISSION_LEDGER.pop()
-            return False, "Payout settlement could not be persisted; nothing was changed"
+                for comm in comms:
+                    comm["status"] = "paid"
+                    comm["paid_at"] = now
+                    comm["updated_at"] = now
+                # Run and commissions move to settled/paid in one durable write: a
+                # partial write would strand ``paid`` rows under a run no later settle
+                # can pick up.
+                if not _persist_records([("payout", pay)] + [("commission", c) for c in comms]):
+                    raise _SettleRefused("Payout settlement could not be persisted; nothing was changed")
+        except _SettleRefused as refused:
+            put_back()
+            return False, str(refused)
+        except BaseException:
+            # The anchor could not be written or the transaction was not
+            # stored. Memory goes back to the calculated run either way.
+            put_back()
+            raise
         return True, dict(pay)
 
 

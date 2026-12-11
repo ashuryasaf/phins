@@ -14,6 +14,7 @@ from typing import Dict, Any, Optional, List
 from datetime import datetime
 from sqlalchemy.exc import OperationalError, DatabaseError, DisconnectionError
 import logging
+import threading
 import time
 
 from database.manager import DatabaseManager
@@ -46,7 +47,9 @@ DATABASE_DICT_CACHE_TTL_SECONDS: float = _resolve_cache_ttl_seconds()
 # Write listeners: ``fn(repository_name, operation)`` runs after every
 # successful DatabaseDict write ('set' | 'delete' | 'clear'). Used by derived
 # read models (BI dashboards) to learn that their inputs may have changed
-# without polling. A listener that raises never breaks the write.
+# without polling. A listener that raises never breaks the write. A write made
+# inside a money unit of work is announced when the unit commits, and not at
+# all when it does not.
 _WRITE_LISTENERS: List[Any] = []
 
 
@@ -681,6 +684,13 @@ class DatabaseDict:
         # filed on Process A visible to an admin GET on Process B without
         # having to wait for an unrelated write to invalidate the cache.
         self._cache_loaded_at: float = 0.0
+        # Moved by every invalidation. A refresh that was reading the rows
+        # while one landed does not put what it read in the cache.
+        self._cache_epoch: int = 0
+        # Held for the few assignments of an invalidation and of a refresh
+        # storing its rows, never across a database call, so that one cannot
+        # land between the other's check and its stores.
+        self._cache_guard = threading.Lock()
         # Bumped whenever the content this dict exposes may differ from what
         # a reader last saw: on every local write and on every refresh that
         # loaded different rows (another process wrote). Readers that cache
@@ -697,12 +707,13 @@ class DatabaseDict:
         ``DATABASE_DICT_CACHE_TTL_SECONDS`` — the same window ``values()``
         honours.
         """
-        if not self._is_cache_fresh():
+        if self._unit() is None and not self._is_cache_fresh():
             self._refresh_cache()
         return self._content_version
 
     def _bump_content_version(self) -> None:
-        self._content_version += 1
+        with self._cache_guard:
+            self._content_version += 1
 
     def _is_cache_fresh(self) -> bool:
         """Return True if the cache is both marked valid and within the TTL."""
@@ -716,8 +727,87 @@ class DatabaseDict:
 
     def invalidate_cache(self) -> None:
         """Public hook to force the next bulk read to refresh from the DB."""
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
+        with self._cache_guard:
+            self._cache_epoch += 1
+            self._cache_valid = False
+            self._cache_loaded_at = 0.0
+
+    @staticmethod
+    def _unit():
+        """The money unit of work open on this thread, or ``None``."""
+        from database.ambient import ambient_unit
+        return ambient_unit()
+
+    def _after_write(self, operation: str) -> None:
+        self.invalidate_cache()
+        self._bump_content_version()
+        unit = self._unit()
+        if unit is None:
+            _notify_write(self.repository_name, operation)
+            return
+        # The row is stored only when the unit commits. Until then another
+        # thread reads the rows as they were and may cache them, so the cache
+        # is dropped again when the unit ends, whichever way it ends.
+        unit.scratch.pop(('database_dict', id(self)), None)
+        operations = unit.scratch.get(('database_dict_writes', id(self)))
+        if operations is not None:
+            if operation not in operations:
+                operations.append(operation)
+            return
+        operations = unit.scratch[('database_dict_writes', id(self))] = [operation]
+
+        def ended() -> None:
+            self.invalidate_cache()
+            self._bump_content_version()
+
+        def stored() -> None:
+            ended()
+            for done in operations:
+                _notify_write(self.repository_name, done)
+
+        unit.on_rollback(ended)
+        unit.after_commit(stored)
+
+    def _refuse_cache_in_unit(self, operation: str) -> None:
+        """Inside a unit a read that failed is not answered from the cache.
+
+        Called while the read's error is being handled. The shared cache
+        holds stored rows only, never what the unit has written, so it could
+        show a row the unit deleted or miss one it created. The unit is
+        marked so that it does not commit, and the error is raised again.
+        """
+        if self._unit() is None:
+            return
+        from database.ambient import note_read_failure
+        note_read_failure(f'{self.repository_name} {operation} failed')
+        raise
+
+    def _load_rows(self) -> Dict[str, Dict[str, Any]]:
+        with DatabaseManager() as db:
+            repo = self._get_repository(db)
+            return {self._key_for_item(item): item.to_dict() for item in repo.get_all()}
+
+    def _bulk(self) -> Dict[str, Dict[str, Any]]:
+        """Every row, for ``keys()`` / ``values()`` / ``items()`` / iteration.
+
+        Inside a money unit of work the rows are read in the unit's own
+        transaction, so they include what the unit has written, and they are
+        kept with the unit: the shared cache holds stored rows only. A read
+        that fails there raises, because the shared cache may be older than
+        what the unit has already read.
+        """
+        unit = self._unit()
+        if unit is None:
+            if not self._is_cache_fresh():
+                return self._refresh_cache()
+            return self._cache
+        held = unit.scratch.get(('database_dict', id(self)))
+        ttl = DATABASE_DICT_CACHE_TTL_SECONDS
+        if held is not None and ttl > 0 and (time.monotonic() - held[1]) < ttl:
+            return held[0]
+        rows = self._execute_with_retry(self._load_rows)
+        unit.scratch[('database_dict', id(self))] = (rows, time.monotonic())
+        return rows
     
     def _get_repository(self, db: DatabaseManager):
         """Get the appropriate repository from database manager"""
@@ -757,41 +847,49 @@ class DatabaseDict:
         logger.error(f"Database operation failed after {MAX_RETRIES} attempts")
         raise last_error
     
-    def _refresh_cache(self):
-        """Refresh cache from database"""
-        def _do_refresh():
-            with DatabaseManager() as db:
-                repo = self._get_repository(db)
-                items = repo.get_all()
-                def _key_for_item(item):
-                    # Use correct primary key per repository (prevents subtle bugs like sessions keyed by username)
-                    if self.repository_name == 'sessions' and hasattr(item, 'token'):
-                        return item.token
-                    if self.repository_name == 'users' and hasattr(item, 'username'):
-                        return item.username
-                    if hasattr(item, 'id'):
-                        return item.id
-                    if hasattr(item, 'username'):
-                        return item.username
-                    if hasattr(item, 'token'):
-                        return item.token
-                    return str(item)
+    def _refresh_cache(self) -> Dict[str, Dict[str, Any]]:
+        """Read the rows from the database; returns the rows to answer with.
 
-                loaded = {_key_for_item(item): item.to_dict() for item in items}
+        The rows go into the shared cache unless an invalidation landed while
+        they were being read. Then they may be older than that write: they
+        answer this read only, and the cache is left as it is, so rows a
+        later refresh stored are not replaced by older ones.
+        """
+        if self._unit() is not None:
+            # A unit's own rows are not stored yet and stay out of the cache
+            # every thread reads.
+            return self._cache
+
+        def _do_refresh():
+            epoch = self._cache_epoch
+            current = self._cache
+            loaded = self._load_rows()
+            # Compared before the guard is taken, so an invalidation never
+            # waits for a walk over every row.
+            changed = loaded != current
+            with self._cache_guard:
+                if self._cache_epoch != epoch:
+                    # These rows are not stored, so whoever derives something
+                    # from the version (BI digests) has to read again rather
+                    # than take an unchanged number as "nothing changed".
+                    self._content_version += 1
+                    return loaded
                 # Only a real content change bumps the version, so a derived
                 # view is not recomputed just because the TTL elapsed.
-                if not self._cache_valid or loaded != self._cache:
-                    self._bump_content_version()
+                if changed or not self._cache_valid or self._cache is not current:
+                    self._content_version += 1
                 self._cache = loaded
                 self._cache_valid = True
                 self._cache_loaded_at = time.monotonic()
-        
+            return loaded
+
         try:
-            self._execute_with_retry(_do_refresh)
+            return self._execute_with_retry(_do_refresh)
         except Exception as e:
             logger.error(f"Failed to refresh cache for {self.repository_name}: {e}")
             # Keep stale cache rather than clearing it
-    
+            return self._cache
+
     def __getitem__(self, key: str) -> Dict[str, Any]:
         """Get item by key with automatic retry"""
         def _do_get():
@@ -870,10 +968,7 @@ class DatabaseDict:
                         )
         
         self._execute_with_retry(_do_set)
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
-        self._bump_content_version()
-        _notify_write(self.repository_name, 'set')
+        self._after_write('set')
     
     def __delitem__(self, key: str):
         """Delete item by key with automatic retry"""
@@ -884,10 +979,7 @@ class DatabaseDict:
                     raise KeyError(key)
         
         self._execute_with_retry(_do_delete)
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
-        self._bump_content_version()
-        _notify_write(self.repository_name, 'delete')
+        self._after_write('delete')
     
     def __contains__(self, key: str) -> bool:
         """Check if key exists with automatic retry"""
@@ -899,6 +991,7 @@ class DatabaseDict:
         try:
             return self._execute_with_retry(_do_contains)
         except Exception:
+            self._refuse_cache_in_unit('contains')
             # On failure, fall back to cache if available
             if self._cache_valid:
                 return key in self._cache
@@ -914,6 +1007,7 @@ class DatabaseDict:
         try:
             return self._execute_with_retry(_do_len)
         except Exception:
+            self._refuse_cache_in_unit('len')
             # On failure, fall back to cache if available
             if self._cache_valid:
                 return len(self._cache)
@@ -921,27 +1015,19 @@ class DatabaseDict:
     
     def __iter__(self):
         """Iterate over keys"""
-        if not self._is_cache_fresh():
-            self._refresh_cache()
-        return iter(self._cache)
+        return iter(self._bulk())
     
     def keys(self):
         """Get all keys"""
-        if not self._is_cache_fresh():
-            self._refresh_cache()
-        return self._cache.keys()
+        return self._bulk().keys()
     
     def values(self):
         """Get all values"""
-        if not self._is_cache_fresh():
-            self._refresh_cache()
-        return self._cache.values()
+        return self._bulk().values()
     
     def items(self):
         """Get all items"""
-        if not self._is_cache_fresh():
-            self._refresh_cache()
-        return self._cache.items()
+        return self._bulk().items()
     
     def get(self, key: str, default=None):
         """Get item with default, with automatic retry on connection errors"""
@@ -950,12 +1036,68 @@ class DatabaseDict:
         except KeyError:
             return default
         except (OperationalError, DatabaseError, DisconnectionError) as e:
+            self._refuse_cache_in_unit('get')
             logger.warning(f"Database error getting {self.repository_name}[{key}], returning default: {e}")
             # Try from cache if available
             if self._cache_valid and key in self._cache:
                 return self._cache[key]
             return default
     
+    def _key_for_item(self, item) -> Any:
+        """Primary key of a row, per repository (users by username, sessions by token)."""
+        if self.repository_name == 'sessions' and hasattr(item, 'token'):
+            return item.token
+        if self.repository_name == 'users' and hasattr(item, 'username'):
+            return item.username
+        if hasattr(item, 'id'):
+            return item.id
+        if hasattr(item, 'username'):
+            return item.username
+        if hasattr(item, 'token'):
+            return item.token
+        return str(item)
+
+    def get_many(self, keys) -> Dict[Any, Dict[str, Any]]:
+        """Read several rows in one session: ``{key: row}`` for the keys that exist.
+
+        The rows are as fresh as ``self[key]`` (read from the database now, not
+        from the bulk cache) and are plain dicts: assigning into one does not
+        write the row back. Use ``self[key]`` when the record is to be changed.
+        A batch that fails is read again one key at a time, so an error is
+        handled exactly as ``get()`` handles it.
+        """
+        wanted = []
+        seen = set()
+        for key in keys:
+            try:
+                if key is None or key in seen:
+                    continue
+                seen.add(key)
+            except TypeError:
+                continue
+            wanted.append(key)
+        if not wanted:
+            return {}
+
+        def _do_get_many():
+            with DatabaseManager() as db:
+                repo = self._get_repository(db)
+                rows = repo.get_many_by_id(wanted)
+                return {self._key_for_item(row): row.to_dict() for row in rows}
+
+        try:
+            return self._execute_with_retry(_do_get_many)
+        except Exception as e:
+            logger.warning(
+                f"Batch read of {self.repository_name} failed, reading key by key: {e}"
+            )
+        found: Dict[Any, Dict[str, Any]] = {}
+        for key in wanted:
+            row = self.get(key)
+            if row is not None:
+                found[key] = dict(row)
+        return found
+
     def pop(self, key: str, *args):
         """
         Remove and return item by key.
@@ -1008,10 +1150,7 @@ class DatabaseDict:
                          (item.token if hasattr(item, 'token') else None))
                 if item_id:
                     repo.delete(item_id)
-        self._cache_valid = False
-        self._cache_loaded_at = 0.0
-        self._bump_content_version()
-        _notify_write(self.repository_name, 'clear')
+        self._after_write('clear')
 
 
 # Global database-backed dictionaries (backward compatible with in-memory version)
@@ -1022,6 +1161,31 @@ UNDERWRITING_APPLICATIONS = DatabaseDict('underwriting')
 SESSIONS = DatabaseDict('sessions')
 BILLING = DatabaseDict('billing')
 USERS_DB = DatabaseDict('users')
+
+
+def fetch_many(store, keys) -> Dict[Any, Any]:
+    """``{key: record}`` for the keys present in ``store``, read in one batch.
+
+    ``store`` is a ``DatabaseDict`` or the plain dict the in-memory mode uses,
+    so a loop that looked each row's customer or policy up one at a time can
+    read them all first and behave the same in both modes.
+    """
+    getter = getattr(store, 'get_many', None)
+    if callable(getter):
+        return getter(keys)
+    found: Dict[Any, Any] = {}
+    if not store:
+        return found
+    for key in keys:
+        try:
+            if key is None or key in found:
+                continue
+            record = store.get(key)
+        except TypeError:
+            continue
+        if record is not None:
+            found[key] = record
+    return found
 
 
 def get_db_backed_dicts():
@@ -1047,6 +1211,7 @@ __all__ = [
     'BILLING',
     'USERS_DB',
     'get_db_backed_dicts',
+    'fetch_many',
     'add_write_listener',
     'remove_write_listener',
 ]

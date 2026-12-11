@@ -16,11 +16,29 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import uuid
 
 logger = logging.getLogger(__name__)
 
 LEDGER_VERSION = "2.0"
+
+# One appender at a time in this process: an entry takes its sequence number
+# and the hash of the entry before it, so two appends side by side would both
+# follow the same entry. A money unit of work holds this lock from its start
+# to its end. Its events are kept with the unit, where no other thread reads
+# them, and join the in-memory chain when it commits; nothing can be appended
+# in between, so they follow the entry they were chained to.
+CHAIN_LOCK = threading.RLock()
+CHAIN_WAIT_SECONDS = 60.0
+
+
+class LedgerBusyError(RuntimeError):
+    """The chain stayed locked; the event was not appended."""
+
+
+class LedgerPersistError(RuntimeError):
+    """Inside a unit of work the ledger row could not be written."""
 
 
 def _safe_float(value: Any) -> float:
@@ -217,8 +235,17 @@ class PlatformEventLedgerService:
             logger.debug("Platform ledger DB latest entry unavailable: %s", exc)
             return None
 
-    def _get_latest_entry(self) -> Optional[Dict[str, Any]]:
+    def _get_latest_entry(
+        self, staged: Optional[Dict[str, Dict[str, Any]]] = None
+    ) -> Optional[Dict[str, Any]]:
         latest_memory = self._get_latest_memory_entry()
+        if staged:
+            latest_staged = sort_ledger_entries(staged.values())[-1]
+            if latest_memory is None or (
+                int(latest_staged.get("sequence_no") or 0)
+                >= int(latest_memory.get("sequence_no") or 0)
+            ):
+                latest_memory = latest_staged
         latest_db = self._get_latest_db_entry()
 
         if latest_memory is None:
@@ -247,17 +274,97 @@ class PlatformEventLedgerService:
         ledger_type: str = "event",
         timestamp: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Append a ledger entry and optionally persist it to SQL."""
+        """Append a ledger entry and optionally persist it to SQL.
+
+        Inside a money unit of work the row is written in the unit's
+        transaction and a row that cannot be written raises
+        ``LedgerPersistError``. The entry is returned to the caller but is
+        not in ``transaction_ledger`` until the unit commits, so a reader on
+        another thread never sees an event whose row may still be rolled
+        back. Outside a unit a failed write is logged and the entry stays in
+        memory, as before.
+        """
+        if not CHAIN_LOCK.acquire(timeout=CHAIN_WAIT_SECONDS):
+            raise LedgerBusyError(
+                f"platform ledger chain locked for {CHAIN_WAIT_SECONDS:.0f}s; {event_type} not appended"
+            )
+        try:
+            return self._append_event_locked(
+                event_type=event_type,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                customer_id=customer_id,
+                actor=actor,
+                amount=amount,
+                currency=currency,
+                status=status,
+                source_system=source_system,
+                payload=payload,
+                entry_id=entry_id,
+                ledger_type=ledger_type,
+                timestamp=timestamp,
+            )
+        finally:
+            CHAIN_LOCK.release()
+
+    @staticmethod
+    def _current_unit() -> Any:
+        try:
+            from services.erp.unit_of_work import current_unit
+            return current_unit()
+        except Exception:
+            return None
+
+    def _staged_events(self, unit: Any) -> Dict[str, Dict[str, Any]]:
+        """The events this unit has appended and not yet committed."""
+        key = ("platform_ledger", id(self.transaction_ledger))
+        staged = unit.scratch.get(key)
+        if staged is None:
+            staged = unit.scratch[key] = {}
+            ledger = self.transaction_ledger
+
+            def publish() -> None:
+                # Runs once the rows are stored, with the chain still locked.
+                for staged_id, entry in staged.items():
+                    ledger.setdefault(staged_id, entry)
+
+            unit.after_commit(publish)
+        return staged
+
+    def _append_event_locked(
+        self,
+        *,
+        event_type: str,
+        entity_type: str,
+        entity_id: str,
+        customer_id: Optional[str],
+        actor: str,
+        amount: float,
+        currency: str,
+        status: str,
+        source_system: str,
+        payload: Optional[Dict[str, Any]],
+        entry_id: Optional[str],
+        ledger_type: str,
+        timestamp: Optional[str],
+    ) -> Dict[str, Any]:
+        unit = self._current_unit()
         prepared = normalize_ledger_entry(payload or {})
         resolved_entry_id = str(
             entry_id or prepared.get("id") or f"LED-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8].upper()}"
         )
 
+        staged = self._staged_events(unit) if unit is not None else None
         existing = self.transaction_ledger.get(resolved_entry_id)
+        if existing is None and staged is not None:
+            existing = staged.get(resolved_entry_id)
         if existing is not None:
+            if unit is not None:
+                # The operation relies on this event; its row must be stored.
+                self._persist_entry_strict(existing)
             return normalize_ledger_entry(existing)
 
-        latest = self._get_latest_entry() or {}
+        latest = self._get_latest_entry(staged) or {}
         next_sequence = int(latest.get("sequence_no") or 0) + 1
         previous_hash = str(latest.get("entry_hash") or "")
 
@@ -285,8 +392,13 @@ class PlatformEventLedgerService:
         )
         prepared["entry_hash"] = compute_entry_hash(prepared, previous_hash)
 
-        self.transaction_ledger[resolved_entry_id] = prepared
-        self._persist_entry(prepared)
+        if unit is None:
+            self.transaction_ledger[resolved_entry_id] = prepared
+            self._persist_entry(prepared)
+            return prepared
+
+        self._persist_entry_strict(prepared)
+        staged[resolved_entry_id] = prepared
         return prepared
 
     def ensure_hash_chain(self) -> Dict[str, Any]:
@@ -733,6 +845,44 @@ class PlatformEventLedgerService:
             logger.info("Hydrated %d platform ledger entries from DB", loaded)
         return loaded
 
+    @staticmethod
+    def _row_fields(entry: Dict[str, Any]) -> Dict[str, Any]:
+        return dict(
+            id=entry["id"],
+            sequence_no=entry["sequence_no"],
+            timestamp=entry["timestamp"],
+            ledger_type=entry.get("ledger_type", "event"),
+            event_type=entry.get("event_type") or entry.get("type") or "event",
+            entity_type=entry.get("entity_type"),
+            entity_id=entry.get("entity_id"),
+            customer_id=entry.get("customer_id"),
+            actor=entry.get("actor"),
+            amount=entry.get("amount", 0.0),
+            currency=entry.get("currency", "USD"),
+            status=entry.get("status", "recorded"),
+            source_system=entry.get("source_system", "web_portal"),
+            previous_hash=entry.get("previous_hash"),
+            entry_hash=entry.get("entry_hash"),
+            payload=entry,
+        )
+
+    def _persist_entry_strict(self, entry: Dict[str, Any]) -> None:
+        """Write the row or raise; used inside a money unit of work."""
+        if not self._database_enabled():
+            return
+        try:
+            db_factory = self._get_db_manager_factory()
+            with db_factory() as db:
+                if db.platform_ledger.get_by_id(entry["id"]):
+                    return
+                created = db.platform_ledger.record_event(**self._row_fields(entry))
+        except Exception as exc:
+            raise LedgerPersistError(
+                f"platform ledger row {entry.get('id')} not written: {exc}"
+            ) from exc
+        if created is None:
+            raise LedgerPersistError(f"platform ledger row {entry.get('id')} not written")
+
     def _persist_entry(self, entry: Dict[str, Any]) -> None:
         if not self._database_enabled():
             return
@@ -744,24 +894,7 @@ class PlatformEventLedgerService:
                 with db_factory() as db:
                     if db.platform_ledger.get_by_id(entry["id"]):
                         return
-                    db.platform_ledger.record_event(
-                        id=entry["id"],
-                        sequence_no=entry["sequence_no"],
-                        timestamp=entry["timestamp"],
-                        ledger_type=entry.get("ledger_type", "event"),
-                        event_type=entry.get("event_type") or entry.get("type") or "event",
-                        entity_type=entry.get("entity_type"),
-                        entity_id=entry.get("entity_id"),
-                        customer_id=entry.get("customer_id"),
-                        actor=entry.get("actor"),
-                        amount=entry.get("amount", 0.0),
-                        currency=entry.get("currency", "USD"),
-                        status=entry.get("status", "recorded"),
-                        source_system=entry.get("source_system", "web_portal"),
-                        previous_hash=entry.get("previous_hash"),
-                        entry_hash=entry.get("entry_hash"),
-                        payload=entry,
-                    )
+                    db.platform_ledger.record_event(**self._row_fields(entry))
                 return
             except Exception as exc:
                 if attempt < max_retries:

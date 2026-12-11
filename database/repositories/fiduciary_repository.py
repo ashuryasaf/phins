@@ -12,7 +12,7 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
 
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError, SQLAlchemyError
 
 from database.fiduciary_models import (
     BalanceSheetCounters,
@@ -40,6 +40,8 @@ class SealedFiduciaryRepository(BaseRepository):
     def __init__(self, model_class: Type, session, *, customer_field: Optional[str] = None):
         super().__init__(model_class, session)
         self._customer_field = customer_field
+        # Ids whose row this session read in a batch (see ``_preload``).
+        self._batch_read_ids: set = set()
 
     def upsert(
         self,
@@ -63,6 +65,26 @@ class SealedFiduciaryRepository(BaseRepository):
         text, digest = canonical_payload(payload)
         try:
             row = self.session.get(self.model_class, record_id)
+            batch_read = row is not None and record_id in self._batch_read_ids
+            if batch_read:
+                # A batch read is trusted only to say "nothing to write". Any
+                # other outcome is decided on the row as it is now, read again
+                # here, so the seal check and the compare-and-swap below see
+                # what they saw before batching.
+                sealed = hashlib.sha256(
+                    (row.payload_json or '').encode('utf-8')
+                ).hexdigest() == row.checksum
+                if sealed and row.payload_json == text:
+                    return True
+                self._batch_read_ids.discard(record_id)
+                try:
+                    self.session.refresh(row)
+                except InvalidRequestError:
+                    # The row was removed after the batch read. It is written
+                    # as a new row, as it was when every id was read alone.
+                    self.session.expunge(row)
+                    row = None
+                    batch_read = False
             if row is not None:
                 existing_digest = hashlib.sha256(
                     (row.payload_json or '').encode('utf-8')
@@ -99,6 +121,10 @@ class SealedFiduciaryRepository(BaseRepository):
                     .update(values, synchronize_session=False)
                 )
                 self.session.commit()
+                if batch_read:
+                    # The list that holds the batch keeps this object alive;
+                    # it must not answer a later read with the old payload.
+                    self.session.expire(row)
                 if changed == 1:
                     return True
                 logger.error(
@@ -138,6 +164,43 @@ class SealedFiduciaryRepository(BaseRepository):
             self.session.rollback()
             raise
 
+
+    def _preload(self, record_ids: Iterable[Any], chunk_size: int = 500) -> List[Any]:
+        """Read the rows for ``record_ids`` into the session, a chunk at a time.
+
+        ``session.get`` then answers from the session for a row that exists,
+        so a flush of N unchanged records is a few reads instead of N. The
+        session holds rows weakly: the caller keeps the returned list for as
+        long as it wants that. ``upsert`` trusts a batch-read row only when
+        its seal holds and there is nothing to write; before any write, and on
+        a broken seal, it reads the row again. A row that did not exist is
+        still looked up one at a time, and a preload that fails leaves the
+        per-id reads to report the error.
+        """
+        wanted = list(dict.fromkeys(str(r) for r in record_ids if r))
+        rows: List[Any] = []
+        self._batch_read_ids.difference_update(wanted)
+        try:
+            for start in range(0, len(wanted), chunk_size):
+                rows.extend(
+                    self.session.query(self.model_class)
+                    .filter(self.model_class.id.in_(wanted[start:start + chunk_size]))
+                    .populate_existing()
+                    .all()
+                )
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "%s preload failed (%s); reading row by row",
+                self.model_class.__tablename__,
+                type(exc).__name__,
+            )
+            try:
+                self.session.rollback()
+            except Exception:
+                pass
+            return []
+        self._batch_read_ids.update(str(row.id) for row in rows)
+        return rows
 
     def _verified_payload(self, row: Any) -> Optional[Any]:
         digest = hashlib.sha256((row.payload_json or '').encode('utf-8')).hexdigest()
@@ -264,6 +327,7 @@ class SealedFiduciaryRepository(BaseRepository):
         written_ids: List[str] = []
         withheld_ids: List[str] = []
         expected = expected_checksums or {}
+        preloaded = self._preload((mapping or {}).keys())  # noqa: F841 - held for the loop
         for key, payload in (mapping or {}).items():
             if not key:
                 continue
@@ -300,6 +364,7 @@ class SealedFiduciaryRepository(BaseRepository):
     def missing_ids(self, mapping: Dict[str, Any]) -> List[str]:
         """Return mapping keys that have no row yet (half-written books)."""
         missing: List[str] = []
+        preloaded = self._preload((mapping or {}).keys())  # noqa: F841 - held for the loop
         for key in (mapping or {}):
             if not key:
                 continue
@@ -323,6 +388,7 @@ class SealedFiduciaryRepository(BaseRepository):
     ) -> Dict[str, int]:
         """Insert only ids with no row. Never overwrite intact or broken seals."""
         written = withheld = errors = skipped = 0
+        preloaded = self._preload((mapping or {}).keys())  # noqa: F841 - held for the loop
         for key, payload in (mapping or {}).items():
             if not key:
                 continue

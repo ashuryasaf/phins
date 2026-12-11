@@ -16,10 +16,13 @@ Example:
         # All committed together at context exit
 """
 
-from typing import TypeVar, Generic, List, Optional, Dict, Any
+from typing import TypeVar, Generic, Iterable, List, Optional, Dict, Any
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 import logging
+
+from database.ambient import note_read_failure, note_write_failure
 
 T = TypeVar('T')
 
@@ -71,6 +74,7 @@ class BaseRepository(Generic[T]):
         except (SQLAlchemyError, TypeError, ValueError) as e:
             logger.error(f"Error creating {self.model_class.__name__}: {e}")
             self.session.rollback()
+            note_write_failure(f"{self.model_class.__name__} write failed", self.session)
             return None
     
     def get_by_id(self, id_value: Any) -> Optional[T]:
@@ -86,11 +90,47 @@ class BaseRepository(Generic[T]):
         if id_value is None:
             return None
         try:
-            return self.session.query(self.model_class).get(id_value)
+            return self.session.get(self.model_class, id_value)
         except SQLAlchemyError as e:
             logger.error(f"Error fetching {self.model_class.__name__} by id {id_value}: {e}")
+            # "Not found" here is an error, not an answer: a money unit that
+            # went on from it would decide on a row it never read.
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return None
     
+    def get_many_by_id(self, id_values: Iterable[Any], chunk_size: int = 500) -> List[T]:
+        """
+        Get the records whose primary key is in ``id_values``.
+
+        One ``IN`` query per ``chunk_size`` keys, so a caller that needs N
+        rows does not pay N round trips. Missing keys are simply absent.
+        Composite primary keys fall back to one lookup per key.
+        """
+        wanted = list(dict.fromkeys(v for v in id_values if v is not None))
+        if not wanted:
+            return []
+        pk_columns = list(sa_inspect(self.model_class).primary_key)
+        # A repository that defines its own ``get_by_id`` decides what a key
+        # means; the batch must not answer differently from it.
+        own_lookup = type(self).get_by_id is not BaseRepository.get_by_id
+        if own_lookup or len(pk_columns) != 1:
+            return [row for row in (self.get_by_id(v) for v in wanted) if row is not None]
+        pk_attr = getattr(self.model_class, pk_columns[0].key)
+        found: List[T] = []
+        try:
+            for start in range(0, len(wanted), max(1, int(chunk_size))):
+                chunk = wanted[start:start + max(1, int(chunk_size))]
+                found.extend(
+                    self.session.query(self.model_class).filter(pk_attr.in_(chunk)).all()
+                )
+            return found
+        except SQLAlchemyError as e:
+            logger.error(f"Error fetching {self.model_class.__name__} by ids: {e}")
+            self.session.rollback()
+            # Raised, not answered as "none found": the caller knows the
+            # read failed and may read again, so a unit is not marked here.
+            raise
+
     def get_all(self, limit: Optional[int] = None, offset: int = 0) -> List[T]:
         """
         Get all records with optional pagination.
@@ -111,6 +151,7 @@ class BaseRepository(Generic[T]):
             return query.all()
         except SQLAlchemyError as e:
             logger.error(f"Error fetching all {self.model_class.__name__}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return []
     
     def update(self, id_value: Any, **kwargs) -> Optional[T]:
@@ -138,6 +179,7 @@ class BaseRepository(Generic[T]):
         except SQLAlchemyError as e:
             logger.error(f"Error updating {self.model_class.__name__} {id_value}: {e}")
             self.session.rollback()
+            note_write_failure(f"{self.model_class.__name__} write failed", self.session)
             return None
     
     def delete(self, id_value: Any) -> bool:
@@ -161,6 +203,7 @@ class BaseRepository(Generic[T]):
         except SQLAlchemyError as e:
             logger.error(f"Error deleting {self.model_class.__name__} {id_value}: {e}")
             self.session.rollback()
+            note_write_failure(f"{self.model_class.__name__} write failed", self.session)
             return False
     
     def count(self) -> int:
@@ -174,6 +217,7 @@ class BaseRepository(Generic[T]):
             return self.session.query(self.model_class).count()
         except SQLAlchemyError as e:
             logger.error(f"Error counting {self.model_class.__name__}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return 0
     
     def exists(self, id_value: Any) -> bool:
@@ -191,6 +235,7 @@ class BaseRepository(Generic[T]):
             return self.get_by_id(id_value) is not None
         except SQLAlchemyError as e:
             logger.error(f"Error checking existence of {self.model_class.__name__} {id_value}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return False
     
     def filter_by(self, **kwargs) -> List[T]:
@@ -207,6 +252,7 @@ class BaseRepository(Generic[T]):
             return self.session.query(self.model_class).filter_by(**kwargs).all()
         except SQLAlchemyError as e:
             logger.error(f"Error filtering {self.model_class.__name__}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return []
     
     def find_one_by(self, **kwargs) -> Optional[T]:
@@ -223,4 +269,5 @@ class BaseRepository(Generic[T]):
             return self.session.query(self.model_class).filter_by(**kwargs).first()
         except SQLAlchemyError as e:
             logger.error(f"Error finding {self.model_class.__name__}: {e}")
+            note_read_failure(f"{self.model_class.__name__} read failed", self.session)
             return None
