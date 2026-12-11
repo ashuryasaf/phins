@@ -780,6 +780,110 @@ def test_the_page_offers_the_staff_view_to_every_role_the_api_serves():
     assert set(re.findall(r"'([a-z_]+)'", listed.group(1))) == set(api_customer_vault.MEDICAL_STAFF_ROLES)
 
 
+def _page_function(html: str, name: str) -> str:
+    """The source of one top-level function of the page script."""
+    start = html.index(f"  function {name}(")
+    depth = 0
+    for position in range(html.index("{", start), len(html)):
+        depth += {"{": 1, "}": -1}.get(html[position], 0)
+        if depth == 0:
+            return html[start:position + 1]
+    raise AssertionError(f"{name} is not closed")
+
+
+def _run_page_script(body: str):
+    import subprocess
+
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    script = "\n".join([_page_function(html, name) for name in
+                        ("toBase64", "sha256Hex", "compareStored", "uploadSummary")] + [body])
+    completed = subprocess.run(["node", "--input-type=module", "-e", script], check=False,
+                               capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def test_the_page_hashes_and_sends_the_same_bytes():
+    import hashlib
+
+    payload = bytes(range(256)) * 400  # crosses the base64 chunk boundary
+    result = _run_page_script(f"""
+        const bytes = new Uint8Array({len(payload)});
+        for (let i = 0; i < bytes.length; i++) bytes[i] = i % 256;
+        global.window = {{ crypto: globalThis.crypto }};
+        const withCrypto = await sha256Hex(bytes.buffer);
+        global.window = {{}};
+        const withoutCrypto = await sha256Hex(bytes.buffer);
+        console.log(JSON.stringify({{ sha: withCrypto, none: withoutCrypto, b64: toBase64(bytes.buffer) }}));
+    """)
+    assert result["sha"] == hashlib.sha256(payload).hexdigest()
+    assert result["b64"] == base64.b64encode(payload).decode("ascii")
+    assert result["none"] == ""
+
+
+def test_the_page_says_a_checksum_matches_only_when_it_compared_it():
+    good, other = "a" * 64, "b" * 64
+    result = _run_page_script(f"""
+        const report = {{ documents: [
+          {{ document_id: 'DOC-1', sha256: '{good.upper()}', integrity: 'verified' }},
+          {{ document_id: 'DOC-2', sha256: '{other}', integrity: 'verified' }},
+          {{ document_id: 'DOC-3', sha256: '{good}', integrity: 'checksum_mismatch' }},
+        ] }};
+        const file = (name, id, sha) => ({{ name, documentId: id, sha256: sha }});
+        console.log(JSON.stringify({{
+          matched: uploadSummary([file('a.pdf', 'DOC-1', '{good}')], [], report),
+          differs: uploadSummary([file('a.pdf', 'DOC-1', '{good}'), file('b.pdf', 'DOC-2', '{good}')], [], report),
+          withheld: uploadSummary([file('c.pdf', 'DOC-3', '{good}')], [], report),
+          noCrypto: uploadSummary([file('a.pdf', 'DOC-1', '')], [], report),
+          notListed: uploadSummary([file('d.pdf', 'DOC-9', '{good}')], [], report),
+          noReport: uploadSummary([file('a.pdf', 'DOC-1', '{good}')], [], null),
+          failed: uploadSummary([file('a.pdf', 'DOC-1', '{good}')], ['e.pdf: 400'], report),
+          nothing: uploadSummary([], ['e.pdf: not sent'], report),
+        }}));
+    """)
+    assert result["matched"] == {"message": "1 stored. The stored checksum matches the file you chose.", "kind": "ok"}
+
+    differs = result["differs"]
+    assert differs["kind"] == "error"
+    assert "b.pdf (stored checksum differs from your file)" in differs["message"]
+    assert "1 stored checksums match" in differs["message"] and "Nothing was overwritten" in differs["message"]
+
+    assert result["withheld"]["kind"] == "error"
+    assert "c.pdf (stored bytes no longer match their checksum)" in result["withheld"]["message"]
+
+    for case in ("noCrypto", "notListed", "noReport"):
+        assert result[case]["kind"] == "", case
+        assert "match" not in result[case]["message"], case
+        assert "Not compared with your file" in result[case]["message"], case
+
+    assert result["failed"]["kind"] == "error" and "Not stored: e.pdf: 400." in result["failed"]["message"]
+    assert "The stored checksum matches" in result["failed"]["message"]
+    assert result["nothing"] == {"message": "0 stored. Not stored: e.pdf: not sent.", "kind": "error"}
+
+
+def test_the_upload_answer_names_the_document_the_report_lists_with_the_files_own_checksum(served_customer):
+    """What the page compares: the id the upload returns, and the checksum the report lists for it."""
+    import hashlib
+
+    customer_id, headers = served_customer
+    payload = corpus.MEDICAL_HE.encode("utf-8")
+    stored = requests.post(f"{BASE_URL}/api/assessment-center/upload", headers=headers, json={
+        "file_name": "visit_summary.txt", "mime_type": "text/plain", "category": "medical",
+        "file_data_b64": base64.b64encode(payload).decode("ascii"), "customer_id": customer_id,
+    })
+    assert stored.status_code == 201, stored.text
+    document_id = stored.json()["document_id"]
+    assert document_id
+
+    rows = {row["document_id"]: row for row in requests.get(_url("me"), headers=headers).json()["report"]["documents"]}
+    assert rows[document_id]["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert rows[document_id]["integrity"] == "verified"
+
+    html = (ROOT / "web_portal" / "static" / "vault-report.html").read_text(encoding="utf-8")
+    assert "body.document_id" in html and "response.json()" in _page_function(html, "upload")
+    assert "stored with their checksums" not in html
+
+
 def test_text_from_an_uploaded_file_is_escaped_in_the_document(vault):
     _service, _customers, upload, report = vault
     hostile = corpus.MEDICAL_EN.replace("Hypothyroidism (E03.9)", 'Hypothyroidism <img src=x onerror="alert(1)"> (E03.9)')

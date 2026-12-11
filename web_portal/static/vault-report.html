@@ -128,8 +128,9 @@
           </div>
         </div>
         <div class="vault-status" id="upload-status" role="status"></div>
-        <p class="vault-hint">A file is stored once with its SHA-256 through the Assessment Center upload. The report reads
-          the stored bytes and withholds a file whose checksum no longer matches.</p>
+        <p class="vault-hint">A file is stored once with its SHA-256 through the Assessment Center upload. After an upload
+          this page compares that stored checksum with the file you chose. The report reads the stored bytes and
+          withholds a file whose checksum no longer matches.</p>
       </div>
 
       <div class="vault-card">
@@ -251,14 +252,14 @@
   }
 
   function loadReport() {
-    if (!customerId && isStaff()) { setStatus('report-status', 'Choose a customer first.', 'error'); return Promise.resolve(); }
+    if (!customerId && isStaff()) { setStatus('report-status', 'Choose a customer first.', 'error'); return Promise.resolve(null); }
     setStatus('report-status', 'Reading the stored documents…');
     var target = isStaff() ? encodeURIComponent(customerId) : 'me';
     return api('/api/vault/customer/' + target + '/reports/medical').then(function (response) {
       return response.json().then(function (body) { return { ok: response.ok, status: response.status, body: body }; });
     }).then(function (reply) {
-      if (reply.status === 401) { window.location.href = '/login.html'; return; }
-      if (!reply.ok) { setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error'); return; }
+      if (reply.status === 401) { window.location.href = '/login.html'; return null; }
+      if (!reply.ok) { setStatus('report-status', reply.body.error || 'The report could not be assembled.', 'error'); return null; }
       render(reply.body);
       var when = new Date(reply.body.report.generated_at);
       setStatus('report-status', 'Assembled ' + (isNaN(when) ? reply.body.report.generated_at : when.toLocaleString()) +
@@ -268,40 +269,99 @@
         url.searchParams.set('customer_id', customerId);
         window.history.replaceState({}, '', url);
       }
-    }).catch(function () { setStatus('report-status', 'The report could not be assembled.', 'error'); });
+      return reply.body.report;
+    }).catch(function () { setStatus('report-status', 'The report could not be assembled.', 'error'); return null; });
   }
 
-  function readBase64(file) {
+  function readBytes(file) {
     return new Promise(function (resolve, reject) {
       var reader = new FileReader();
-      reader.onload = function () { resolve(String(reader.result).split(',')[1] || ''); };
+      reader.onload = function () { resolve(reader.result); };
       reader.onerror = reject;
-      reader.readAsDataURL(file);
+      reader.readAsArrayBuffer(file);
     });
+  }
+
+  function toBase64(buffer) {
+    var bytes = new Uint8Array(buffer), parts = [], step = 0x8000;
+    for (var i = 0; i < bytes.length; i += step) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  // SHA-256 of the bytes that are sent. '' where the browser has no Web Crypto (a page not on https).
+  function sha256Hex(buffer) {
+    var subtle = window.crypto && window.crypto.subtle;
+    if (!subtle || !subtle.digest) return Promise.resolve('');
+    return subtle.digest('SHA-256', buffer).then(function (digest) {
+      return Array.prototype.map.call(new Uint8Array(digest), function (byte) {
+        return ('0' + byte.toString(16)).slice(-2);
+      }).join('');
+    }).catch(function () { return ''; });
+  }
+
+  // Compares each stored copy with the file that was chosen. Nothing is written or repaired here.
+  function compareStored(stored, report) {
+    var rows = {}, result = { matched: [], differs: [], notCompared: [] };
+    ((report && report.documents) || []).forEach(function (doc) { rows[doc.document_id] = doc; });
+    stored.forEach(function (item) {
+      var row = rows[item.documentId];
+      if (!item.sha256) result.notCompared.push(item.name + ' (this browser could not compute its checksum)');
+      else if (!row || !row.sha256) result.notCompared.push(item.name + ' (not listed in this report)');
+      else if (String(row.sha256).toLowerCase() !== item.sha256) result.differs.push(item.name + ' (stored checksum differs from your file)');
+      else if (row.integrity !== 'verified') result.differs.push(item.name + ' (stored bytes no longer match their checksum)');
+      else result.matched.push(item.name);
+    });
+    return result;
+  }
+
+  function uploadSummary(stored, failed, report) {
+    var check = compareStored(stored, report), parts = [stored.length + ' stored.'];
+    if (stored.length && check.matched.length === stored.length) {
+      parts.push(stored.length === 1 ? 'The stored checksum matches the file you chose.'
+        : 'Each stored checksum matches the file you chose.');
+    } else if (check.matched.length) {
+      parts.push(check.matched.length + ' stored checksums match the files you chose.');
+    }
+    if (check.differs.length) parts.push('Do not rely on: ' + check.differs.join('; ') + '. Nothing was overwritten.');
+    if (check.notCompared.length) parts.push('Not compared with your file: ' + check.notCompared.join('; ') + '.');
+    if (failed.length) parts.push('Not stored: ' + failed.join('; ') + '.');
+    var kind = (failed.length || check.differs.length) ? 'error' : (check.notCompared.length ? '' : 'ok');
+    return { message: parts.join(' '), kind: kind };
   }
 
   function upload(files) {
     files = Array.prototype.slice.call(files || []);
     if (!files.length) return;
     if (isStaff() && !customerId) { setStatus('upload-status', 'Choose a customer first.', 'error'); return; }
-    var done = 0, failed = [];
+    var stored = [], failed = [];
     setStatus('upload-status', 'Storing 0 of ' + files.length + '…');
     files.reduce(function (chain, file) {
-      return chain.then(function () { return readBase64(file); }).then(function (data) {
+      var chosen = '';
+      return chain.then(function () { return readBytes(file); }).then(function (buffer) {
+        return sha256Hex(buffer).then(function (digest) { chosen = digest; return toBase64(buffer); });
+      }).then(function (data) {
         return api('/api/assessment-center/upload', { method: 'POST', body: JSON.stringify({
           file_name: file.name, file_data_b64: data, mime_type: file.type || '', category: 'medical', customer_id: customerId
         }) });
       }).then(function (response) {
-        if (response.ok) { done += 1; return null; }
-        return response.json().catch(function () { return {}; }).then(function (body) { failed.push(file.name + ': ' + (body.error || response.status)); });
+        // The answer is always read to its end: it names the stored document, and a
+        // response left unread is cancelled by the browser.
+        return response.json().catch(function () { return {}; }).then(function (body) {
+          if (response.ok && body.document_id) stored.push({ name: file.name, documentId: body.document_id, sha256: chosen });
+          else failed.push(file.name + ': ' + (body.error || (response.ok ? 'no document id returned' : response.status)));
+        });
       }).catch(function () { failed.push(file.name + ': not sent'); }).then(function () {
-        setStatus('upload-status', 'Storing ' + (done + failed.length) + ' of ' + files.length + '…');
+        setStatus('upload-status', 'Storing ' + (stored.length + failed.length) + ' of ' + files.length + '…');
       });
     }, Promise.resolve()).then(function () {
-      if (failed.length) setStatus('upload-status', done + ' stored. Not stored: ' + failed.join('; '), 'error');
-      else setStatus('upload-status', done + ' stored with their checksums.', 'ok');
       $('file-input').value = '';
+      setStatus('upload-status', 'Comparing the stored copies with your files…');
       return loadReport();
+    }).then(function (report) {
+      var summary = uploadSummary(stored, failed, report);
+      setStatus('upload-status', summary.message, summary.kind);
     });
   }
 
