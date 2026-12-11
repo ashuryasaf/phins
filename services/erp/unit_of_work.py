@@ -13,8 +13,9 @@ What takes part:
 - every row written through ``DatabaseManager`` on this thread: the MGA
   books, the ``DatabaseDict`` stores, the agent artifacts;
 - the platform-ledger row. Inside a unit ``append_event`` raises when the row
-  cannot be written instead of keeping the event in memory only, and a
-  rolled-back unit takes its events out of the in-memory chain again;
+  cannot be written instead of keeping the event in memory only. The event
+  is kept with the unit and joins the in-memory chain when the unit commits,
+  so no other thread reads an event that may still be rolled back;
 - in-memory state a caller registers with ``restore_on_rollback`` or
   ``on_rollback``.
 
@@ -37,7 +38,7 @@ import functools
 import logging
 import os
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, List, MutableMapping, Optional
+from typing import Any, Callable, Dict, Iterator, List, MutableMapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,9 @@ class MoneyUnit:
         self.depth = 1
         self.doomed: Optional[str] = None
         self.restore_isolation: Any = _MISSING
+        # State that belongs to this unit alone and is dropped with it: what
+        # the unit has written and no other thread may see before it commits.
+        self.scratch: Dict[Any, Any] = {}
         self._rollback_hooks: List[Callable[[], None]] = []
         self._commit_hooks: List[Callable[[], None]] = []
 
