@@ -9460,6 +9460,24 @@ def _posted_claim_references(claim_id: str, customer_id: str) -> Dict[str, Any]:
     return found
 
 
+def _claim_already_posted(claim_id: str, customer_id: str, amount: float) -> Dict[str, Any]:
+    """The result for a claim whose cash is on every book. Nothing is written."""
+    current = HEALTH_WALLETS.get(customer_id) or {}
+    return {
+        'success': True,
+        'already_posted': True,
+        'payment_reference': None,
+        'amount_paid': amount,
+        'customer_id': customer_id,
+        'claim_id': claim_id,
+        'destination': 'health_wallet',
+        'new_wallet_balance': safe_float((current or {}).get('balance'), 0.0),
+        'balance_sheet_tx': None,
+        'customer_tx': None,
+        'claims_reserve_remaining': PHINS_BALANCE_SHEET.get('claims_reserve'),
+    }
+
+
 def _post_claim_payment_to_wallet(
     claim_id: str,
     customer_id: str,
@@ -9479,20 +9497,7 @@ def _post_claim_payment_to_wallet(
     wallet_gap = round(max(0.0, amount - legs['wallet']), 2)
     ledger_gap = round(max(0.0, amount - legs['ledger']), 2)
     if sheet_gap <= 0 and wallet_gap <= 0 and ledger_gap <= 0:
-        current = HEALTH_WALLETS.get(customer_id) or {}
-        result = {
-            'success': True,
-            'already_posted': True,
-            'payment_reference': None,
-            'amount_paid': amount,
-            'customer_id': customer_id,
-            'claim_id': claim_id,
-            'destination': 'health_wallet',
-            'new_wallet_balance': safe_float((current or {}).get('balance'), 0.0),
-            'balance_sheet_tx': None,
-            'customer_tx': None,
-            'claims_reserve_remaining': PHINS_BALANCE_SHEET.get('claims_reserve'),
-        }
+        result = _claim_already_posted(claim_id, customer_id, amount)
         if mark_paid is not None:
             result['posted'] = _posted_claim_references(claim_id, customer_id)
             try:
@@ -9559,6 +9564,10 @@ def _post_claim_legs(
     sheet_gap = round(max(0.0, amount - legs['sheet']), 2)
     wallet_gap = round(max(0.0, amount - legs['wallet']), 2)
     ledger_gap = round(max(0.0, amount - legs['ledger']), 2)
+    if sheet_gap <= 0 and wallet_gap <= 0 and ledger_gap <= 0:
+        # The stored books already carry this claim (another process paid
+        # it). No new reference is made for a payment that posts nothing.
+        return _claim_already_posted(claim_id, customer_id, amount)
 
     # Check sufficient reserves for the amount not already on the sheet.
     if sheet_gap > 0 and PHINS_BALANCE_SHEET['claims_reserve'] < sheet_gap:

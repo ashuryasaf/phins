@@ -416,6 +416,79 @@ def test_a_row_another_process_moved_is_merged_and_the_book_follows(wallets):
     assert fid_store.fiduciary_baseline('health_wallets')['C1'] == canonical_payload(expected)[1]
 
 
+def test_a_row_another_process_moved_is_what_the_unit_reads(wallets):
+    record = _wallet(100.0)
+    wallets['C1'] = record
+    _seal('health_wallets', 'C1', record)
+    peer = {'balance': 140.0, 'transactions': [{'id': 'PEER', 'amount': 40.0}], 'last_updated': 'peer'}
+    peer_checksum = _seal('health_wallets', 'C1', peer, remember=False)
+    baseline = fid_store.fiduciary_baseline('health_wallets')['C1']
+
+    with money_uow(label='test'):
+        assert wallets['C1'] == peer
+        assert wallets.get('C1')['balance'] == 140.0
+
+    # Nothing was written, so the row and this process's record are as they were.
+    assert _row('health_wallets', 'C1') == (peer, peer_checksum)
+    assert record == _wallet(100.0) and wallets['C1'] is record
+    assert fid_store.fiduciary_baseline('health_wallets')['C1'] == baseline
+
+
+def test_a_posting_another_process_already_stored_is_not_made_again(wallets):
+    """The unit asks the record whether the posting is there, and the row answers."""
+    record = _wallet(100.0)
+    wallets['C1'] = record
+    _seal('health_wallets', 'C1', record)
+    peer = {'balance': 140.0, 'transactions': [{'id': 'PAY-1', 'amount': 40.0}], 'last_updated': 'peer'}
+    peer_checksum = _seal('health_wallets', 'C1', peer, remember=False)
+
+    def pay_once():
+        wallet = wallets['C1']
+        if any(tx.get('id') == 'PAY-1' for tx in wallet['transactions']):
+            return False
+        wallet['balance'] += 40.0
+        wallet['transactions'].append({'id': 'PAY-1', 'amount': 40.0})
+        return True
+
+    with money_uow(label='test'):
+        assert pay_once() is False
+
+    assert _row('health_wallets', 'C1') == (peer, peer_checksum)
+
+
+def test_the_sheet_another_process_moved_is_what_the_unit_reads(sheet):
+    _seal('balance_sheet', BALANCE_SHEET_ID, dict(sheet))
+    peer = copy.deepcopy(dict(sheet))
+    peer['claims_reserve'] = 750.0
+    peer['transactions'].append({'tx_id': 'PEER', 'category': 'claims_paid', 'amount': 250.0})
+    _seal('balance_sheet', BALANCE_SHEET_ID, peer, remember=False)
+
+    with money_uow(label='test'):
+        assert sheet['claims_reserve'] == 750.0
+        assert [tx['tx_id'] for tx in sheet.get('transactions')] == ['PEER']
+        sheet['claims_reserve'] -= 50.0
+
+    assert _stored('balance_sheet', BALANCE_SHEET_ID)['claims_reserve'] == 700.0
+    assert dict.__getitem__(sheet, 'claims_reserve') == 700.0
+    assert [tx['tx_id'] for tx in dict.__getitem__(sheet, 'transactions')] == ['PEER']
+
+
+def test_a_record_read_from_a_row_that_fails_its_checksum_refuses_the_unit(wallets):
+    record = _wallet()
+    wallets['C1'] = record
+    _seal('health_wallets', 'C1', record)
+    _execute(
+        f"UPDATE {_table('health_wallets')} SET payload_json = :p WHERE id = 'C1'",
+        p=json.dumps({'balance': 999999.0}))
+
+    with pytest.raises(UnitOfWorkError) as refused:
+        with money_uow(label='test'):
+            wallets['C1']['balance']
+
+    assert refused.value.reason == 'sealed_row_withheld'
+    assert record == _wallet()
+
+
 def test_a_row_moved_elsewhere_while_this_book_also_moved_refuses_the_unit(wallets):
     record = _wallet(100.0)
     wallets['C1'] = record

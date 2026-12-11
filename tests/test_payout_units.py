@@ -32,9 +32,10 @@ from services import agent_ecosystem_service as agents
 from services import wallet_withdrawal_service as withdrawals
 from services.erp import unit_of_work as uow
 from services.erp.unit_of_work import UnitOfWorkError, current_unit, money_uow
+from services.fiduciary import store as fid_store
 from services.fiduciary.store import wait_for_ledger_saves
 from services.platform_event_ledger_service import PlatformEventLedgerService
-from tests.test_fiduciary_unit_books import _FailingCommit, _execute, _purge, _query, _stored
+from tests.test_fiduciary_unit_books import _FailingCommit, _execute, _purge, _query, _row, _seal, _stored
 from tests.test_wallet_withdrawal import CUSTOMER as WDR_CUSTOMER
 from tests.test_wallet_withdrawal import _after_window, _filed
 from tests.test_wallet_withdrawal import books as withdrawal_books  # noqa: F401  (fixture)
@@ -151,6 +152,16 @@ def _accounting_entries(claim_id):
     ]
 
 
+def _baselines(*labels):
+    return {label: dict(fid_store._FIDUCIARY_BASELINE.get(label) or {}) for label in labels}
+
+
+def _as_a_process_that_did_not_store_them(baselines):
+    """Put this process's baselines back, so its rows are ones another process stored."""
+    for label, checksums in baselines.items():
+        fid_store._FIDUCIARY_BASELINE[label] = dict(checksums)
+
+
 # --------------------------------------------------------------------------
 # Claim payment
 # --------------------------------------------------------------------------
@@ -260,6 +271,56 @@ def test_a_claim_whose_cash_moved_before_is_marked_paid_and_not_paid_again(db_mo
     assert portal.HEALTH_WALLETS[customer_id]['balance'] == 250.0
     assert portal.PHINS_BALANCE_SHEET['claims_reserve'] == RESERVE - 250.0
     assert _stored('health_wallets', customer_id)['balance'] == 250.0
+
+
+def test_a_claim_another_process_has_paid_is_marked_paid_and_not_paid_again(db_mode):
+    """This process still holds the wallet and the sheet as they were before the payment."""
+    customer_id, policy_id, claim_id, _ = _names()
+    _claim(customer_id, policy_id, claim_id)
+    portal.HEALTH_WALLETS[customer_id] = {
+        'customer_id': customer_id, 'balance': 0.0, 'monthly_deposit': 0.0,
+        'transactions': [], 'created_at': 'start',
+    }
+    _seal('health_wallets', customer_id, portal.HEALTH_WALLETS[customer_id])
+    _seal('balance_sheet', BALANCE_SHEET_ID, dict(portal.PHINS_BALANCE_SHEET))
+    held_wallet = copy.deepcopy(dict(portal.HEALTH_WALLETS[customer_id]))
+    held_sheet = copy.deepcopy(dict(portal.PHINS_BALANCE_SHEET))
+    baselines = _baselines('health_wallets', 'balance_sheet')
+
+    first = portal.process_claim_payment_to_wallet(claim_id, customer_id, 250.0, 'tester')
+    assert first['success'] is True, first
+    assert wait_for_ledger_saves()
+    paid_wallet = _row('health_wallets', customer_id)
+    paid_sheet = _row('balance_sheet', BALANCE_SHEET_ID)
+    assert paid_wallet[0]['balance'] == 250.0
+    assert paid_sheet[0]['claims_reserve'] == RESERVE - 250.0
+
+    wallet = dict.__getitem__(portal.HEALTH_WALLETS, customer_id)
+    wallet.clear()
+    wallet.update(held_wallet)
+    dict.clear(portal.PHINS_BALANCE_SHEET)
+    dict.update(portal.PHINS_BALANCE_SHEET, held_sheet)
+    _as_a_process_that_did_not_store_them(baselines)
+    marked = []
+
+    second = portal.process_claim_payment_to_wallet(
+        claim_id, customer_id, 250.0, 'tester', mark_paid=marked.append)
+
+    assert second['success'] is True, second
+    assert second['already_posted'] is True
+    assert second['balance_sheet_tx'] is None and second['customer_tx'] is None
+    assert second['new_wallet_balance'] == 250.0
+    assert marked == [second]
+    assert portal._claim_payment_references(second) == {
+        'payment_reference': first['payment_reference'],
+        'balance_sheet_tx_id': first['balance_sheet_tx']['tx_id'],
+        'customer_tx_id': first['customer_tx']['id'],
+        'nft_token_id': first['customer_tx']['nft_token_id'],
+    }
+    assert wait_for_ledger_saves()
+    assert _row('health_wallets', customer_id) == paid_wallet
+    assert _row('balance_sheet', BALANCE_SHEET_ID) == paid_sheet
+    assert len(_accounting_entries(claim_id)) == 1
 
 
 def test_the_claims_route_answers_503_and_the_claim_stays_approved(admin, monkeypatch):
@@ -443,6 +504,35 @@ def test_a_release_that_is_not_stored_leaves_the_request_held(db_mode, withdrawa
 
     assert paid['status'] == 'paid_out'
     assert _stored('wallet_withdrawals', withdrawal_id)['status'] == 'paid_out'
+    assert len(_payout_tokens(withdrawal_id)) == 1
+
+
+def test_a_release_another_process_has_paid_is_refused_as_not_held(db_mode, withdrawal_books, monkeypatch):
+    """This process still holds the request as held; the stored one is paid out."""
+    withdrawal_id = _filed(400.0)
+    _after_window(monkeypatch)
+    portal.save_ledger_data()
+    held = copy.deepcopy(dict(portal.WALLET_WITHDRAWALS[withdrawal_id]))
+    baselines = _baselines('wallet_withdrawals')
+
+    paid = withdrawals.release(withdrawal_id, actor='acct', role='accountant', reference='WIRE-1')
+    assert paid['status'] == 'paid_out'
+    assert wait_for_ledger_saves()
+    stored = _row('wallet_withdrawals', withdrawal_id)
+    assert stored[0]['status'] == 'paid_out'
+
+    record = dict.__getitem__(portal.WALLET_WITHDRAWALS, withdrawal_id)
+    record.clear()
+    record.update(held)
+    _as_a_process_that_did_not_store_them(baselines)
+
+    for _ in range(2):
+        with pytest.raises(withdrawals.WithdrawalError) as refused:
+            withdrawals.release(withdrawal_id, actor='acct2', role='accountant', reference='WIRE-2')
+        assert refused.value.code == 'not_held' and refused.value.status == 409
+
+    assert wait_for_ledger_saves()
+    assert _row('wallet_withdrawals', withdrawal_id) == stored
     assert len(_payout_tokens(withdrawal_id)) == 1
 
 

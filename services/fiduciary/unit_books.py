@@ -14,6 +14,10 @@ Inside ``money_uow`` a thread works on its own copy:
   row in the unit's transaction (compare-and-swap on the row's checksum);
 - the process books take the change only after the transaction is stored.
 
+A record another process stored after this one last did is read from its
+sealed row, so the unit decides on the record as it is stored. The process's
+own record is left as it is unless the unit writes to it.
+
 A record may be changed by another thread while a unit holds a copy of it.
 The unit's change is then merged onto the newer value: a counter takes the
 unit's difference, a list takes the unit's appended rows, and a field both
@@ -273,6 +277,9 @@ class _Overlay:
         base = self.base_plain(key)
         if base is not _ABSENT:
             before = _snapshot(base)
+            moved = self._row_stored_elsewhere(key, before)
+            if moved is not _ABSENT:
+                before = moved
             self.loaded[key] = before
             self.records[key] = copy.deepcopy(before)
             return self.records[key]
@@ -282,6 +289,33 @@ class _Overlay:
         self.loaded[key] = row
         self.records[key] = copy.deepcopy(row)
         return self.records[key]
+
+    def _row_stored_elsewhere(self, key: Any, held: Any) -> Any:
+        """The sealed row, when another process stored it after this one last did.
+
+        The unit then reads the stored record. What this process still holds
+        is the record as it was before that write, and a question asked of it
+        (is this claim paid? is this request still held?) would be answered
+        "no" for something that is already stored.
+
+        ``_ABSENT`` when the row is this process's own, or when this process
+        has also changed the record since: the unit keeps the held record
+        then, and a write to it is refused at commit.
+        """
+        if not self.state.store:
+            return _ABSENT
+        row = self.state.read_row(self.label, key)
+        if row is None:
+            return _ABSENT
+        payload, checksum = self.state.verified(self.label, key, row)
+        known = self.state.baseline(self.label).get(str(key))
+        if checksum == known:
+            return _ABSENT
+        held_digest = _digest(held)
+        if checksum == held_digest or held_digest != known:
+            return _ABSENT
+        self.row_seen[key] = checksum
+        return payload
 
     def _unobserved_row(self, key: Any) -> Any:
         """A sealed row for a record this process does not hold.
