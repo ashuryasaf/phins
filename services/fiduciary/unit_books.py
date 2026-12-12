@@ -20,11 +20,17 @@ own record is left as it is unless the unit writes to it.
 
 A record may be changed by another thread while a unit holds a copy of it.
 The unit's change is then merged onto the newer value: a counter takes the
-unit's difference, a list takes the unit's appended rows, and a field both
-sides set differently refuses the unit (``reason='conflict'``). The same
-merge runs when another process has moved the sealed row and this process
-holds nothing newer. A merge that would take a balance below zero refuses
-the unit.
+unit's difference (also when both sides arrive at the same number, which is
+two movements), a list takes the unit's appended rows, and a field both
+sides set differently refuses the unit (``reason='conflict'``). A merge that
+would take a balance below zero refuses the unit.
+
+When another process stored the sealed row after the unit read the record,
+the balance sheet is merged the same way, because it is shared counters that
+every payout moves. A keyed record (a wallet, a withdrawal, a token, an
+investment account) refuses the unit instead: what the unit decided on it
+(is this claim on the wallet? is this request still held?) was decided on an
+older record, and the operation is sent again.
 
 Limits. ``values()`` and ``items()`` hand out the records as the process
 holds them, without copying, unless the unit has already loaded that key:
@@ -181,10 +187,10 @@ def three_way(target: Any, loaded: Any, final: Any, path: str = '') -> Any:
         if _same(target, loaded):
             return final
         raise MergeConflict(path, 'list_shortened')
-    if _same(target, loaded) or _same(target, final):
+    if _same(target, loaded):
         return final
-    if loaded is _ABSENT:
-        raise MergeConflict(path, 'set_on_both_sides')
+    # A number is a counter: two writers that each moved it by the same
+    # amount leave it equal on both sides, and that is two movements.
     if _is_number(target) and _is_number(loaded) and _is_number(final):
         if isinstance(target, int) and isinstance(loaded, int) and isinstance(final, int):
             merged_number: Any = target + (final - loaded)
@@ -193,6 +199,10 @@ def three_way(target: Any, loaded: Any, final: Any, path: str = '') -> Any:
         if merged_number < 0 <= target and final >= 0:
             raise MergeConflict(path, 'below_zero')
         return merged_number
+    if _same(target, final):
+        return final
+    if loaded is _ABSENT:
+        raise MergeConflict(path, 'set_on_both_sides')
     raise MergeConflict(path)
 
 
@@ -484,6 +494,13 @@ class _UnitState:
                 pass
             elif base_value is _ABSENT or base_digest == known:
                 # Another process moved the row and this one holds nothing newer.
+                if not overlay.single and row_checksum != overlay.row_seen.get(key):
+                    # The unit decided on a record that has since been stored
+                    # differently (the same claim, bill or request may be on
+                    # it now). The sheet is shared counters and is merged.
+                    raise _unit_error(
+                        f'{label} {key}: the sealed row moved after the unit read it', 'conflict',
+                    )
                 target = row_payload
                 on_base = False
             else:

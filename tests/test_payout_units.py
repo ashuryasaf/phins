@@ -362,6 +362,52 @@ def _a_claim_another_process_has_paid():
     return customer_id, claim_id, first, paid_wallet, paid_sheet
 
 
+def test_a_claim_another_process_pays_while_this_one_is_paying_is_not_paid_twice(db_mode, monkeypatch):
+    """The wallet row was stored with the claim on it after this unit read the wallet."""
+    customer_id, claim_id, first, paid_wallet, paid_sheet = _a_claim_another_process_has_paid()
+    # The stored books as they were before either process paid.
+    held_wallet = copy.deepcopy(dict(dict.__getitem__(portal.HEALTH_WALLETS, customer_id)))
+    held_sheet = copy.deepcopy(dict(portal.PHINS_BALANCE_SHEET))
+    _seal('health_wallets', customer_id, held_wallet)
+    _seal('balance_sheet', BALANCE_SHEET_ID, held_sheet)
+    post_legs = portal._post_claim_legs
+
+    def the_other_process_stores_first(*args, **kwargs):
+        result = post_legs(*args, **kwargs)
+        assert result['success'] is True and not result.get('already_posted'), result
+        # Stored in this transaction: SQLite lets no other connection write during a unit.
+        _seal('health_wallets', customer_id, paid_wallet[0], remember=False)
+        _seal('balance_sheet', BALANCE_SHEET_ID, paid_sheet[0], remember=False)
+        return result
+
+    monkeypatch.setattr(portal, '_post_claim_legs', the_other_process_stores_first)
+
+    second = portal.process_claim_payment_to_wallet(claim_id, customer_id, 250.0, 'tester')
+
+    assert second['success'] is False, second
+    assert second['error'] == 'money_unit_failed' and second['reason'] == 'conflict'
+    assert wait_for_ledger_saves()
+    assert _stored('health_wallets', customer_id) == held_wallet
+    assert _stored('balance_sheet', BALANCE_SHEET_ID) == held_sheet
+    assert dict.__getitem__(portal.HEALTH_WALLETS, customer_id) == held_wallet
+    assert dict(portal.PHINS_BALANCE_SHEET) == held_sheet
+
+    # Sent again once the other payment is stored: marked paid, posted once.
+    monkeypatch.setattr(portal, '_post_claim_legs', post_legs)
+    _seal('health_wallets', customer_id, paid_wallet[0], remember=False)
+    _seal('balance_sheet', BALANCE_SHEET_ID, paid_sheet[0], remember=False)
+    marked = []
+
+    third = portal.process_claim_payment_to_wallet(
+        claim_id, customer_id, 250.0, 'tester', mark_paid=marked.append)
+
+    assert third['success'] is True and third['already_posted'] is True, third
+    assert marked == [third]
+    assert wait_for_ledger_saves()
+    assert _row('health_wallets', customer_id) == paid_wallet
+    assert _row('balance_sheet', BALANCE_SHEET_ID) == paid_sheet
+
+
 def test_a_claim_another_process_has_paid_is_marked_paid_while_the_gate_is_closed(db_mode, monkeypatch):
     """The gate stops new cash; this claim's cash is already on the stored books."""
     customer_id, claim_id, first, paid_wallet, paid_sheet = _a_claim_another_process_has_paid()
