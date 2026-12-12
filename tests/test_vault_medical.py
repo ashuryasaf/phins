@@ -875,8 +875,9 @@ def test_the_page_says_a_checksum_matches_only_when_it_compared_it():
 
 _PAGE_STATE = """
     var customerId = 'CUST-A', uploading = false, lateFiles = [], staff = true, reportRequests = 0,
-        reportShown = { key: null, request: 0 };
+        reportShown = { key: null, request: 0 }, activeTab = 'medical';
     const elements = {}, statuses = {}, rendered = [], renderedDocuments = [], posts = [], reportCalls = [], waiting = [];
+    function modelChanged() {}
     function $(id) { return elements[id] || (elements[id] = { disabled: false, value: '' }); }
     function isStaff() { return staff; }
     function setStatus(id, text, kind) { statuses[id] = { text, kind: kind || '' }; }

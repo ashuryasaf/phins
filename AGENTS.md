@@ -24,7 +24,7 @@ PHINS is a Python platform built around:
 - security utilities in `security/`
 - scheduled tasks in `scheduler/`
 - operational scripts in `scripts/`
-- both `tests/test_*.py` (324 files) and root-level `test_*.py` (11 files)
+- both `tests/test_*.py` (327 files) and root-level `test_*.py` (11 files)
 - one generalized job queue (`services/agent_job_queue.py`, table
  `document_processing_jobs`, rows keyed by `subject_type`/`subject_id` and
  `submitted_by`; retries, dead-letter, idempotency keys, handler registry —
@@ -547,6 +547,7 @@ Preferred file-by-task:
 | Fiduciary durability (wallets / NFT / BS) | `services/fiduciary/` (`unit_books.py` is the table-first path inside a money unit, see U12), `database/fiduciary_models.py`, `database/repositories/fiduciary_repository.py`; tests in `tests/test_fiduciary_store.py`, `tests/test_fiduciary_unit_books.py` |
 | Customer data vault / assessment pipeline (design, 1→9.5) | plan `docs/plans/2026-12-10-customer-data-vault-assessment-pipeline.md`; measured baseline `python3 scripts/run_data_assessment_baseline.py` (synthetic corpus through `AssessmentCenterService.upload_and_assess`, isolated temp dirs, `--self-check` for the scorer); the Mislaka file set listed in the plan is not edited |
 | Medical portfolio from uploaded documents (first vault report) | `services/vault/{reading,medical_vocab,medical_extract,medical_report}.py`, `web_portal/api_customer_vault.py` (`GET /api/vault/customer/{id\|me}/reports/medical`: the customer's own, or the roles in `MEDICAL_STAFF_ROLES` (admin / underwriting / claims) with an audit row, refused with 503 when no audit service is bound or it raises; actuary and analyst refused), `/vault-report.html`. Assembled on request from the stored bytes and writes nothing. It lists what the document service lists: in the web server that record is in process memory (D1 in `docs/plans/2026-12-10-customer-data-vault-assessment-pipeline.md`), so the report is empty after a restart until the vault object store (U2) lands. A file whose SHA-256 differs is withheld, a document is the customer's on the ID number, or on the name together with the date of birth (a name alone or a date of birth alone is not enough and its facts go to review), another person's document is held and adds nothing, a denied or a relative's condition is never the customer's, a value that fails its check goes to review as printed, and the report carries no risk score. The national ID is compared through `customer_identity_service.matches` and only its last four are shown: every fact name, key, quote and printed value, and the document heading, pass the document's mask (`_masker`: the patient ID as printed, then any run of seven or more digits), and a held document's heading is not shown. A condition row is one vocabulary concept, else one printed code in full, else one printed name (`_condition_key`); a code category is not a key. Every condition a diagnosis line names is a fact. A printed code goes to the vocabulary's most specific condition for it; when the line does not name that condition, the named row takes the vocabulary's code and the coded condition goes to review until a document names it. A laboratory row is refused only when its value is an identifier, not when an ID is elsewhere on the row. A PDF is read from its own text, else by OCR, never from strings in its raw bytes; pages past the reader's limit and the stored documents past `MAX_DOCUMENTS` are stated in the report, not passed over. The staff role list on the page equals `MEDICAL_STAFF_ROLES`. After an upload the page compares the SHA-256 of the bytes it sent with the checksum the report lists for the `document_id` the upload returned; it says a checksum matches only for a file it compared, names a stored copy that differs or is withheld, and writes nothing. Its header uses the pill navigation (`phins-nav-pills` in `phins-surface.css`) and carries the voice button (`<body data-phins-vqa="header">`, `placeVoiceBar` in `ui-clarity.js`; a page that does not ask keeps the floating button). Bump `READER_VERSION` / `EXTRACTOR_VERSION` / `VOCAB_VERSION` / `REPORT_VERSION` when output changes; tests in `tests/test_vault_medical.py` |
+| Private model reader (court papers, credit reports, payslips, policy schedules) | `services/vault/model_reader.py` (what is sent, what is kept), `services/vault/model_reader_store.py` (sealed store, one-at-a-time queue, overview), `prompts/vault/model_reader_v1.py`, `schemas/vault_model_facts.json`, `web_portal/api_customer_vault.py` (`GET /api/vault/customer/{id\|me}/model-reader`, `GET .../model-reader/status`, `POST .../model-reader/read`), the Other documents tab of `/vault-report.html`. Off until `PHINS_VAULT_MODEL_ENDPOINT` and `PHINS_VAULT_MODEL_NAME` are set; the address is HTTP on this machine or HTTPS (`assert_safe_provider_url`), and the assessment AI's settings are never used. The model returns an item name, a value and a line. Document type, ownership, and the cautions (denied, alleged, family member, hidden number) are rules. Identity numbers and any run of seven or more digits are hidden before a line is sent, so a long policy or account number is kept as its last four. A value is kept only when it is written on the cited line as a whole figure or whole words (a value of six or more characters that only one other line carries is kept there with a note); what is not kept is recorded with the reason and shown to staff. Every kept item is `proposed` with `extractor=model:<name>`; nothing accepts it and it does not enter the medical portfolio. A medical document, a document of no listed type, and a document that carries another person's identity number are not sent. A reading is stored only when every part of the document was answered and at least one returned item was kept; otherwise it is a failed reading, nothing is stored, and staff can ask again. It is written once per customer, document bytes, model and prompt (`VMR-…`, `agent_artifacts` `vault_model_reader` / `model_reading` with the database on, process memory otherwise), encrypted through `security.vault` (not stored without a vault key) and sealed; a row, seal or content mismatch is withheld and never replaced, and a new model or prompt adds a reading beside the earlier one. Reads run one at a time on a thread in the web process, so a restart drops queued reads. The request is on the audit trail before the document is queued (503 otherwise); a customer cannot start one. Measure with `PHINS_VAULT_MODEL_ENDPOINT=… PHINS_VAULT_MODEL_NAME=… python3 scripts/run_vault_model_reader_eval.py`; tests in `tests/test_vault_model_reader.py` |
 | Customer intro / invitation landing | `web_portal/static/join.html`; films `join_intro_*` on the media Customer relations tab; briefs in `services/solution_video_blueprints.py` (`JOIN_INTRO_OUTLINES`, `JOIN-` campaigns) |
 | Document archive / durability probe | `services/customer_document_vault_service.py`, `services/document_durability_agent.py` |
 | Unified business plan / investor deck (`/business-plan.html`) | `services/business_plan_model.py` (factor register, `compute_plan`, `ROUND_SEED_ILS` / `ROUND_PRE_MONEY_ILS` — the one writer for seed / pre-money; `appraisal.sensitivity` grid), `services/business_plan_document.py` (narrative, placeholders, founder block, HTML/Markdown renderers), `services/business_plan_charts.py` (chart + Gantt specs read from the plan dict; one layout engine → inline SVG for HTML and `?charts=1`, reportlab Drawing for the PDF; Markdown carries `<!-- phins-chart {json} -->` directives plus a data table), `services/business_plan_sources.py` (figure lineage + research registry kept byte-equal with the pitch-dashboard `sourceRegistry`), `services/business_plan_portrait.py` (Pillow-processed founder portrait), `services/investor_deck_video.py` (Part II paragraph scenes; the plan is not written), `web_portal/server.py` (`GET /api/business-plan/model[?charts=1]`, `GET /api/business-plan/founder-portrait`); then `python3 scripts/build_business_plan.py` and `python3 scripts/generate_investor_pdfs.py --only unified-business-plan`; tests in `tests/test_business_plan.py` |
@@ -666,7 +667,7 @@ Preferred file-by-task:
 |- scripts/                             # operational utilities
 |  |- run_agent_eval.py                 # golden sets + decision replay CLI
 |  `- entrypoint.sh                     # container dispatcher (serve/cron/worker/db-init)
-|- tests/                               # 324 test files
+|- tests/                               # 327 test files
 |  `- golden/<agent>/*.json             # frozen agent outputs ({name, input, expected})
 |- docs/
 |  |- platform_data_architecture.md
@@ -1354,6 +1355,18 @@ Environment variables commonly used:
   and do not receive those shares. `/cyber-security.html` reads
   `unauthorized_use` on `GET /api/security/dashboard` (denial ring, login
   bursts, malicious-attempt count). The desk page is `/admin-desk.html`.
+- **Vault model reader:** `PHINS_VAULT_MODEL_ENDPOINT` (OpenAI-compatible
+  chat-completions address; `http://` only for `127.0.0.1`, `localhost` or
+  `::1`, otherwise `https://`), `PHINS_VAULT_MODEL_NAME`. The reader is off
+  unless both are set. `PHINS_VAULT_MODEL_API_KEY` (optional; no
+  `Authorization` header when empty), `PHINS_VAULT_MODEL_TIMEOUT` (seconds
+  per request, default 300, 5–3600), `PHINS_VAULT_MODEL_MAX_TOKENS` (reply
+  cap, default 4000), `PHINS_VAULT_MODEL_BATCH_LINES` (lines per request,
+  default 60, 5–400). The runtime must honour `response_format` of type
+  `json_schema`. Calls go through the external-call gateway (budget,
+  breaker, retry) as agent `vault_model_reader`; they are kept out of its
+  response cache, so document lines are not held there and a second try
+  asks the model again
 - **Transcription:** `PHINS_TRANSCRIPTION_PROVIDER`
  (`openai_compatible`|`disabled`), `PHINS_TRANSCRIPTION_ENDPOINT`,
  `PHINS_TRANSCRIPTION_API_KEY`, `PHINS_TRANSCRIPTION_MODEL`
@@ -1551,7 +1564,7 @@ Important test harness facts:
   change re-renders them (the page fetches `?charts=1` and swaps the SVG).
   `RESEARCH_SOURCES` must stay identical to the pitch-dashboard
   `sourceRegistry`; the test parses both
-- 324 test files under `tests/`, 11 root-level `test_*.py` files
+- 327 test files under `tests/`, 11 root-level `test_*.py` files
 
 Docs-only changes usually do not need tests, but they do require verifying that
 referenced files, commands, paths, and ports still exist.
@@ -1691,4 +1704,4 @@ If you update this file again:
 
 ---
 
-Last updated: November 25, 2026
+Last updated: December 11, 2026

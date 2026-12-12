@@ -126,6 +126,57 @@ class AgentArtifactRepository(BaseRepository):
             return 'mismatch', None
         return 'ok', payload
 
+    def insert_new(self, artifact_id: str, *, agent_id: str, kind: str, payload: Any,
+                   subject_type: Optional[str] = None, subject_id: Optional[str] = None) -> bool:
+        """Insert the artifact only when no row has this id. Returns False when one does.
+
+        For write-once records: unlike :meth:`upsert`, an existing row is never
+        replaced, whatever its payload and whether or not its checksum holds.
+        """
+        text, digest = canonical_payload(payload)
+        try:
+            if self.session.get(AgentArtifact, artifact_id) is not None:
+                return False
+            self.session.add(AgentArtifact(
+                id=artifact_id, agent_id=agent_id, kind=kind,
+                subject_type=subject_type, subject_id=subject_id,
+                payload_json=text, checksum=digest,
+            ))
+            self.session.commit()
+            return True
+        except IntegrityError:
+            # Another writer inserted the id between the check and the commit.
+            self.session.rollback()
+            return False
+        except SQLAlchemyError as exc:
+            logger.error("agent_artifacts insert failed for %s: %s", artifact_id, exc)
+            self.session.rollback()
+            raise
+
+    def checked_for_subject(self, agent_id: str, kind: str, subject_type: str,
+                            subject_id: str) -> List[Tuple[str, str, Optional[Any]]]:
+        """``(id, 'ok' | 'mismatch', payload)`` for every artifact about one subject.
+
+        A row whose checksum fails is listed as ``mismatch`` with no payload,
+        so a caller can report it and refuse to write over it.
+        """
+        try:
+            rows = (self.session.query(AgentArtifact)
+                    .filter(AgentArtifact.agent_id == agent_id, AgentArtifact.kind == kind,
+                            AgentArtifact.subject_type == subject_type,
+                            AgentArtifact.subject_id == subject_id)
+                    .order_by(AgentArtifact.created_date.asc(), AgentArtifact.id.asc())
+                    .populate_existing()
+                    .all())
+        except SQLAlchemyError as exc:
+            logger.error("agent_artifacts load failed for %s/%s %s: %s", agent_id, kind, subject_id, exc)
+            raise
+        found: List[Tuple[str, str, Optional[Any]]] = []
+        for row in rows:
+            payload = self._verified(row)
+            found.append((row.id, 'ok' if payload is not None else 'mismatch', payload))
+        return found
+
     def read_sealed(self, artifact_id: str) -> Optional[Tuple[str, str]]:
         """``(payload_json, checksum)`` as stored now, or None when no row exists.
 

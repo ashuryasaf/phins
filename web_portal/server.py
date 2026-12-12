@@ -2252,6 +2252,7 @@ try:
     from web_portal.api_customer_vault import (
         API_PREFIXES as CUSTOMER_VAULT_API_PREFIXES,
         dispatch_get as api_customer_vault_get,
+        dispatch_post as api_customer_vault_post,
     )
     customer_vault_enabled = True
 except ImportError:
@@ -2259,12 +2260,14 @@ except ImportError:
         from api_customer_vault import (  # type: ignore
             API_PREFIXES as CUSTOMER_VAULT_API_PREFIXES,
             dispatch_get as api_customer_vault_get,
+            dispatch_post as api_customer_vault_post,
         )
         customer_vault_enabled = True
     except ImportError:
         customer_vault_enabled = False
         CUSTOMER_VAULT_API_PREFIXES = ()
         api_customer_vault_get = None
+        api_customer_vault_post = None
         print("Warning: Customer Vault API not available.")
 
 # U12 strangler: thin finance / fiduciary / MGA money surfaces.
@@ -49575,6 +49578,22 @@ For claims or questions, please contact:
                 self._set_json_headers(500)
                 self.wfile.write(json.dumps({'error': 'Internal server error'}).encode('utf-8'))
                 return
+
+        # Customer data vault (POST): staff send one document to the private model reader.
+        if customer_vault_enabled and api_customer_vault_post and path.startswith(CUSTOMER_VAULT_API_PREFIXES):
+            try:
+                try:
+                    vault_body = json.loads(body) if body else {}
+                except json.JSONDecodeError:
+                    vault_body = {}
+                status_code, response_data = api_customer_vault_post(path, session, vault_body)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("customer vault POST failed for %s", path)
+                status_code, response_data = 500, {'error': 'Internal server error'}
+            self._set_json_headers(status_code)
+            self.wfile.write(json.dumps(response_data, default=str).encode('utf-8'))
+            return
 
         # U12: thin finance / fiduciary / MGA POST dispatch (strangler).
         if (

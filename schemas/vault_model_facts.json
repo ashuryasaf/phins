@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "phins:schemas/vault_model_facts",
+  "title": "Vault model reader: items read from one document",
+  "description": "What a private model returns for a batch of numbered document lines. Each item is a proposal: services.vault.model_reader keeps it only when its value is written on the line it cites. The model is not asked whose fact it is, whether it is denied, or what kind of document it is; rules decide those.",
+  "type": "object",
+  "required": ["facts"],
+  "additionalProperties": false,
+  "properties": {
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["label", "value", "line"],
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Short English name of the item."
+          },
+          "value": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The words or figure copied from the line, unchanged."
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The number of the line the value is copied from."
+          }
+        }
+      }
+    }
+  }
+}

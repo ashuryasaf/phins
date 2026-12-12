@@ -67,6 +67,24 @@
     #report-frame { width: 100%; min-height: 640px; border: 1px solid #d5deec; border-radius: 12px; background: #f5f7fb; display: block; }
     .vault-empty { padding: 2.2rem 1rem; text-align: center; color: #5d6b84; font-size: 0.92rem; }
     #report-frame[hidden], .vault-empty[hidden] { display: none; }
+
+    .vault-tabs .tab.active { background: #0e2f63; border-color: #0e2f63; color: #fff; }
+    .model-doc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+    .model-doc-head .name { font-weight: 700; color: #12203a; word-break: break-word; unicode-bidi: plaintext; }
+    .model-doc-head .meta { color: #5d6b84; font-size: 0.78rem; margin-top: 4px; line-height: 1.5; }
+    .model-table-wrap { overflow-x: auto; margin-top: 0.8rem; }
+    .model-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    .model-table th { text-align: left; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: #5d6b84;
+      padding: 6px 8px; border-bottom: 2px solid #d5deec; white-space: nowrap; }
+    .model-table td { padding: 8px; border-bottom: 1px solid #e6ecf5; vertical-align: top; color: #12203a; }
+    .model-table td.value { font-weight: 700; unicode-bidi: plaintext; }
+    .model-table td.label { unicode-bidi: plaintext; }
+    .model-table td.line { color: #48566f; font-size: 0.8rem; unicode-bidi: plaintext; }
+    .model-table td.line b { color: #0e2f63; font-weight: 600; white-space: nowrap; }
+    .model-table td.notes { font-size: 0.78rem; color: #8a5a12; }
+    .model-dropped { margin-top: 0.8rem; font-size: 0.82rem; color: #48566f; }
+    .model-dropped summary { cursor: pointer; font-weight: 600; color: #0e2f63; }
+    #panel-medical[hidden], #panel-model[hidden] { display: none; }
   </style>
   <link rel="stylesheet" href="/phins-theme.css">
   <link rel="stylesheet" href="/phins-surface.css">
@@ -97,7 +115,8 @@
   </div>
 
   <div class="vault-tabs" role="tablist" aria-label="Report">
-    <button class="tab active" role="tab" aria-selected="true">Medical portfolio</button>
+    <button class="tab active" role="tab" aria-selected="true" id="tab-medical">Medical portfolio</button>
+    <button class="tab" role="tab" aria-selected="false" id="tab-model">Other documents <small>model proposals</small></button>
     <button class="tab" role="tab" disabled>Financial review <small>planned</small></button>
     <button class="tab" role="tab" disabled>Legal and claims <small>planned</small></button>
     <button class="tab" role="tab" disabled>Credit <small>planned</small></button>
@@ -118,9 +137,9 @@
       </div>
 
       <div class="vault-card" id="upload-card">
-        <h2>Upload medical documents</h2>
+        <h2 id="upload-title">Upload medical documents</h2>
         <div class="vault-drop" id="drop-zone">
-          Discharge summary, visit summary, laboratory report or prescription.<br>
+          <span id="upload-kinds">Discharge summary, visit summary, laboratory report or prescription.</span><br>
           PDF, scan or photo, Word, or text — English or Hebrew.
           <div style="margin-top:10px;">
             <input type="file" id="file-input" multiple hidden>
@@ -133,13 +152,13 @@
           withholds a file whose checksum no longer matches.</p>
       </div>
 
-      <div class="vault-card">
+      <div class="vault-card" id="doc-card">
         <h2>Documents in this report</h2>
         <ul class="vault-docs" id="doc-list"><li class="vault-hint">No report loaded.</li></ul>
       </div>
     </div>
 
-    <div>
+    <div id="panel-medical">
       <div class="vault-tiles" id="tiles"></div>
       <div class="vault-card">
         <div class="vault-report-head">
@@ -156,6 +175,33 @@
         <div class="vault-status" id="report-status" role="status"></div>
         <iframe id="report-frame" title="Medical portfolio" hidden></iframe>
         <div class="vault-empty" id="report-empty">Choose a customer to assemble the report.</div>
+      </div>
+    </div>
+
+    <div id="panel-model" hidden>
+      <div class="vault-tiles" id="model-tiles"></div>
+      <div class="vault-card">
+        <div class="vault-report-head">
+          <div>
+            <h2 style="margin:0;">Private model reader</h2>
+            <div class="seal" id="model-reader-line"></div>
+          </div>
+          <div><button class="vault-btn ghost" id="refresh-model">Load again</button></div>
+        </div>
+        <div class="vault-status" id="model-status" role="status"></div>
+        <p class="vault-hint">Court papers, credit reports, payslips and policy schedules are read by a language model
+          at the address set for this platform, and nowhere else. A value is kept only when it is written on the line
+          the model cites; the item name is the model's own wording. Every item is a proposal until staff or a second
+          source confirms it. Medical documents are read by the medical rules and are not sent to a model.
+          Identity numbers are hidden before a line is sent.</p>
+      </div>
+      <div id="model-documents"></div>
+      <div class="vault-card" id="model-others-card" hidden>
+        <h2>Documents not sent to a model</h2>
+        <ul class="vault-docs" id="model-others"></ul>
+      </div>
+      <div class="vault-card" id="model-empty-card">
+        <div class="vault-empty" id="model-empty">Choose a customer to see what was read.</div>
       </div>
     </div>
   </div>
@@ -176,6 +222,10 @@
   var uploading = false;
   var lateFiles = [];
   var documentHtml = '';
+  var activeTab = 'medical';
+  var modelRequests = 0;
+  var modelShownFor = null;
+  var modelTimer = null;
 
   if (!TOKEN) { window.location.href = '/login.html'; return; }
 
@@ -247,9 +297,7 @@
     var frame = $('report-frame');
     frame.hidden = false;
     $('report-empty').hidden = true;
-    frame.onload = function () {
-      try { frame.style.height = (frame.contentDocument.documentElement.scrollHeight + 24) + 'px'; } catch (e) { /* keep min-height */ }
-    };
+    frame.onload = fitFrame;
     frame.srcdoc = documentHtml;
     $('print-report').disabled = false;
     $('open-document').disabled = false;
@@ -296,6 +344,224 @@
       return null;
     });
   }
+
+  // ── Other documents: what the private model reader proposed ────────────────
+
+  var UPLOAD_COPY = {
+    medical: ['Upload medical documents', 'Discharge summary, visit summary, laboratory report or prescription.'],
+    model: ['Upload documents', 'Statement of claim, credit report, payslip or policy schedule.']
+  };
+  var MODEL_STATES = {
+    read: ['ok', 'Read'], not_read: ['plain', 'Not read'], queued: ['review', 'Waiting to be read'],
+    reading: ['review', 'Being read'], failed: ['alert', 'Reading failed'], withheld: ['alert', 'Withheld']
+  };
+  var OWNER_STATES = { confirmed: ['ok', 'Customer confirmed'], held: ['alert', 'Held'], unconfirmed: ['review', 'Owner not confirmed'] };
+
+  // A report that loads while its tab is hidden has no height to measure, so the frame is sized again when it is shown.
+  function fitFrame() {
+    var frame = $('report-frame');
+    try {
+      var height = frame.contentDocument.documentElement.scrollHeight;
+      if (height) frame.style.height = (height + 24) + 'px';
+    } catch (e) { /* keep min-height */ }
+  }
+
+  function showTab(name) {
+    activeTab = name;
+    $('tab-medical').classList.toggle('active', name === 'medical');
+    $('tab-model').classList.toggle('active', name === 'model');
+    $('tab-medical').setAttribute('aria-selected', String(name === 'medical'));
+    $('tab-model').setAttribute('aria-selected', String(name === 'model'));
+    $('panel-medical').hidden = name !== 'medical';
+    $('panel-model').hidden = name !== 'model';
+    $('doc-card').hidden = name !== 'medical';
+    $('upload-title').textContent = UPLOAD_COPY[name][0];
+    $('upload-kinds').textContent = UPLOAD_COPY[name][1];
+    if (name === 'model' && modelShownFor !== reportKey()) loadModel();
+    if (name === 'medical') fitFrame();
+  }
+
+  function chip(pair) { return '<span class="vault-chip ' + pair[0] + '">' + esc(pair[1]) + '</span>'; }
+
+  function when(value) {
+    var date = new Date(value);
+    return isNaN(date) ? String(value || '') : date.toLocaleString();
+  }
+
+  function proposalRows(facts) {
+    return facts.map(function (fact) {
+      var where = 'line ' + fact.line + (fact.page ? ', page ' + fact.page : '');
+      return '<tr><td class="label">' + esc(fact.label) + '</td><td class="value">' + esc(fact.value) + '</td>' +
+        '<td class="line"><b>' + esc(where) + '</b> ' + esc(fact.snippet) + '</td>' +
+        '<td class="notes">' + (fact.cautions || []).map(esc).join('<br>') + '</td>' +
+        '<td><span class="vault-chip review">Proposal</span></td></tr>';
+    }).join('');
+  }
+
+  function modelDocument(doc, reader) {
+    var state = MODEL_STATES[doc.state] || ['plain', doc.state];
+    var owner = OWNER_STATES[(doc.owner || {}).status] || ['plain', 'Owner not checked'];
+    var reading = doc.reading;
+    var meta = [esc(doc.type_label) + (doc.type_evidence ? ' · ' + esc(doc.type_evidence) : ''),
+      'SHA-256 ' + esc(String(doc.sha256).slice(0, 16)) + '…'];
+    var notes = [];
+    if (doc.state_reason) notes.push(esc(doc.state_reason));
+    var html = '';
+    if (reading) {
+      meta.push('read ' + esc(when(reading.read_at)) + ' by ' + esc(reading.method.model) + ' · ' +
+        esc(reading.facts.length) + ' kept, ' + esc(reading.dropped_count) + ' not kept · ' + esc(reading.seconds) + ' s' +
+        ' · reading sha256 ' + esc(String(reading.record_sha256).slice(0, 16)) + '…');
+      if (!doc.by_current_model && reader.enabled) notes.push('This reading is by an earlier model or prompt. It is kept as it was.');
+      if (doc.other_readings) notes.push(esc(doc.other_readings) + (doc.other_readings === 1 ? ' other reading is' : ' other readings are') + ' stored for this document.');
+      if (doc.progress === 'queued' || doc.progress === 'reading') notes.push('A reading by the current model is ' + (doc.progress === 'queued' ? 'waiting.' : 'under way.'));
+      if (doc.progress === 'failed') notes.push('The reading by the current model failed: ' + esc(doc.progress_reason));
+      var coverage = reading.coverage || {};
+      (coverage.not_sent || []).forEach(function (part) {
+        notes.push('Lines ' + esc(part.from) + ' to ' + esc(part.to) + ' were not read: ' + esc(part.reason) + '.');
+      });
+      if (coverage.lines_cut) notes.push(esc(coverage.lines_cut) + ' long lines were sent in part.');
+      html += reading.facts.length
+        ? '<div class="model-table-wrap"><table class="model-table"><thead><tr><th>Item (model\'s wording)</th><th>Value</th>' +
+          '<th>Where it is written</th><th>Read with care</th><th>Status</th></tr></thead><tbody>' +
+          proposalRows(reading.facts) + '</tbody></table></div>'
+        : '<p class="vault-hint">The model returned nothing that could be found on the line it cited.</p>';
+      if (reading.dropped && reading.dropped.length) {
+        html += '<details class="model-dropped"><summary>Returned by the model and not kept (' + esc(reading.dropped.length) +
+          ')</summary><div class="model-table-wrap"><table class="model-table"><thead><tr><th>Item</th><th>Value</th>' +
+          '<th>Cited line</th><th>Why it was not kept</th></tr></thead><tbody>' +
+          reading.dropped.map(function (item) {
+            return '<tr><td class="label">' + esc(item.label) + '</td><td class="label">' + esc(item.value) + '</td><td>' +
+              esc(item.cited_line == null ? '' : item.cited_line) + '</td><td>' + esc(item.reason) + '</td></tr>';
+          }).join('') + '</tbody></table></div></details>';
+      }
+    } else if (doc.state === 'queued' || doc.state === 'reading') {
+      html += '<p class="vault-hint">A reading takes minutes on a machine without a graphics card. This page checks for it and shows it when it is stored.</p>';
+    } else if (doc.state === 'not_read' && reader.enabled && !isStaff()) {
+      html += '<p class="vault-hint">This document is stored and has not been read. Underwriting or claims staff start a reading; what the model returns is then listed here as proposals.</p>';
+    }
+    var button = doc.can_request
+      ? '<button class="vault-btn' + (reading ? ' ghost' : ' gold') + '" data-read-document="' + esc(doc.document_id) + '">' +
+        (reading ? 'Read with the current model' : (doc.state === 'failed' ? 'Try again' : 'Read with the private model')) + '</button>'
+      : '';
+    return '<div class="vault-card" data-model-document="' + esc(doc.document_id) + '"><div class="model-doc-head"><div>' +
+      '<div class="name">' + esc(doc.file_name) + '</div>' +
+      '<div class="meta">' + chip(state) + ' ' + chip(owner) + '</div>' +
+      '<div class="meta">' + meta.join('<br>') + '</div>' +
+      (notes.length ? '<div class="meta">' + notes.join('<br>') + '</div>' : '') +
+      '</div><div>' + button + '</div></div>' + html + '</div>';
+  }
+
+  function renderModel(view) {
+    var reader = view.reader || {}, summary = view.summary || {};
+    var eligible = view.documents.filter(function (doc) { return doc.eligible; });
+    var others = view.documents.filter(function (doc) { return !doc.eligible; });
+    $('model-tiles').innerHTML = [
+      tile(summary.documents_the_model_may_read + ' of ' + summary.documents, 'Documents a model may read'),
+      tile(summary.documents_read, 'Read'),
+      tile(summary.proposals, 'Proposals'),
+      tile(eligible.reduce(function (sum, doc) { return sum + (doc.reading ? doc.reading.dropped_count : 0); }, 0), 'Returned and not kept'),
+      tile(others.length, 'Not sent to a model'),
+      tile(summary.readings_withheld, 'Readings withheld', summary.readings_withheld > 0)
+    ].join('');
+    $('model-reader-line').textContent = reader.enabled
+      ? 'on · ' + reader.model + (reader.where ? ' · at ' + reader.where : '')
+      : 'off' + (reader.reason ? ' · ' + reader.reason : '');
+    $('model-documents').innerHTML = eligible.map(function (doc) { return modelDocument(doc, reader); }).join('');
+    $('model-others').innerHTML = others.map(function (doc) {
+      return '<li><div class="name">' + esc(doc.file_name) + '</div><div class="meta">' + esc(doc.reason) + '</div></li>';
+    }).join('');
+    $('model-others-card').hidden = !others.length;
+    $('model-empty-card').hidden = eligible.length > 0;
+    $('model-empty').textContent = view.documents.length
+      ? 'None of this customer\'s documents is a court paper, a credit report, a payslip or a policy schedule.'
+      : 'No documents are stored for this customer.';
+    var waiting = eligible.some(function (doc) {
+      return ['queued', 'reading'].indexOf(doc.state) !== -1 || ['queued', 'reading'].indexOf(doc.progress) !== -1;
+    });
+    if (waiting) watchModel(view.customer_id);
+  }
+
+  function modelTarget(asked) { return isStaff() ? encodeURIComponent(asked) : 'me'; }
+
+  function loadModel() {
+    if (!customerId && isStaff()) { setStatus('model-status', 'Choose a customer first.', 'error'); return Promise.resolve(); }
+    if (!isStaff() && role !== 'customer') return Promise.resolve();
+    var asked = reportKey(), request = ++modelRequests;
+    clearTimeout(modelTimer);
+    setStatus('model-status', 'Loading what was read…');
+    return api('/api/vault/customer/' + modelTarget(asked) + '/model-reader').then(function (response) {
+      return response.json().then(function (body) { return { ok: response.ok, status: response.status, body: body }; });
+    }).then(function (reply) {
+      if (reply.status === 401) { window.location.href = '/login.html'; return; }
+      // An answer for a customer who is no longer chosen, or an older answer, is not shown.
+      if (asked !== reportKey() || request !== modelRequests) return;
+      if (!reply.ok) { setStatus('model-status', reply.body.error || 'The readings could not be loaded.', 'error'); return; }
+      modelShownFor = asked;
+      renderModel(reply.body);
+      setStatus('model-status', reply.body.reader.enabled
+        ? 'Loaded ' + new Date().toLocaleTimeString() + '.'
+        : 'The private model reader is off. Readings stored earlier are still shown.', reply.body.reader.enabled ? 'ok' : '');
+    }).catch(function () {
+      if (asked === reportKey() && request === modelRequests) setStatus('model-status', 'The readings could not be loaded.', 'error');
+    });
+  }
+
+  // Waits for the readings in progress, then loads the stored result once.
+  function watchModel(asked) {
+    clearTimeout(modelTimer);
+    modelTimer = setTimeout(function () {
+      if (activeTab !== 'model' || modelShownFor !== reportKey()) return;
+      api('/api/vault/customer/' + modelTarget(reportKey()) + '/model-reader/status').then(function (response) {
+        return response.ok ? response.json() : null;
+      }).then(function (body) {
+        if (!body || modelShownFor !== reportKey()) return;
+        var busy = (body.documents || []).some(function (doc) { return doc.state === 'queued' || doc.state === 'reading'; });
+        if (busy) watchModel(asked); else loadModel();
+      }).catch(function () { watchModel(asked); });
+    }, 4000);
+  }
+
+  function requestRead(documentId, button) {
+    var asked = reportKey();
+    button.disabled = true;
+    setStatus('model-status', 'Sending the document to the model reader…');
+    api('/api/vault/customer/' + encodeURIComponent(asked) + '/model-reader/read', {
+      method: 'POST', body: JSON.stringify({ document_id: documentId })
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (body) { return { ok: response.ok, body: body }; });
+    }).then(function (reply) {
+      if (asked !== reportKey()) return;
+      if (!reply.ok) {
+        button.disabled = false;
+        setStatus('model-status', reply.body.error || 'The document was not sent.', 'error');
+        return;
+      }
+      return loadModel();
+    }).catch(function () {
+      button.disabled = false;
+      if (asked === reportKey()) setStatus('model-status', 'The document was not sent.', 'error');
+    });
+  }
+
+  // A different customer, or new files: what the tab shows is no longer theirs or no longer whole.
+  function modelChanged() {
+    modelShownFor = null;
+    clearTimeout(modelTimer);
+    $('model-documents').innerHTML = '';
+    $('model-tiles').innerHTML = '';
+    $('model-others-card').hidden = true;
+    $('model-empty-card').hidden = false;
+    $('model-empty').textContent = 'Loading…';
+    if (activeTab === 'model') loadModel();
+  }
+
+  $('tab-medical').addEventListener('click', function () { showTab('medical'); });
+  $('tab-model').addEventListener('click', function () { showTab('model'); });
+  $('refresh-model').addEventListener('click', loadModel);
+  $('model-documents').addEventListener('click', function (event) {
+    var button = event.target.closest ? event.target.closest('[data-read-document]') : null;
+    if (button && isStaff()) requestRead(button.getAttribute('data-read-document'), button);
+  });
 
   function readBytes(file) {
     return new Promise(function (resolve, reject) {
@@ -373,6 +639,8 @@
     if (isStaff() && !customerId) { setStatus('upload-status', 'Choose a customer first.', 'error'); return Promise.resolve(); }
     // Every file of this upload is stored for, and compared with the report of, the customer chosen now.
     var owner = customerId, stored = [], failed = [];
+    // The category is a filing label. Which reader a document goes to is decided from what is written in it.
+    var category = activeTab === 'model' ? 'general' : 'medical';
     lateFiles = [];
     holdCustomer(true);
     setStatus('upload-status', 'Storing 0 of ' + files.length + '…');
@@ -382,7 +650,7 @@
         return sha256Hex(buffer).then(function (digest) { chosen = digest; return toBase64(buffer); });
       }).then(function (data) {
         return api('/api/assessment-center/upload', { method: 'POST', body: JSON.stringify({
-          file_name: file.name, file_data_b64: data, mime_type: file.type || '', category: 'medical', customer_id: owner
+          file_name: file.name, file_data_b64: data, mime_type: file.type || '', category: category, customer_id: owner
         }) });
       }).then(function (response) {
         // The answer is always read to its end: it names the stored document, and a
@@ -401,6 +669,7 @@
     }).then(function (report) {
       var summary = uploadSummary(stored, failed.concat(lateFiles), report);
       setStatus('upload-status', summary.message, summary.kind);
+      if (stored.length) modelChanged();
     }).then(function () { holdCustomer(false); }, function () { holdCustomer(false); });
   }
 
@@ -430,12 +699,14 @@
     if (uploading) return;
     customerId = $('customer-id').value.trim() || $('customer-select').value;
     loadReport();
+    modelChanged();
   });
   $('customer-select').addEventListener('change', function () {
     if (uploading) { this.value = customerId; return; }
     $('customer-id').value = '';
     customerId = this.value;
     loadReport();
+    modelChanged();
   });
 
   function start() {
@@ -455,7 +726,9 @@
           $('own-label').textContent = 'This role cannot open a customer\'s medical portfolio. Underwriting, claims and admin can.';
           $('upload-card').hidden = true;
           $('refresh-report').disabled = true;
+          $('refresh-model').disabled = true;
           $('report-empty').textContent = 'Not available for this role.';
+          $('model-empty').textContent = 'Not available for this role.';
         }
         return;
       }
@@ -478,11 +751,13 @@
             select.value = wanted;
             if (select.value !== wanted) $('customer-id').value = wanted;
             loadReport();
+            modelChanged();
           }
         });
     });
   }
 
+  if (new URL(window.location.href).searchParams.get('tab') === 'model') showTab('model');
   start();
 })();
 </script>

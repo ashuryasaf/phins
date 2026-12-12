@@ -106,5 +106,6 @@ from prompts.assessment import narrative_v2  # noqa: E402,F401
 from prompts.assessment import onboarding_v1  # noqa: E402,F401
 from prompts.assessment import service_v1  # noqa: E402,F401
 from prompts.assessment import termination_v1  # noqa: E402,F401
+from prompts.vault import model_reader_v1  # noqa: E402,F401
 
 __all__ = ["PromptTemplate", "register_prompt", "get_prompt", "list_prompts"]
