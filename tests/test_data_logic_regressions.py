@@ -59,6 +59,48 @@ def test_algo_trading_live_history_preserves_crypto_pair_separator(monkeypatch):
     assert "ETHUSD" not in fake_platform.crypto_calls
 
 
+def test_algo_indicators_read_crypto_bars_from_the_crypto_endpoint(monkeypatch):
+    """BTC and ETH are also the tickers of listed funds: the stock endpoint is not asked for a coin."""
+    from services.investment_portfolio_service import AssetClass
+
+    class FakeTradingPlatform:
+        is_connected = True
+
+        def __init__(self):
+            self.stock_calls = []
+            self.crypto_calls = []
+
+        def _bars(self, base):
+            return [{"date": f"2026-12-{day:02d}T00:00:00Z", "open": base, "high": base + 2, "low": base - 2,
+                     "close": base + day, "volume": 10.0} for day in range(1, 14)]
+
+        def get_bars(self, symbol, timeframe, limit):
+            self.stock_calls.append(symbol)
+            return self._bars(700.0)
+
+        def get_historical_bars(self, symbol, timeframe="1Day", limit=500, **_):
+            self.crypto_calls.append(symbol)
+            return self._bars(48000.0)
+
+    fake_platform = FakeTradingPlatform()
+    monkeypatch.setattr(trading_platform_module, "get_trading_platform", lambda: fake_platform)
+
+    service = AlgoTradingService.__new__(AlgoTradingService)
+    service.portfolio_service = SimpleNamespace(MARKET_DATA={
+        "BTC": {"class": AssetClass.CRYPTO}, "SPY": {"class": AssetClass.INDEX},
+    })
+
+    for symbol in ("BTC", "ETH/USD"):
+        coin = service._try_ai_engine_indicators(symbol)
+        assert coin is not None and coin.current_price == 48013.0
+    assert fake_platform.crypto_calls == ["BTC", "ETH/USD"]
+    assert fake_platform.stock_calls == []
+
+    fund = service._try_ai_engine_indicators("SPY")
+    assert fund is not None and fund.current_price == 713.0
+    assert fake_platform.stock_calls == ["SPY"]
+
+
 def test_run_server_seeds_sample_data_when_db_init_already_done():
     import web_portal.server as server
 

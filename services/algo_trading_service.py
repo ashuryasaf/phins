@@ -612,6 +612,17 @@ class AlgoTradingService:
         self.indicators_cache[symbol] = indicators
         return indicators
 
+    def _is_crypto(self, symbol: str) -> bool:
+        """A pair written with a slash, or a symbol the portfolio book lists as crypto."""
+        if "/" in symbol:
+            return True
+        try:
+            from services.investment_portfolio_service import AssetClass
+        except ImportError:
+            return False
+        book = getattr(self.portfolio_service, "MARKET_DATA", None) or {}
+        return (book.get(symbol) or {}).get("class") == AssetClass.CRYPTO
+
     def _try_ai_engine_indicators(self, symbol: str) -> TechnicalIndicators | None:
         """Use the AI trading engine from trading-terminal for live Alpaca indicators."""
         try:
@@ -622,9 +633,12 @@ class AlgoTradingService:
             if not tp.is_connected:
                 return None
 
-            is_crypto = "/" in symbol
-            fetch_sym = symbol.replace("/", "") if is_crypto else symbol
-            bars = tp.get_bars(fetch_sym, "1Day", 100)
+            if self._is_crypto(symbol):
+                # Crypto bars have their own endpoint. The stock endpoint reads
+                # the name as a ticker, and BTC and ETH are also listed funds.
+                bars = tp.get_historical_bars(symbol, "1Day", limit=100)
+            else:
+                bars = tp.get_bars(symbol, "1Day", 100)
             if not bars or len(bars) < 5:
                 return None
 
