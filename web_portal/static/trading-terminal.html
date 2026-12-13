@@ -141,7 +141,7 @@
     </div>
     <div class="status">
         <span><span class="status-dot" id="brokerDot"></span><span id="brokerStatus">Connecting...</span></span>
-        <span title="Broker API latency"><span class="status-dot" id="dataDot"></span><span id="dataStatus">Data</span></span>
+        <span title="Market data API"><span class="status-dot" id="dataDot"></span><span id="dataStatus">Data</span></span>
         <span id="latencyBadge" style="color:var(--muted);font-size:16px;" title="Alpaca API latency"></span>
         <span id="clock" style="color:var(--gold);"></span>
         <button class="hdr-btn" id="keyBtn" onclick="promptKey()">KEY</button>
@@ -604,8 +604,14 @@ async function checkBrokerHealth() {
             st.style.color = 'var(--red)';
             lat.textContent = '';
         }
-        $('dataDot').className = 'status-dot ' + (d.connected ? 'on' : 'off');
-        $('dataStatus').textContent = d.connected ? 'Alpaca' : 'Offline';
+        // Keys being set is not a data connection: the label follows the market-data API's own answer.
+        const feed = (d.data || {}).stocks || {};
+        $('dataDot').className = 'status-dot ' + (d.data_alive ? 'on' : 'off');
+        $('dataStatus').textContent = d.data_alive ? 'Alpaca' : (d.connected ? 'Data unreachable' : 'Offline');
+        $('dataStatus').style.color = d.data_alive ? '' : 'var(--red)';
+        $('dataStatus').title = d.data_alive
+            ? 'Last ' + feed.symbol + ' trade ' + feed.traded_at
+            : (feed.error ? 'Market data: ' + feed.error : '');
     } catch(e) {
         brokerAlive = false;
     }

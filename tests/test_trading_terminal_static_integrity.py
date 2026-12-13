@@ -79,3 +79,11 @@ def test_autopilot_table_shows_mode_and_execute_is_gated_by_halt():
     assert "<th>Mode</th>" in content
     assert "b.mode === 'shadow'" in content
     assert "if (apHalted) { showToast('Trading is halted. Resume before executing.', 'error'); return; }" in content
+
+
+def test_data_label_follows_the_market_data_api_not_the_keys():
+    content = TRADING_TERMINAL_PATH.read_text(encoding="utf-8")
+
+    assert "$('dataDot').className = 'status-dot ' + (d.data_alive ? 'on' : 'off');" in content
+    assert "d.data_alive ? 'Alpaca' : (d.connected ? 'Data unreachable' : 'Offline')" in content
+    assert "$('dataStatus').textContent = d.connected ? 'Alpaca' : 'Offline';" not in content
