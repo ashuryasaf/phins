@@ -1859,7 +1859,11 @@ async function loadScanner() {
         </tr>`;
     });
     html += '</tbody></table>';
-    html += `<div style="color:var(--muted);font-size:14px;margin-top:6px;">Source: Live Alpaca bars → AI Technical Engine | ${analyses.length} symbols scanned</div>`;
+    // A symbol with no analysis was not read: it is not counted as scanned, and no source is named for it.
+    const read = analyses.filter(a => a.analysis).length;
+    html += read
+        ? `<div style="color:var(--muted);font-size:14px;margin-top:6px;">Source: Alpaca bars → AI Technical Engine | ${read} of ${analyses.length} symbols read</div>`
+        : `<div style="color:var(--red);font-size:14px;margin-top:6px;">No symbol could be read from Alpaca (${analyses.length} asked).</div>`;
     $('scannerPanel').innerHTML = html;
 }
 

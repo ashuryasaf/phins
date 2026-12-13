@@ -121,3 +121,12 @@ def test_the_equity_chart_loads_without_a_click():
 
     assert "event.target" not in body
     assert "b.classList.toggle('active'" in body
+
+
+def test_the_scanner_counts_only_the_symbols_it_read():
+    content = TRADING_TERMINAL_PATH.read_text(encoding="utf-8")
+
+    assert "const read = analyses.filter(a => a.analysis).length;" in content
+    assert "${read} of ${analyses.length} symbols read" in content
+    assert "No symbol could be read from Alpaca" in content
+    assert "${analyses.length} symbols scanned" not in content
