@@ -211,11 +211,17 @@ def filter_overview_assets_to_live(assets: Optional[List[Dict[str, Any]]],
     return filtered
 
 
-def price_history_is_live(history: Optional[List[Dict[str, Any]]], min_live_bars: int = 15) -> bool:
-    """True only when enough bars are not portfolio_seed placeholders."""
+def price_history_is_live(history: Optional[List[Dict[str, Any]]], min_live_bars: int = 15,
+                          symbol: str = '') -> bool:
+    """True only when enough bars are not portfolio_seed placeholders.
+
+    The newest of those bars is not live when its market date is past the
+    quote-age limit. A bar with no date is not judged.
+    """
     if not history:
         return False
     live_bars = 0
+    latest = None
     for bar in history:
         if not isinstance(bar, dict):
             continue
@@ -224,7 +230,12 @@ def price_history_is_live(history: Optional[List[Dict[str, Any]]], min_live_bars
         if safe_float(bar.get('price')) <= 0:
             continue
         live_bars += 1
-    return live_bars >= min_live_bars
+        latest = bar
+    if live_bars < min_live_bars or not latest:
+        return False
+    from services.market_data_service import MarketDataService
+    market_date = latest.get('date') or latest.get('timestamp')
+    return not MarketDataService(cache_ttl_seconds=0).close_too_old(symbol, market_date)
 
 
 def build_live_extended_market(live_quotes: Optional[Dict[str, Any]],
@@ -244,7 +255,8 @@ def build_live_extended_market(live_quotes: Optional[Dict[str, Any]],
             'change_24h': row.get('change_24h', 0),
             'volume': 0,
             'market_cap': 0,
-            'is_live': True,
+            # A last good price kept after a rejected update is a cached price.
+            'is_live': row.get('is_live', True),
             'provider': row.get('source') or 'live',
         })
     gainers = len([a for a in assets if safe_float(a.get('change_24h')) > 0])
@@ -39393,7 +39405,7 @@ For claims or questions, please contact:
             from dataclasses import asdict
             from services.algo_trading_service import TechnicalIndicators
             history = list(algo_trading_service.price_history.get(symbol) or [])
-            if not price_history_is_live(history):
+            if not price_history_is_live(history, symbol=symbol):
                 payload = asdict(TechnicalIndicators(
                     symbol=symbol,
                     timestamp=datetime.now().isoformat(),

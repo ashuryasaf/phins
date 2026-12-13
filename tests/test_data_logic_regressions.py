@@ -101,6 +101,92 @@ def test_algo_indicators_read_crypto_bars_from_the_crypto_endpoint(monkeypatch):
     assert fake_platform.stock_calls == ["SPY"]
 
 
+def test_indicators_do_not_use_an_alpaca_close_the_quote_path_rejected(monkeypatch):
+    """A latest bar older than the quote-age limit is not the current price.
+
+    Market overview prices a symbol from ``calculate_indicators``. When a
+    fallback quote put that symbol in ``prices``, the synced close is the one
+    shown; the Alpaca close the quote path left out is not.
+    """
+    from collections import deque
+    from datetime import datetime, timedelta, timezone
+
+    def _day(days_ago: int) -> str:
+        return (datetime.now(timezone.utc).date() - timedelta(days=days_ago)).isoformat()
+
+    old = _day(13)
+    fresh = _day(0)
+    rejected_close = 658.03
+    synced_close = 741.20
+
+    class FakeTradingPlatform:
+        is_connected = True
+
+        def __init__(self, close: float, day: str):
+            self.close = close
+            self.day = day
+
+        def get_bars(self, symbol, timeframe, limit):
+            return [
+                {
+                    "date": f"{self.day}T05:00:00Z",
+                    "open": self.close,
+                    "high": self.close + 1,
+                    "low": self.close - 1,
+                    "close": self.close,
+                    "volume": 10.0,
+                }
+                for _ in range(8)
+            ]
+
+        def get_historical_bars(self, symbol, timeframe="1Day", limit=500, **_):
+            return self.get_bars(symbol, timeframe, limit)
+
+    stale = FakeTradingPlatform(rejected_close, old)
+    monkeypatch.setattr(trading_platform_module, "get_trading_platform", lambda: stale)
+
+    service = AlgoTradingService.__new__(AlgoTradingService)
+    service.portfolio_service = SimpleNamespace(MARKET_DATA={})
+    service.indicators_cache = {}
+    service.signals = {}
+
+    assert service._try_ai_engine_indicators("SPY") is None
+    # Crypto is not on the quote-age table, so an old coin bar is unchanged.
+    assert service._try_ai_engine_indicators("BTC/USD") is not None
+
+    service.price_history = {
+        "SPY": deque(
+            [{"price": synced_close, "volume": 1.0, "timestamp": fresh, "source": "live"}] * 20
+        )
+    }
+    indicators = service.calculate_indicators("SPY", live_only=True)
+    assert indicators.current_price == synced_close
+
+    service.price_history = {
+        "SPY": deque(
+            [{"price": rejected_close, "volume": 1.0, "timestamp": f"{old}T05:00:00Z", "source": "alpaca"}] * 20
+        )
+    }
+    assert service._symbol_history_is_live("SPY") is False
+    assert service.calculate_indicators("SPY", live_only=True).current_price == 0
+    assert all(row["symbol"] != "SPY" for row in service.get_market_overview()["assets"])
+
+    # Inside the limit, the Alpaca close is still the indicator price.
+    monkeypatch.setattr(
+        trading_platform_module,
+        "get_trading_platform",
+        lambda: FakeTradingPlatform(synced_close, _day(5)),
+    )
+    accepted = service._try_ai_engine_indicators("SPY")
+    assert accepted is not None and accepted.current_price == synced_close
+    monkeypatch.setattr(
+        trading_platform_module,
+        "get_trading_platform",
+        lambda: FakeTradingPlatform(rejected_close, _day(6)),
+    )
+    assert service._try_ai_engine_indicators("SPY") is None
+
+
 def test_run_server_seeds_sample_data_when_db_init_already_done():
     import web_portal.server as server
 

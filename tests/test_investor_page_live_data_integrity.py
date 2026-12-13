@@ -208,6 +208,33 @@ def test_a_kept_last_good_price_is_not_called_live_and_an_old_quote_is_not_serve
     }) == {}
 
 
+def test_extended_market_keeps_a_held_price_from_being_called_live():
+    """The algo page hides a row only when ``is_live`` is false."""
+    from datetime import datetime, timedelta, timezone
+
+    from web_portal.server import build_live_extended_market, price_history_is_live
+
+    payload = build_live_extended_market({
+        "prices": {"SPY": 741.2, "BTC": 48000.0},
+        "quotes": {
+            "SPY": {"status": "ok", "source": "alpaca", "asset_class": "equity", "name": "SPY"},
+            "BTC": {"status": "stale_last_good", "source": "coingecko", "asset_class": "crypto", "name": "Bitcoin"},
+        },
+    })
+    by_symbol = {row["symbol"]: row for row in payload["assets"]}
+    assert by_symbol["SPY"]["is_live"] is True
+    assert by_symbol["BTC"]["is_live"] is False
+
+    old = (datetime.now(timezone.utc).date() - timedelta(days=13)).isoformat()
+    fresh = datetime.now(timezone.utc).date().isoformat()
+    stale_bars = [{"price": 658.03, "timestamp": f"{old}T05:00:00Z", "source": "alpaca"}] * 20
+    fresh_bars = [{"price": 741.2, "timestamp": fresh, "source": "live"}] * 20
+    assert price_history_is_live(stale_bars, symbol="SPY") is False
+    assert price_history_is_live(fresh_bars, symbol="SPY") is True
+    # Callers that do not name a symbol still treat an undated series as live.
+    assert price_history_is_live([{"price": 512.10, "source": "alpaca"}] * 20) is True
+
+
 def test_system_status_reads_the_alpaca_keys_the_broker_client_reads(monkeypatch):
     """Production reported ``alpaca: false`` while Alpaca quotes were being served: the flag read ALPACA_ENABLED."""
     import web_portal.server as portal

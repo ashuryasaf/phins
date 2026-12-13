@@ -550,6 +550,14 @@ class AlgoTradingService:
             ]
             if len(history) < 15:
                 return TechnicalIndicators(symbol=symbol, timestamp=datetime.now().isoformat())
+        last = history[-1] if history else None
+        if isinstance(last, dict) and self._close_too_old(
+            symbol, last.get("date") or last.get("timestamp")
+        ):
+            # The last close is the bar the quote path leaves out of prices.
+            # A synced quote appended after it carries today's timestamp.
+            return TechnicalIndicators(symbol=symbol, timestamp=datetime.now().isoformat())
+
         prices = [h["price"] for h in history]
         volumes = [h.get("volume", 0) for h in history]
 
@@ -623,6 +631,11 @@ class AlgoTradingService:
         book = getattr(self.portfolio_service, "MARKET_DATA", None) or {}
         return (book.get(symbol) or {}).get("class") == AssetClass.CRYPTO
 
+    def _close_too_old(self, symbol: str, market_date: Any) -> bool:
+        """Same quote-age rule as the market-data service: an earlier session is not the current price."""
+        from services.market_data_service import MarketDataService
+        return MarketDataService(cache_ttl_seconds=0).close_too_old(symbol, market_date)
+
     def _try_ai_engine_indicators(self, symbol: str) -> TechnicalIndicators | None:
         """Use the AI trading engine from trading-terminal for live Alpaca indicators."""
         try:
@@ -640,6 +653,9 @@ class AlgoTradingService:
             else:
                 bars = tp.get_bars(symbol, "1Day", 100)
             if not bars or len(bars) < 5:
+                return None
+            # A bar the quote path marks too old is not this symbol's current close.
+            if self._close_too_old(symbol, bars[-1].get("date")):
                 return None
 
             techs = compute_technicals(bars)
@@ -2013,9 +2029,14 @@ class AlgoTradingService:
         return overview
 
     def _symbol_history_is_live(self, symbol: str, min_live_bars: int = 15) -> bool:
-        """True when enough bars are not portfolio_seed placeholders."""
+        """True when enough bars are not portfolio_seed placeholders.
+
+        The newest of those bars is not live when its market date is past the
+        quote-age limit. A bar with no date is not judged.
+        """
         history = self.price_history.get(symbol) or []
         live_bars = 0
+        latest = None
         for bar in history:
             if not isinstance(bar, dict):
                 continue
@@ -2027,7 +2048,10 @@ class AlgoTradingService:
             except (TypeError, ValueError):
                 continue
             live_bars += 1
-        return live_bars >= min_live_bars
+            latest = bar
+        if live_bars < min_live_bars or latest is None:
+            return False
+        return not self._close_too_old(symbol, latest.get("date") or latest.get("timestamp"))
 
     def _has_live_data(self) -> bool:
         """Check if any price history comes from live Alpaca data."""

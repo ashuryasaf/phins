@@ -712,6 +712,17 @@ class MarketDataService:
         age = self._age_days(market_date)
         return limit is not None and age is not None and age > limit
 
+    def close_too_old(self, symbol: str, market_date: Any) -> bool:
+        """True when ``market_date`` is past the quote-age limit for ``symbol``.
+
+        A slash pair is crypto and is not limited. A missing date is not judged,
+        the same as ``_enforce_integrity``.
+        """
+        raw = str(symbol or "").upper().strip()
+        if not raw or "/" in raw:
+            return False
+        return self._too_old(self._classify_symbol(raw), market_date)
+
     def _source_breakdown(self, quotes: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
         counts: Dict[str, int] = {}
         for quote in quotes.values():
