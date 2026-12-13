@@ -59,6 +59,293 @@ def test_algo_trading_live_history_preserves_crypto_pair_separator(monkeypatch):
     assert "ETHUSD" not in fake_platform.crypto_calls
 
 
+def test_algo_indicators_read_crypto_bars_from_the_crypto_endpoint(monkeypatch):
+    """BTC and ETH are also the tickers of listed funds: the stock endpoint is not asked for a coin."""
+    from services.investment_portfolio_service import AssetClass
+
+    class FakeTradingPlatform:
+        is_connected = True
+
+        def __init__(self):
+            self.stock_calls = []
+            self.crypto_calls = []
+
+        def _bars(self, base):
+            return [{"date": f"2026-12-{day:02d}T00:00:00Z", "open": base, "high": base + 2, "low": base - 2,
+                     "close": base + day, "volume": 10.0} for day in range(1, 14)]
+
+        def get_bars(self, symbol, timeframe, limit):
+            self.stock_calls.append(symbol)
+            return self._bars(700.0)
+
+        def get_historical_bars(self, symbol, timeframe="1Day", limit=500, **_):
+            self.crypto_calls.append(symbol)
+            return self._bars(48000.0)
+
+    fake_platform = FakeTradingPlatform()
+    monkeypatch.setattr(trading_platform_module, "get_trading_platform", lambda: fake_platform)
+
+    service = AlgoTradingService.__new__(AlgoTradingService)
+    service.portfolio_service = SimpleNamespace(MARKET_DATA={
+        "BTC": {"class": AssetClass.CRYPTO}, "SPY": {"class": AssetClass.INDEX},
+    })
+
+    for symbol in ("BTC", "ETH/USD"):
+        coin = service._try_ai_engine_indicators(symbol)
+        assert coin is not None and coin.current_price == 48013.0
+    assert fake_platform.crypto_calls == ["BTC", "ETH/USD"]
+    assert fake_platform.stock_calls == []
+
+    fund = service._try_ai_engine_indicators("SPY")
+    assert fund is not None and fund.current_price == 713.0
+    assert fake_platform.stock_calls == ["SPY"]
+
+
+def test_indicators_do_not_use_an_alpaca_close_the_quote_path_rejected(monkeypatch):
+    """A latest bar older than the quote-age limit is not the current price.
+
+    Market overview prices a symbol from ``calculate_indicators``. When a
+    fallback quote put that symbol in ``prices``, the synced close is the one
+    shown; the Alpaca close the quote path left out is not.
+    """
+    from collections import deque
+    from datetime import datetime, timedelta, timezone
+
+    def _day(days_ago: int) -> str:
+        return (datetime.now(timezone.utc).date() - timedelta(days=days_ago)).isoformat()
+
+    old = _day(13)
+    fresh = _day(0)
+    rejected_close = 658.03
+    synced_close = 741.20
+
+    class FakeTradingPlatform:
+        is_connected = True
+
+        def __init__(self, close: float, day: str):
+            self.close = close
+            self.day = day
+
+        def get_bars(self, symbol, timeframe, limit):
+            return [
+                {
+                    "date": f"{self.day}T05:00:00Z",
+                    "open": self.close,
+                    "high": self.close + 1,
+                    "low": self.close - 1,
+                    "close": self.close,
+                    "volume": 10.0,
+                }
+                for _ in range(8)
+            ]
+
+        def get_historical_bars(self, symbol, timeframe="1Day", limit=500, **_):
+            return self.get_bars(symbol, timeframe, limit)
+
+    stale = FakeTradingPlatform(rejected_close, old)
+    monkeypatch.setattr(trading_platform_module, "get_trading_platform", lambda: stale)
+
+    service = AlgoTradingService.__new__(AlgoTradingService)
+    service.portfolio_service = SimpleNamespace(MARKET_DATA={})
+    service.indicators_cache = {}
+    service.signals = {}
+
+    assert service._try_ai_engine_indicators("SPY") is None
+    # Crypto is not on the quote-age table, so an old coin bar is unchanged.
+    assert service._try_ai_engine_indicators("BTC/USD") is not None
+
+    service.price_history = {
+        "SPY": deque(
+            [{"price": synced_close, "volume": 1.0, "timestamp": fresh, "source": "live"}] * 20
+        )
+    }
+    indicators = service.calculate_indicators("SPY", live_only=True)
+    assert indicators.current_price == synced_close
+
+    service.price_history = {
+        "SPY": deque(
+            [{"price": rejected_close, "volume": 1.0, "timestamp": f"{old}T05:00:00Z", "source": "alpaca"}] * 20
+        )
+    }
+    assert service._symbol_history_is_live("SPY") is False
+    assert service.calculate_indicators("SPY", live_only=True).current_price == 0
+    assert all(row["symbol"] != "SPY" for row in service.get_market_overview()["assets"])
+
+    # Inside the limit, the Alpaca close is still the indicator price.
+    monkeypatch.setattr(
+        trading_platform_module,
+        "get_trading_platform",
+        lambda: FakeTradingPlatform(synced_close, _day(5)),
+    )
+    accepted = service._try_ai_engine_indicators("SPY")
+    assert accepted is not None and accepted.current_price == synced_close
+    monkeypatch.setattr(
+        trading_platform_module,
+        "get_trading_platform",
+        lambda: FakeTradingPlatform(rejected_close, _day(6)),
+    )
+    assert service._try_ai_engine_indicators("SPY") is None
+
+
+def _day(days_ago: int) -> str:
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc).date() - timedelta(days=days_ago)).isoformat()
+
+
+def _bare_algo(monkeypatch):
+    """An algo service with the trading platform disconnected, so indicators use local bars."""
+    class Disconnected:
+        is_connected = False
+
+    monkeypatch.setattr(trading_platform_module, "get_trading_platform", lambda: Disconnected())
+    service = AlgoTradingService.__new__(AlgoTradingService)
+    service.portfolio_service = SimpleNamespace(MARKET_DATA={})
+    service.indicators_cache = {}
+    service.signals = {}
+    service.bots = {}
+    service.orders = {}
+    service.price_history = {}
+    return service
+
+
+def test_seed_timestamps_are_not_session_closes(monkeypatch):
+    """A portfolio_seed bar is a placeholder, not an earlier session close.
+
+    The quote-age limit applies to a provider close. Seed bars dated at fill
+    time stay usable after that limit, including when they were appended after
+    a shorter live series and are now the last bar.
+    """
+    from collections import deque
+
+    service = _bare_algo(monkeypatch)
+    old = _day(10)
+    fresh = _day(0)
+    seed_price = 478.50
+    live_price = 741.20
+    service.price_history = {
+        "SPY": deque(
+            [{"price": seed_price, "volume": 0, "timestamp": old, "source": "portfolio_seed"}] * 50
+        )
+    }
+    seeded = service.calculate_indicators("SPY", live_only=False)
+    assert seeded.current_price == seed_price
+
+    service.price_history = {
+        "SPY": deque(
+            [{"price": live_price, "volume": 1.0, "timestamp": fresh, "source": "live"}] * 16
+            + [{"price": seed_price, "volume": 0, "timestamp": old, "source": "portfolio_seed"}] * 50
+        )
+    }
+    # The offline series still has a price. The live reading is the fresh close.
+    offline = service.calculate_indicators("SPY", live_only=False)
+    live = service.calculate_indicators("SPY", live_only=True)
+    assert offline.current_price == seed_price
+    assert live.current_price == live_price
+
+
+def test_indicators_route_does_not_call_a_seed_tail_live(monkeypatch):
+    """A short fresh series can pass the live gate while a seed is the last bar.
+
+    The route must report the live close, and must not label an empty reading live.
+    """
+    import json
+    import os
+    import urllib.request
+    from collections import deque
+
+    import web_portal.server as portal
+    from web_portal.server import price_history_is_live
+
+    service = portal.algo_trading_service
+    assert service is not None
+    symbol = "TAILSEED"
+    old = _day(10)
+    fresh = _day(0)
+    live_price = 741.20
+    history = (
+        [{"price": live_price, "volume": 1.0, "timestamp": fresh, "source": "live"}] * 16
+        + [{"price": 478.50, "volume": 0, "timestamp": old, "source": "portfolio_seed"}] * 50
+    )
+    assert price_history_is_live(history, symbol=symbol) is True
+
+    class Disconnected:
+        is_connected = False
+
+    monkeypatch.setattr(trading_platform_module, "get_trading_platform", lambda: Disconnected())
+    service.price_history[symbol] = deque(history)
+    try:
+        base = os.environ["TEST_BASE_URL"].rstrip("/")
+        with urllib.request.urlopen(f"{base}/api/algo/indicators?symbol={symbol}", timeout=20) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    finally:
+        service.price_history.pop(symbol, None)
+
+    assert body["is_live"] is True
+    assert body["current_price"] == live_price
+    assert isinstance(body["rsi_14"], (int, float))
+
+
+def test_missing_price_does_not_become_a_dca_buy(monkeypatch):
+    """A rejected close is an empty indicator set. Default RSI 50 is not a DCA buy."""
+    from collections import deque
+
+    from services.algo_trading_service import SignalType, TradingStrategy
+
+    class Book:
+        def __init__(self):
+            self.MARKET_DATA = {"SPY": {"price": 478.50}, "OSC": {"price": 100.0}}
+            self.invests = []
+
+        def invest(self, account_id, symbol, amount):
+            self.invests.append((account_id, symbol, amount))
+            return {"success": True}
+
+    book = Book()
+    service = _bare_algo(monkeypatch)
+    service.portfolio_service = book
+    old = _day(13)
+    fresh = _day(0)
+    service.price_history = {
+        "SPY": deque(
+            [{"price": 658.03, "volume": 1.0, "timestamp": f"{old}T05:00:00Z", "source": "alpaca"}] * 20
+        )
+    }
+
+    signal = service.generate_signal("SPY", TradingStrategy.DCA)
+    assert signal.signal_type == SignalType.HOLD
+    assert signal.confidence < 0.70
+    assert signal.is_live is False
+
+    bot = service.create_bot(
+        account_id="DCA-STALE",
+        name="Stale DCA",
+        strategy=TradingStrategy.DCA,
+        symbols=["SPY"],
+    )
+    assert service.run_bot_cycle(bot.bot_id) == []
+    assert book.invests == []
+
+    # A real price whose RSI is the same default 50 still buys. The guard is the missing price.
+    price = 100.0
+    bars = []
+    for i in range(30):
+        price += 1.0 if i % 2 == 0 else -1.0
+        bars.append({"price": price, "volume": 1.0, "timestamp": fresh, "source": "live"})
+    service.price_history["OSC"] = deque(bars)
+    live_signal = service.generate_signal("OSC", TradingStrategy.DCA)
+    assert live_signal.signal_type == SignalType.BUY
+    assert live_signal.confidence == 0.70
+    live_bot = service.create_bot(
+        account_id="DCA-LIVE",
+        name="Live DCA",
+        strategy=TradingStrategy.DCA,
+        symbols=["OSC"],
+    )
+    results = service.run_bot_cycle(live_bot.bot_id)
+    assert [row["action"] for row in results] == ["buy"]
+    assert book.invests == [("DCA-LIVE", "OSC", 100.0)]
+
+
 def test_run_server_seeds_sample_data_when_db_init_already_done():
     import web_portal.server as server
 

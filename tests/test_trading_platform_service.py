@@ -1,6 +1,8 @@
 import sys
 import types
 
+import pytest
+
 import web_portal
 
 from services.trading_platform_service import (
@@ -776,21 +778,194 @@ def test_connection_status_includes_alive_field(monkeypatch):
     monkeypatch.setenv("ALPACA_SECRET_KEY", "sk-test")
 
     monkeypatch.setattr(service, "_ping_broker", lambda: (True, 42.0, "ACTIVE"))
+    monkeypatch.setattr(service, "_probe_data", lambda: {
+        "stocks": {"ok": True, "symbol": "SPY", "price": 741.2, "traded_at": "2026-12-11T20:59:58Z",
+                   "age_seconds": 12.0, "latency_ms": 31.0, "error": None},
+        "crypto": {"ok": False, "symbol": "BTC/USD", "price": None, "traded_at": None,
+                   "age_seconds": None, "latency_ms": 30.0, "error": "HTTP 500"},
+    })
     status = service.get_connection_status()
     assert status["alive"] is True
     assert status["latency_ms"] == 42.0
     assert status["account_status"] == "ACTIVE"
+    assert status["data_alive"] is True
+    assert status["data"]["stocks"]["price"] == 741.2
+    assert status["data"]["crypto"]["error"] == "HTTP 500"
 
 
-def test_connection_status_not_connected_skips_ping():
+def test_connection_status_does_not_take_the_trading_api_for_the_data_api(monkeypatch):
+    """The account can answer while the market-data host does not: the two are reported apart."""
+    service = TradingPlatformService()
+    monkeypatch.setenv("ALPACA_API_KEY", "pk-test")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "sk-test")
+    monkeypatch.setattr(service, "_ping_broker", lambda: (True, 42.0, "ACTIVE"))
+    monkeypatch.setattr(service, "_probe_data", lambda: {
+        "stocks": {"ok": False, "error": "HTTP 403"}, "crypto": {"ok": True, "price": 48470.4},
+    })
+
+    status = service.get_connection_status()
+
+    assert status["connected"] is True and status["alive"] is True
+    assert status["data_alive"] is False
+
+
+def test_connection_status_not_connected_skips_ping(monkeypatch):
     service = TradingPlatformService()
     service._connected = False
     service._api_key = ""
     service._secret_key = ""
+    monkeypatch.setattr(service, "_reload_keys", lambda: None)
+    monkeypatch.setattr(service, "_probe_data", lambda: pytest.fail("no keys: nothing is asked of Alpaca"))
     status = service.get_connection_status()
     assert status["alive"] is False
     assert status["latency_ms"] is None
     assert status["connected"] is False
+    assert status["data_alive"] is False
+    assert status["data"] == {}
+
+
+class _DataAnswer:
+    def __init__(self, body, status_code=200):
+        self._body = body
+        self.status_code = status_code
+
+    def json(self):
+        return self._body
+
+
+def _keyed_service():
+    service = TradingPlatformService()
+    service._connected = True
+    service._api_key = "test-key"
+    service._secret_key = "test-secret"
+    return service
+
+
+def test_probe_data_reads_the_latest_stock_and_crypto_trade(monkeypatch):
+    import requests as _requests
+
+    service = _keyed_service()
+    asked = []
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        asked.append((url, dict(params or {})))
+        if "/v2/stocks/SPY/trades/latest" in url:
+            return _DataAnswer({"symbol": "SPY", "trade": {"p": 741.2, "t": "2026-12-11T20:59:58.123456789Z"}})
+        return _DataAnswer({"trades": {"BTC/USD": {"p": 48470.4, "t": "2026-12-13T07:28:01.5Z"}}})
+
+    monkeypatch.setattr(_requests, "get", fake_get)
+    report = service._probe_data()
+
+    assert asked[0] == ("https://data.alpaca.markets/v2/stocks/SPY/trades/latest", {"feed": "iex"})
+    assert asked[1] == ("https://data.alpaca.markets/v1beta3/crypto/us/latest/trades", {"symbols": "BTC/USD"})
+    stocks, crypto = report["stocks"], report["crypto"]
+    assert stocks["ok"] is True and stocks["price"] == 741.2
+    assert stocks["traded_at"] == "2026-12-11T20:59:58.123456789Z"
+    assert stocks["age_seconds"] is not None and stocks["age_seconds"] >= 0
+    assert crypto["ok"] is True and crypto["price"] == 48470.4
+    assert stocks["error"] is None and crypto["error"] is None
+
+
+def test_probe_data_names_a_refusal_an_empty_answer_and_a_failed_call(monkeypatch):
+    import requests as _requests
+
+    service = _keyed_service()
+    monkeypatch.setattr(_requests, "get", lambda url, headers=None, params=None, timeout=None: _DataAnswer({}, 401))
+    refused = service._probe_data()
+    assert refused["stocks"]["ok"] is False and refused["stocks"]["error"] == "HTTP 401"
+    assert refused["crypto"]["ok"] is False and refused["crypto"]["error"] == "HTTP 401"
+
+    monkeypatch.setattr(_requests, "get", lambda url, headers=None, params=None, timeout=None: _DataAnswer({"trade": None, "trades": {}}))
+    empty = service._probe_data()
+    assert empty["stocks"]["ok"] is False and empty["stocks"]["error"] == "no trade in the answer"
+    assert empty["crypto"]["ok"] is False and empty["crypto"]["price"] is None
+
+    def down(url, headers=None, params=None, timeout=None):
+        raise ConnectionError("https://data.alpaca.markets pk-test unreachable")
+
+    monkeypatch.setattr(_requests, "get", down)
+    failed = service._probe_data()
+    assert failed["stocks"]["ok"] is False
+    # The error names the kind of failure; the message, which can carry a URL or a key, is not copied.
+    assert failed["stocks"]["error"] == "ConnectionError"
+
+
+# ==================================================================
+# BARS: THE LATEST ONES, IN DATE ORDER
+# ==================================================================
+
+
+def _stock_bar(day, close):
+    return {"t": f"{day}T05:00:00Z", "o": close, "h": close, "l": close, "c": close, "v": 10, "vw": close, "n": 1}
+
+
+def test_get_bars_asks_for_the_newest_bars_and_returns_them_in_date_order(monkeypatch):
+    """Asked oldest first from a start 17 days back, ``limit=2`` returned the two oldest bars of the window."""
+    service = _keyed_service()
+    asked = {}
+
+    def fake_data_request(path, params=None):
+        asked["path"], asked["params"] = path, dict(params)
+        # Alpaca answers in the order asked for.
+        return {"bars": [_stock_bar("2026-12-11", 741.2), _stock_bar("2026-12-10", 738.0)], "next_page_token": "x"}
+
+    monkeypatch.setattr(service, "_data_request", fake_data_request)
+    bars = service.get_bars("spy", "1Day", 2)
+
+    assert asked["path"] == "/v2/stocks/SPY/bars"
+    assert asked["params"]["sort"] == "desc"
+    assert asked["params"]["limit"] == "2" and asked["params"]["start"]
+    assert [bar["date"][:10] for bar in bars] == ["2026-12-10", "2026-12-11"]
+    assert bars[-1]["close"] == 741.2
+
+
+def test_get_crypto_bars_sends_the_pair_as_written_with_a_start(monkeypatch):
+    """``BTC%2FUSD`` was encoded a second time by the HTTP client and refused: HTTP 400 invalid symbol."""
+    service = _keyed_service()
+    asked = []
+
+    def fake_data_request(path, params=None):
+        asked.append((path, dict(params)))
+        return {"bars": {"BTC/USD": [{"t": "2026-12-13T00:00:00Z", "c": 48470.4},
+                                     {"t": "2026-12-12T00:00:00Z", "c": 48010.0}]}}
+
+    monkeypatch.setattr(service, "_data_request", fake_data_request)
+
+    for written in ("BTC/USD", "btc"):
+        raw = service.get_crypto_bars(written, "1Day", 200)
+        path, params = asked[-1]
+        assert path == "/v1beta3/crypto/us/bars"
+        assert params["symbols"] == "BTC/USD"
+        assert params["sort"] == "desc" and params["limit"] == "200" and params["start"]
+        assert [bar["t"][:10] for bar in raw["bars"]["BTC/USD"]] == ["2026-12-12", "2026-12-13"]
+
+    monkeypatch.setattr(service, "_data_request", lambda path, params=None: None)
+    assert service.get_crypto_bars("BTC/USD") is None
+
+
+@pytest.mark.parametrize("symbol,path", [("SPY", "/v2/stocks/SPY/bars"), ("BTC/USD", "/v1beta3/crypto/us/bars")])
+def test_history_with_no_start_is_the_latest_bars_and_a_named_window_is_read_from_its_start(monkeypatch, symbol, path):
+    service = _keyed_service()
+    asked = []
+
+    def fake_data_request(request_path, params=None):
+        asked.append((request_path, dict(params)))
+        rows = [_stock_bar("2026-12-11", 3.0), _stock_bar("2026-12-10", 2.0), _stock_bar("2026-12-09", 1.0)]
+        if params["sort"] == "asc":
+            rows.reverse()
+        return {"bars": rows if symbol == "SPY" else {"BTC/USD": rows}, "next_page_token": "more"}
+
+    monkeypatch.setattr(service, "_data_request", fake_data_request)
+
+    latest = service.get_historical_bars(symbol, limit=2)
+    assert asked[-1][0] == path and asked[-1][1]["sort"] == "desc"
+    assert len(asked) == 1  # two bars were asked for and two arrived: no second page
+    assert [row["date"][:10] for row in latest] == ["2026-12-10", "2026-12-11"]
+
+    window = service.get_historical_bars(symbol, start="2026-12-09", end="2026-12-12", limit=2)
+    assert asked[-1][1]["sort"] == "asc"
+    assert asked[-1][1]["start"].startswith("2026-12-09")
+    assert [row["date"][:10] for row in window] == ["2026-12-09", "2026-12-10"]
 
 
 # ==================================================================

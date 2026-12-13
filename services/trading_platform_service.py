@@ -25,6 +25,7 @@ import time
 import threading
 import json
 import math
+import re
 from datetime import date, datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional, Tuple
@@ -175,18 +176,28 @@ class TradingPlatformService:
         return os.environ.get("ALPACA_PAPER", "true").lower() in ("1", "true", "yes")
 
     def get_connection_status(self) -> Dict[str, Any]:
-        """Diagnostic: show connection state and key configuration."""
+        """Diagnostic: show connection state and key configuration.
+
+        ``connected`` says only that keys are set. ``alive`` is the trading
+        API answering for the account. ``data_alive`` is the market-data API
+        answering with a stock trade; the two are separate hosts and can fail
+        apart, so one does not stand for the other.
+        """
         self._reload_keys()
         alive = False
         latency_ms = None
         account_status = None
+        data: Dict[str, Any] = {}
         if self._connected:
             alive, latency_ms, account_status = self._ping_broker()
+            data = self._probe_data()
         return {
             "connected": self._connected,
             "alive": alive,
             "latency_ms": latency_ms,
             "account_status": account_status,
+            "data_alive": bool((data.get("stocks") or {}).get("ok")),
+            "data": data,
             "api_key_set": bool(self._api_key),
             "api_key_prefix": self._api_key[:8] + "..." if len(self._api_key) > 8 else ("(empty)" if not self._api_key else "(short)"),
             "secret_key_set": bool(self._secret_key),
@@ -215,6 +226,45 @@ class TradingPlatformService:
         except Exception as e:
             latency_ms = round((time.time() - t0) * 1000, 1)
             return False, latency_ms, str(e)
+
+    def _probe_data(self) -> Dict[str, Any]:
+        """Ask the market-data API for the latest stock trade and the latest crypto trade.
+
+        Each answer carries the time of the trade itself, so a feed that
+        answers with an old trade is seen as old. Nothing is cached and
+        nothing is written.
+        """
+        probes = {
+            "stocks": (f"/v2/stocks/{_PROBE_STOCK}/trades/latest", {"feed": "iex"},
+                       lambda body: body.get("trade")),
+            "crypto": ("/v1beta3/crypto/us/latest/trades", {"symbols": _PROBE_CRYPTO},
+                       lambda body: (body.get("trades") or {}).get(_PROBE_CRYPTO)),
+        }
+        report: Dict[str, Any] = {}
+        for name, (path, params, pick) in probes.items():
+            symbol = _PROBE_STOCK if name == "stocks" else _PROBE_CRYPTO
+            row: Dict[str, Any] = {"ok": False, "symbol": symbol, "price": None, "traded_at": None,
+                                   "age_seconds": None, "latency_ms": None, "error": None}
+            t0 = time.time()
+            try:
+                resp = requests.get(f"{self._data_url}{path}", headers=self._headers(), params=params, timeout=5)
+                row["latency_ms"] = round((time.time() - t0) * 1000, 1)
+                if resp.status_code != 200:
+                    row["error"] = f"HTTP {resp.status_code}"
+                else:
+                    body = resp.json()
+                    trade = pick(body) if isinstance(body, dict) else None
+                    price = _sf((trade or {}).get("p"))
+                    if not isinstance(trade, dict) or not price or price <= 0:
+                        row["error"] = "no trade in the answer"
+                    else:
+                        row.update(ok=True, price=price, traded_at=trade.get("t"),
+                                   age_seconds=_age_seconds(trade.get("t")))
+            except Exception as exc:
+                row["latency_ms"] = round((time.time() - t0) * 1000, 1)
+                row["error"] = type(exc).__name__
+            report[name] = row
+        return report
 
     # ------------------------------------------------------------------
     # HTTP helpers
@@ -694,11 +744,19 @@ class TradingPlatformService:
         Historical bars from Alpaca Data API.
         timeframe: 1Min, 5Min, 15Min, 1Hour, 1Day, 1Week, 1Month
 
+        Returns the latest ``limit`` bars, oldest first, so ``bars[-1]`` is the
+        most recent bar Alpaca has.
+
         An explicit ``start`` is *always* sent. Alpaca's v2 bars endpoint
         only respects ``limit`` when paired with a ``start`` window — without
         it, the IEX free feed returns just the most recent bar, which is why
         the AI Copilot was producing "Insufficient market history (1 bar)"
         for symbols like NVDA whenever Alpaca was healthy.
+
+        The window is longer than ``limit`` bars, and Alpaca fills a page from
+        the start of the window in the order asked for. Asked oldest first, the
+        page ends ``limit`` bars after the start, days or weeks before today.
+        The bars are therefore asked newest first and put back in date order.
         """
         cache_key = f"bars:{symbol}:{timeframe}:{limit}"
         cached = self._cached(cache_key, 60.0)
@@ -716,7 +774,7 @@ class TradingPlatformService:
             "limit": str(limit),
             "feed": "iex",
             "adjustment": "raw",
-            "sort": "asc",
+            "sort": "desc",
             "start": start_iso,
         }
 
@@ -743,6 +801,7 @@ class TradingPlatformService:
                 "vwap": _sf(b.get("vw")),
                 "trade_count": b.get("n"),
             })
+        bars.sort(key=lambda bar: str(bar.get("date") or ""))
         self._set_cache(cache_key, bars)
         return bars
 
@@ -788,12 +847,14 @@ class TradingPlatformService:
     ) -> List[Dict[str, Any]]:
         feed_name = feed if feed in ("iex", "sip") else "iex"
         adj = adjustment if adjustment in ("raw", "split", "dividend", "all") else "all"
+        # A window the caller names is read from its start. With no start the
+        # caller wants the latest ``limit`` bars, so they are read from the end.
         params: Dict[str, Any] = {
             "timeframe": _alpaca_timeframe(timeframe),
             "limit": str(min(10000, limit)),
             "feed": feed_name,
             "adjustment": adj,
-            "sort": "asc",
+            "sort": "asc" if start else "desc",
             "start": _rfc3339(start) if start else _bars_start_iso(timeframe, limit),
         }
         if end:
@@ -812,11 +873,12 @@ class TradingPlatformService:
                 if norm:
                     collected.append(norm)
                 if len(collected) >= limit:
-                    return collected
+                    break
             token = raw.get("next_page_token")
-            if not token:
+            if not token or len(collected) >= limit:
                 break
             params["page_token"] = token
+        collected.sort(key=lambda row: str(row.get("date") or ""))
         return collected
 
     def _page_crypto_bars(
@@ -832,7 +894,7 @@ class TradingPlatformService:
             "symbols": pair,
             "timeframe": _alpaca_timeframe(timeframe),
             "limit": str(min(10000, limit)),
-            "sort": "asc",
+            "sort": "asc" if start else "desc",
         }
         if start:
             params["start"] = _rfc3339(start)
@@ -860,13 +922,13 @@ class TradingPlatformService:
                 if norm:
                     collected.append(norm)
                 if len(collected) >= limit:
-                    return collected
+                    break
             token = raw.get("next_page_token")
-            if not token:
+            if not token or len(collected) >= limit:
                 break
             params["page_token"] = token
         collected.sort(key=lambda row: str(row.get("date") or ""))
-        return collected[:limit]
+        return collected
 
     def get_historical_trades(
         self,
@@ -1140,8 +1202,27 @@ class TradingPlatformService:
     # ------------------------------------------------------------------
 
     def get_crypto_bars(self, symbol: str, timeframe: str = "1Day", limit: int = 100) -> Optional[Dict]:
-        loc = symbol.upper().replace("/", "%2F") if "/" in symbol else f"{symbol.upper()}%2FUSD"
-        return self._data_request(f"/v1beta3/crypto/us/bars", {"symbols": symbol.upper().replace("/", "%2F") if "/" in symbol else f"{symbol.upper()}/USD", "timeframe": timeframe, "limit": str(limit)})
+        """The latest ``limit`` crypto bars as Alpaca returns them, each pair's bars oldest first.
+
+        The pair is sent as written (``BTC/USD``); the HTTP client encodes it.
+        A ``start`` is sent because Alpaca otherwise answers with today's bar
+        only, and the bars are asked newest first for the reason given in
+        ``get_bars``.
+        """
+        pair = symbol.upper() if "/" in symbol else f"{symbol.upper()}/USD"
+        raw = self._data_request("/v1beta3/crypto/us/bars", {
+            "symbols": pair,
+            "timeframe": _alpaca_timeframe(timeframe),
+            "limit": str(limit),
+            "sort": "desc",
+            "start": _bars_start_iso(timeframe, limit),
+        })
+        bars_map = raw.get("bars") if isinstance(raw, dict) else None
+        if isinstance(bars_map, dict):
+            for rows in bars_map.values():
+                if isinstance(rows, list):
+                    rows.sort(key=lambda bar: str((bar or {}).get("t") or ""))
+        return raw
 
     def get_crypto_quotes(self, symbol: str, limit: int = 100) -> Optional[Dict]:
         sym = symbol.upper() if "/" in symbol else f"{symbol.upper()}/USD"
@@ -2586,6 +2667,28 @@ def _normalize_alpaca_bar(b: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "vwap": _sf(b.get("vw") if "vw" in b else b.get("vwap")),
         "trade_count": b.get("n") if "n" in b else b.get("trade_count"),
     }
+
+
+_PROBE_STOCK = "SPY"
+_PROBE_CRYPTO = "BTC/USD"
+
+
+def _age_seconds(stamp: Any) -> Optional[float]:
+    """Seconds since an RFC3339 time Alpaca returned; ``None`` when it cannot be read."""
+    text = str(stamp or "").strip()
+    if not text:
+        return None
+    # Alpaca writes nanoseconds; datetime reads microseconds.
+    match = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})?$", text)
+    if not match:
+        return None
+    fraction = (match.group(2) or "")[:7]
+    zone = "+00:00" if match.group(3) in (None, "Z") else match.group(3)
+    try:
+        moment = datetime.fromisoformat(match.group(1) + fraction + zone)
+    except ValueError:
+        return None
+    return round(max((datetime.now(timezone.utc) - moment).total_seconds(), 0.0), 1)
 
 
 def _bars_start_iso(timeframe: str, limit: int) -> str:

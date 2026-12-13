@@ -179,7 +179,10 @@ def build_live_market_payload(live_quotes: Optional[Dict[str, Any]]) -> Dict[str
             'name': quote.get('name') or symbol,
             'class': quote.get('asset_class') or quote.get('class') or '',
             'change_24h': safe_float(quote.get('change_24h', quote.get('change_pct', 0.0))),
-            'is_live': True,
+            # A last good price kept after a rejected update is a cached price, not a live one.
+            'is_live': status != 'stale_last_good',
+            'status': status or 'ok',
+            'quote_date': quote.get('date'),
             'source': quote.get('source') or provider,
         }
     return data
@@ -208,11 +211,17 @@ def filter_overview_assets_to_live(assets: Optional[List[Dict[str, Any]]],
     return filtered
 
 
-def price_history_is_live(history: Optional[List[Dict[str, Any]]], min_live_bars: int = 15) -> bool:
-    """True only when enough bars are not portfolio_seed placeholders."""
+def price_history_is_live(history: Optional[List[Dict[str, Any]]], min_live_bars: int = 15,
+                          symbol: str = '') -> bool:
+    """True only when enough bars are not portfolio_seed placeholders.
+
+    The newest of those bars is not live when its market date is past the
+    quote-age limit. A bar with no date is not judged.
+    """
     if not history:
         return False
     live_bars = 0
+    latest = None
     for bar in history:
         if not isinstance(bar, dict):
             continue
@@ -221,7 +230,12 @@ def price_history_is_live(history: Optional[List[Dict[str, Any]]], min_live_bars
         if safe_float(bar.get('price')) <= 0:
             continue
         live_bars += 1
-    return live_bars >= min_live_bars
+        latest = bar
+    if live_bars < min_live_bars or not latest:
+        return False
+    from services.market_data_service import MarketDataService
+    market_date = latest.get('date') or latest.get('timestamp')
+    return not MarketDataService(cache_ttl_seconds=0).close_too_old(symbol, market_date)
 
 
 def build_live_extended_market(live_quotes: Optional[Dict[str, Any]],
@@ -241,7 +255,8 @@ def build_live_extended_market(live_quotes: Optional[Dict[str, Any]],
             'change_24h': row.get('change_24h', 0),
             'volume': 0,
             'market_cap': 0,
-            'is_live': True,
+            # A last good price kept after a rejected update is a cached price.
+            'is_live': row.get('is_live', True),
             'provider': row.get('source') or 'live',
         })
     gainers = len([a for a in assets if safe_float(a.get('change_24h')) > 0])
@@ -11632,6 +11647,17 @@ REAL_TIME_CONFIG = {
     }
 }
 
+def _alpaca_keys_configured() -> bool:
+    """Whether the broker client holds keys. It reads the keys, not ALPACA_ENABLED, so the status reads them too.
+
+    Keys being set is not a live connection; that is `GET /api/terminal/health`.
+    """
+    try:
+        return bool(trading_platform_enabled and _trading_platform.is_connected)
+    except Exception:
+        return False
+
+
 def get_real_time_status() -> Dict[str, Any]:
     """Get status of all real-time connections"""
     return {
@@ -11641,7 +11667,7 @@ def get_real_time_status() -> Dict[str, Any]:
             'ach': REAL_TIME_CONFIG['banking']['ach']['enabled']
         },
         'trading': {
-            'alpaca': REAL_TIME_CONFIG['trading']['alpaca']['enabled'],
+            'alpaca': _alpaca_keys_configured(),
             'coinbase_pro': REAL_TIME_CONFIG['trading']['coinbase_pro']['enabled'],
             'interactive_brokers': REAL_TIME_CONFIG['trading']['interactive_brokers']['enabled']
         },
@@ -16009,7 +16035,7 @@ try:
     from services.trading_platform_service import get_trading_platform, ALPACA_API_KEY
     _trading_platform = get_trading_platform()
     trading_platform_enabled = True
-    _broker_str = "LIVE (Alpaca)" if _trading_platform.is_connected else "Demo mode"
+    _broker_str = "Alpaca keys set, not yet checked" if _trading_platform.is_connected else "Demo mode"
     _paper_str = " [PAPER]" if _trading_platform.is_paper else " [LIVE]"
     print(f"✓ Trading Platform enabled ({_broker_str}{_paper_str if _trading_platform.is_connected else ''})")
 except ImportError as e:
@@ -39379,7 +39405,7 @@ For claims or questions, please contact:
             from dataclasses import asdict
             from services.algo_trading_service import TechnicalIndicators
             history = list(algo_trading_service.price_history.get(symbol) or [])
-            if not price_history_is_live(history):
+            if not price_history_is_live(history, symbol=symbol):
                 payload = asdict(TechnicalIndicators(
                     symbol=symbol,
                     timestamp=datetime.now().isoformat(),
@@ -39390,9 +39416,16 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps(payload, default=str).encode('utf-8'))
                 return
 
-            indicators = algo_trading_service.calculate_indicators(symbol)
+            # The gate counted non-seed bars. Read those bars. A seed
+            # appended after them is not the close, and an empty reading
+            # is not a live one.
+            indicators = algo_trading_service.calculate_indicators(symbol, live_only=True)
             payload = asdict(indicators)
-            payload['is_live'] = True
+            if indicators.current_price <= 0:
+                payload['rsi_14'] = None
+                payload['is_live'] = False
+            else:
+                payload['is_live'] = True
             self._set_json_headers()
             self.wfile.write(json.dumps(payload, default=str).encode('utf-8'))
             return
@@ -39559,7 +39592,7 @@ For claims or questions, please contact:
                     feed_data = {}
                     for symbol in symbols:
                         quote = quotes.get(symbol)
-                        if not quote:
+                        if not quote or quote.get('status') == 'stale':
                             continue
                         last_price = safe_float(quote.get('price'))
                         if last_price <= 0:
@@ -39589,7 +39622,7 @@ For claims or questions, please contact:
                     if feed_data:
                         provider_raw = str(live_quotes.get('provider', 'public')).lower()
                         feed = {
-                            'provider': 'BLOOMBERG' if provider_raw.startswith('bloomberg') else 'BLOOMBERG_FALLBACK',
+                            'provider': 'BLOOMBERG' if provider_raw == 'bloomberg' else 'BLOOMBERG_FALLBACK',
                             'timestamp': live_quotes.get('timestamp', datetime.now().isoformat()),
                             'data': feed_data,
                             'integrity': live_quotes.get('integrity', {}),
@@ -39599,6 +39632,9 @@ For claims or questions, please contact:
                         return
 
             feed = algo_trading_service.get_bloomberg_feed(symbols)
+            if isinstance(feed, dict) and 'error' not in feed:
+                # No provider answered: these rows are the built-in sample prices.
+                feed = dict(feed, provider='SIMULATED', simulated=True)
             self._set_json_headers()
             self.wfile.write(json.dumps(feed).encode('utf-8'))
             return
@@ -39626,7 +39662,7 @@ For claims or questions, please contact:
 
                     for symbol in symbols:
                         quote = quotes.get(symbol)
-                        if not quote:
+                        if not quote or quote.get('status') == 'stale':
                             continue
                         last_price = safe_float(quote.get('price'))
                         if last_price <= 0:
@@ -39662,7 +39698,7 @@ For claims or questions, please contact:
                     if feed_data:
                         provider_raw = str(live_quotes.get('provider', 'public')).lower()
                         feed = {
-                            'provider': 'REUTERS' if provider_raw.startswith('reuters') else 'REUTERS_FALLBACK',
+                            'provider': 'REUTERS' if provider_raw == 'reuters' else 'REUTERS_FALLBACK',
                             'timestamp': live_quotes.get('timestamp', datetime.now().isoformat()),
                             'data': feed_data,
                             'integrity': live_quotes.get('integrity', {}),
@@ -39672,6 +39708,9 @@ For claims or questions, please contact:
                         return
 
             feed = algo_trading_service.get_reuters_feed(symbols)
+            if isinstance(feed, dict) and 'error' not in feed:
+                # No provider answered: these rows are the built-in sample prices.
+                feed = dict(feed, provider='SIMULATED', simulated=True)
             self._set_json_headers()
             self.wfile.write(json.dumps(feed).encode('utf-8'))
             return

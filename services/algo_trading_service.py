@@ -550,6 +550,19 @@ class AlgoTradingService:
             ]
             if len(history) < 15:
                 return TechnicalIndicators(symbol=symbol, timestamp=datetime.now().isoformat())
+        last = history[-1] if history else None
+        # A portfolio_seed bar is a synthetic placeholder dated at fill time.
+        # Its timestamp is not a session close, including when those bars were
+        # appended after a shorter live series and are now the last bar.
+        if isinstance(last, dict) and last.get("source") == "portfolio_seed":
+            last = None
+        if isinstance(last, dict) and self._close_too_old(
+            symbol, last.get("date") or last.get("timestamp")
+        ):
+            # The last close is the bar the quote path leaves out of prices.
+            # A synced quote appended after it carries today's timestamp.
+            return TechnicalIndicators(symbol=symbol, timestamp=datetime.now().isoformat())
+
         prices = [h["price"] for h in history]
         volumes = [h.get("volume", 0) for h in history]
 
@@ -612,6 +625,22 @@ class AlgoTradingService:
         self.indicators_cache[symbol] = indicators
         return indicators
 
+    def _is_crypto(self, symbol: str) -> bool:
+        """A pair written with a slash, or a symbol the portfolio book lists as crypto."""
+        if "/" in symbol:
+            return True
+        try:
+            from services.investment_portfolio_service import AssetClass
+        except ImportError:
+            return False
+        book = getattr(self.portfolio_service, "MARKET_DATA", None) or {}
+        return (book.get(symbol) or {}).get("class") == AssetClass.CRYPTO
+
+    def _close_too_old(self, symbol: str, market_date: Any) -> bool:
+        """Same quote-age rule as the market-data service: an earlier session is not the current price."""
+        from services.market_data_service import MarketDataService
+        return MarketDataService(cache_ttl_seconds=0).close_too_old(symbol, market_date)
+
     def _try_ai_engine_indicators(self, symbol: str) -> TechnicalIndicators | None:
         """Use the AI trading engine from trading-terminal for live Alpaca indicators."""
         try:
@@ -622,10 +651,16 @@ class AlgoTradingService:
             if not tp.is_connected:
                 return None
 
-            is_crypto = "/" in symbol
-            fetch_sym = symbol.replace("/", "") if is_crypto else symbol
-            bars = tp.get_bars(fetch_sym, "1Day", 100)
+            if self._is_crypto(symbol):
+                # Crypto bars have their own endpoint. The stock endpoint reads
+                # the name as a ticker, and BTC and ETH are also listed funds.
+                bars = tp.get_historical_bars(symbol, "1Day", limit=100)
+            else:
+                bars = tp.get_bars(symbol, "1Day", 100)
             if not bars or len(bars) < 5:
+                return None
+            # A bar the quote path marks too old is not this symbol's current close.
+            if self._close_too_old(symbol, bars[-1].get("date")):
                 return None
 
             techs = compute_technicals(bars)
@@ -735,8 +770,12 @@ class AlgoTradingService:
         signal_type = SignalType.HOLD
         confidence = 0.5
         reasoning = ""
-        
-        if strategy == TradingStrategy.RSI_STRATEGY:
+
+        if indicators.current_price <= 0:
+            # The default RSI is 50. That is not a reading, and DCA would buy it.
+            confidence = 0.0
+            reasoning = "No current price."
+        elif strategy == TradingStrategy.RSI_STRATEGY:
             signal_type, confidence, reasoning = self._rsi_strategy(indicators)
         elif strategy == TradingStrategy.MACD_CROSSOVER:
             signal_type, confidence, reasoning = self._macd_strategy(indicators)
@@ -1398,8 +1437,9 @@ class AlgoTradingService:
             # Generate signal
             signal = self.generate_signal(symbol, bot.strategy)
             
-            # Check if signal warrants action
-            if signal.confidence >= 0.70:
+            # Check if signal warrants action. An empty indicator set has
+            # no price; its default RSI is not an order.
+            if signal.confidence >= 0.70 and signal.price_target > 0:
                 if signal.signal_type in [SignalType.BUY, SignalType.STRONG_BUY]:
                     order = self.create_order(
                         account_id=bot.account_id,
@@ -1999,9 +2039,14 @@ class AlgoTradingService:
         return overview
 
     def _symbol_history_is_live(self, symbol: str, min_live_bars: int = 15) -> bool:
-        """True when enough bars are not portfolio_seed placeholders."""
+        """True when enough bars are not portfolio_seed placeholders.
+
+        The newest of those bars is not live when its market date is past the
+        quote-age limit. A bar with no date is not judged.
+        """
         history = self.price_history.get(symbol) or []
         live_bars = 0
+        latest = None
         for bar in history:
             if not isinstance(bar, dict):
                 continue
@@ -2013,7 +2058,10 @@ class AlgoTradingService:
             except (TypeError, ValueError):
                 continue
             live_bars += 1
-        return live_bars >= min_live_bars
+            latest = bar
+        if live_bars < min_live_bars or latest is None:
+            return False
+        return not self._close_too_old(symbol, latest.get("date") or latest.get("timestamp"))
 
     def _has_live_data(self) -> bool:
         """Check if any price history comes from live Alpaca data."""
