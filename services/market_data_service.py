@@ -6,7 +6,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -128,6 +128,19 @@ class MarketDataService:
         "index": 0.25,
         "currency": 0.10,
         "currency_pair": 0.10,
+    }
+
+    # A quote that carries its market date is a current price only this many
+    # days after that date. The limits cover a weekend with a market holiday on
+    # either side (and the ECB's Easter break); an older date means the
+    # provider answered with a price from an earlier session.
+    MAX_QUOTE_AGE_DAYS_BY_CLASS: Dict[str, int] = {
+        "equity": 5,
+        "bond": 5,
+        "commodity": 5,
+        "index": 5,
+        "currency": 6,
+        "currency_pair": 6,
     }
 
     def __init__(self, cache_ttl_seconds: int = 30, timeout_seconds: int = 8):
@@ -286,6 +299,9 @@ class MarketDataService:
             "integrity": {
                 "validated_count": len(prices),
                 "outliers_blocked": outliers,
+                "stale": sorted(
+                    symbol for symbol, quote in quotes.items() if quote.get("status") == "stale"
+                ),
                 "source_breakdown": self._source_breakdown(quotes),
             },
         }
@@ -425,6 +441,10 @@ class MarketDataService:
             close = self._safe_float(last.get("close"))
             if close is None or close <= 0:
                 continue
+            market_date = str(last.get("date") or "")[:10] or None
+            if self._too_old(self._classify_symbol(symbol), market_date):
+                # Not this symbol's latest session: leave it to the next provider.
+                continue
             prev_close = (
                 self._safe_float(bars[-2].get("close")) if len(bars) >= 2 else None
             )
@@ -441,7 +461,7 @@ class MarketDataService:
                 "volume": self._safe_float(last.get("volume")),
                 "change_pct": change_pct,
                 "source": "alpaca",
-                "date": str(last.get("date") or "")[:10] or None,
+                "date": market_date,
                 "as_of": self._now_iso(),
             }
         return quotes
@@ -462,6 +482,8 @@ class MarketDataService:
             try:
                 q = av.get_quote(symbol)
                 if q and q.get("price") and q["price"] > 0:
+                    if self._too_old(self._classify_symbol(symbol), q.get("latest_trading_day")):
+                        continue
                     quotes[symbol] = {
                         "symbol": symbol,
                         "asset_class": self._classify_symbol(symbol),
@@ -632,6 +654,17 @@ class MarketDataService:
         price = self._safe_float(safe_quote.get("price"))
         previous_price = self._last_good_quotes.get(symbol)
 
+        age_days = self._age_days(safe_quote.get("date"))
+        if age_days is not None:
+            safe_quote["age_days"] = age_days
+        if self._too_old(safe_quote["asset_class"], safe_quote.get("date")):
+            # The price is real but belongs to an earlier session. It is shown
+            # with its date and status, is not a current price, and does not
+            # become the last good price.
+            safe_quote["status"] = "stale"
+            safe_quote["integrity_note"] = "quote_date_too_old"
+            return safe_quote
+
         if price is None or price <= 0:
             if previous_price is not None and previous_price > 0:
                 safe_quote["status"] = "stale_last_good"
@@ -665,6 +698,19 @@ class MarketDataService:
         safe_quote["status"] = "ok"
         safe_quote["price"] = price
         return safe_quote
+
+    def _age_days(self, market_date: Any) -> Optional[int]:
+        """Whole days from a quote's market date (YYYY-MM-DD) to today, UTC; ``None`` when it has no such date."""
+        try:
+            day = date.fromisoformat(str(market_date or "")[:10])
+        except ValueError:
+            return None
+        return (datetime.now(timezone.utc).date() - day).days
+
+    def _too_old(self, asset_class: str, market_date: Any) -> bool:
+        limit = self.MAX_QUOTE_AGE_DAYS_BY_CLASS.get(asset_class)
+        age = self._age_days(market_date)
+        return limit is not None and age is not None and age > limit
 
     def _source_breakdown(self, quotes: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
         counts: Dict[str, int] = {}
