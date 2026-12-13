@@ -1427,7 +1427,10 @@ Environment variables commonly used:
   dated more than `MAX_QUOTE_AGE_DAYS_BY_CLASS` back is `status: "stale"`,
   is not in `prices`, and does not become the last good price. Pages and the
   portfolio price book read `prices`; a new consumer of `quotes` must check
-  `status`. Tests in `tests/test_market_data_service.py` and
+  `status`. An account Alpaca does not return (`connected: false` from
+  `get_account`) is not an empty account: `reconcile_integrity` answers
+  `not_checked`, and `get_bi_analytics` / `ai_optimize_portfolio` answer
+  `{error}`. Tests in `tests/test_market_data_service.py` and
   `tests/test_trading_platform_service.py`.
 - **Regulation viewer:** username `regulator`, role `regulator`. Demo
   password `regulator123` works until `PHINS_REGULATOR_PASSWORD` is set or

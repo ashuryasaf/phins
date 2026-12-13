@@ -287,6 +287,13 @@ header shows the broker and the data feed as two lights.
 `GET /api/system/status` `real_time_connections.trading.alpaca` says only that
 the keys are set.
 
+When the keys are set and Alpaca does not return the account, the terminal
+says the keys were refused or the trading API did not answer (`keys_set: true`
+on `GET /api/terminal/account`). `GET /api/terminal/integrity` then answers
+`status: "not_checked"`, and the analytics and AI Optimize tabs show that
+message. They do not report a clean reconciliation or a health score for an
+account that was not read.
+
 **Quote dates.** Stock, ETF, bond-fund, and commodity-fund quotes on the
 savings, algo, and investor pages come from Alpaca's daily bars, then Alpha
 Vantage, then Stooq. Each quote carries the market date of its price (`date`,
