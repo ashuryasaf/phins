@@ -143,11 +143,18 @@ class MarketDataService:
         "currency_pair": 6,
     }
 
+    # Stooq is asked one symbol at a time. When it refuses or does not answer,
+    # it is left alone for this long, so a page is not held for one timeout per
+    # symbol on every load.
+    STOOQ_PAUSE_SECONDS = 600
+
     def __init__(self, cache_ttl_seconds: int = 30, timeout_seconds: int = 8):
         self._ttl = cache_ttl_seconds
         self._timeout = timeout_seconds
         self._cache: Dict[str, CachedValue] = {}
         self._last_good_quotes: Dict[str, float] = {}
+        self._stooq_paused_until = 0.0
+        self._stooq_fault = ""
 
     # ---------------------------------------------------------------------
     # Compatibility methods used elsewhere in the codebase
@@ -303,6 +310,7 @@ class MarketDataService:
                     symbol for symbol, quote in quotes.items() if quote.get("status") == "stale"
                 ),
                 "source_breakdown": self._source_breakdown(quotes),
+                "providers_paused": self._providers_paused(),
             },
         }
         self._set_cached(cache_key, result)
@@ -597,6 +605,8 @@ class MarketDataService:
 
     def _fetch_public_stooq_quotes(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
         quotes: Dict[str, Dict[str, Any]] = {}
+        if time.monotonic() < self._stooq_paused_until:
+            return quotes
         for symbol in symbols:
             stooq_symbol = self._to_stooq_symbol(symbol)
             try:
@@ -607,8 +617,12 @@ class MarketDataService:
                 )
                 resp.raise_for_status()
                 row = next(csv.DictReader(io.StringIO(resp.text.strip())), None)
-            except Exception:
-                row = None
+            except Exception as exc:
+                # The source itself failed. The symbols left would each wait for the same answer.
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                self._stooq_fault = f"HTTP {status}" if status else type(exc).__name__
+                self._stooq_paused_until = time.monotonic() + self.STOOQ_PAUSE_SECONDS
+                break
 
             if not row:
                 continue
@@ -722,6 +736,13 @@ class MarketDataService:
         if not raw or "/" in raw:
             return False
         return self._too_old(self._classify_symbol(raw), market_date)
+
+    def _providers_paused(self) -> Dict[str, Dict[str, Any]]:
+        """Providers that failed and are not being asked for now, with the fault and the seconds left."""
+        left = self._stooq_paused_until - time.monotonic()
+        if left <= 0:
+            return {}
+        return {"stooq": {"fault": self._stooq_fault, "retry_in_seconds": int(left) + 1}}
 
     def _source_breakdown(self, quotes: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
         counts: Dict[str, int] = {}

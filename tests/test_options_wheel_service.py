@@ -585,16 +585,25 @@ class TestNewTradingStrategies(unittest.TestCase):
         self.assertIn("Strong covered call", reasoning)
 
     def test_covered_call_signal(self):
-        signal = self.algo_service.generate_signal("AAPL", self.TradingStrategy.COVERED_CALL)
+        signal = self.algo_service.generate_signal("SPY", self.TradingStrategy.COVERED_CALL)
         self.assertIsNotNone(signal)
-        self.assertEqual(signal.symbol, "AAPL")
+        self.assertEqual(signal.symbol, "SPY")
         self.assertIn("Covered call", signal.reasoning)
 
     def test_cash_secured_put_signal(self):
-        signal = self.algo_service.generate_signal("MSFT", self.TradingStrategy.CASH_SECURED_PUT)
+        signal = self.algo_service.generate_signal("QQQ", self.TradingStrategy.CASH_SECURED_PUT)
         self.assertIsNotNone(signal)
-        self.assertEqual(signal.symbol, "MSFT")
+        self.assertEqual(signal.symbol, "QQQ")
         self.assertIn("CSP", signal.reasoning)
+
+    def test_a_symbol_with_no_price_gets_no_strategy_signal(self):
+        # The service has no bars for this symbol, so there is nothing for a strategy to read.
+        from services.algo_trading_service import SignalType
+        for strategy in (self.TradingStrategy.COVERED_CALL, self.TradingStrategy.CASH_SECURED_PUT):
+            signal = self.algo_service.generate_signal("NOBARS", strategy)
+            self.assertEqual(signal.signal_type, SignalType.HOLD)
+            self.assertEqual(signal.confidence, 0.0)
+            self.assertEqual(signal.reasoning, "No current price.")
 
     def test_iron_condor_signal(self):
         signal = self.algo_service.generate_signal("SPY", self.TradingStrategy.IRON_CONDOR)

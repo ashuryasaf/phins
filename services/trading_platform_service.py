@@ -1981,6 +1981,13 @@ class TradingPlatformService:
         self._reload_keys()
         api_key_status = "(set)" if os.environ.get("ALPACA_API_KEY") else "(NOT SET)"
         secret_status = "(set)" if os.environ.get("ALPACA_SECRET_KEY") else "(NOT SET)"
+        keys_set = self._connected
+        # Keys that are set and refused are a different fault from keys that are missing.
+        message = (
+            "Alpaca did not return the account: the keys were refused or the trading API did not answer."
+            if keys_set else
+            f"Broker not connected. ALPACA_API_KEY {api_key_status}, ALPACA_SECRET_KEY {secret_status}."
+        )
         return {
             "account_id": None,
             "status": "NOT_CONNECTED",
@@ -1991,7 +1998,8 @@ class TradingPlatformService:
             "day_trade_count": 0, "pattern_day_trader": False,
             "trading_blocked": True,
             "paper": False, "broker": "none", "connected": False,
-            "message": f"Broker not connected. ALPACA_API_KEY {api_key_status}, ALPACA_SECRET_KEY {secret_status}.",
+            "keys_set": keys_set,
+            "message": message,
             "debug": {
                 "api_key_env": api_key_status,
                 "secret_key_env": secret_status,
@@ -2085,6 +2093,13 @@ class TradingPlatformService:
         Income: realized gains from ledger.
         """
         account = self.get_account()
+        if account.get("connected") is False:
+            # Zeros for an account that was not read would be shown as its figures.
+            return {
+                "error": "The broker account could not be read, so there is no balance sheet. "
+                         + str(account.get("message") or ""),
+                "connected": False,
+            }
         positions = self.get_positions()
 
         cash = _sf(account.get("cash")) or 0
@@ -2184,6 +2199,24 @@ class TradingPlatformService:
                     ledger_trades.append(tx)
         except Exception:
             pass
+
+        if account.get("connected") is False:
+            # An unread broker is an empty position list here. Comparing the ledger with it proves nothing.
+            return {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "status": "not_checked",
+                "broker_positions": None,
+                "ledger_trades": len(ledger_trades),
+                "broker_equity": None,
+                "broker_position_value": None,
+                "issues": [{
+                    "type": "broker_not_read",
+                    "symbols": [],
+                    "message": "The broker account could not be read, so the ledger was not compared with it. "
+                               + str(account.get("message") or ""),
+                }],
+                "connected": False,
+            }
 
         broker_symbols = {p.get("symbol") for p in positions}
         ledger_symbols = {tx.get("metadata", {}).get("symbol") for tx in ledger_trades if tx.get("metadata")}
@@ -2313,6 +2346,13 @@ class TradingPlatformService:
         """
         positions = self.get_positions()
         account = self.get_account()
+        if account.get("connected") is False:
+            # Zeros for an account that was not read would be shown as its figures.
+            return {
+                "error": "The broker account could not be read, so there are no figures to analyse. "
+                         + str(account.get("message") or ""),
+                "connected": False,
+            }
         history = self.get_portfolio_history("1M", "1D")
 
         total_pl = sum(_sf(p.get("unrealized_pl")) or 0 for p in positions)
@@ -2431,6 +2471,12 @@ class TradingPlatformService:
         positions = self.get_positions()
         account = self.get_account()
         analytics = self.get_bi_analytics()
+        if account.get("connected") is False or analytics.get("error"):
+            return {
+                "error": "The broker account could not be read, so no portfolio was assessed. "
+                         + str(account.get("message") or ""),
+                "connected": False,
+            }
 
         total_value = analytics["summary"]["portfolio_value"] or 0
         suggestions: List[Dict] = []
