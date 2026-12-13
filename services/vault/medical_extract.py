@@ -371,10 +371,8 @@ _PATIENT_NAME = re.compile(
     r"(?=\s{2,}|\s+(?:id|i\.d\.|dob|date|sex|gender|ת\.?\s?ז|תעודת|מספר|תאריך|מין)\b|\s*[,;|]|\s*\d|\s*$)",
     re.IGNORECASE,
 )
-_PATIENT_ID = re.compile(
-    r"(?:\bid(?:\s+(?:no|number))?\.?|i\.d\.|ת\.?\s?ז\.?|תעודת זהות|מספר זהות|מס'? זהות)\s*[:\uff1a]?\s*(?P<id>\d[\d\-]{4,10})",
-    re.IGNORECASE,
-)
+_ID_LABEL = r"(?:\bid(?:\s+(?:no|number))?\.?|i\.d\.|ת\.?\s?ז\.?|תעודת זהות|מספר זהות|מס'? זהות)\s*[:\uff1a]?\s*"
+_PATIENT_ID = re.compile(_ID_LABEL + r"(?P<id>\d[\d\-]{4,10})", re.IGNORECASE)
 _PATIENT_DOB = re.compile(r"(?:date of birth|d\.?o\.?b\.?|born|תאריך לידה|ת\. לידה)\s*[:\uff1a]?\s*(?P<date>[\d/.\-]{6,10})", re.IGNORECASE)
 _PATIENT_SEX = re.compile(r"(?:sex|gender|מין)\s*[:\uff1a]\s*(?P<sex>male|female|זכר|נקבה|m|f)\b", re.IGNORECASE)
 _DOC_DATES: List[Tuple[str, re.Pattern]] = [
