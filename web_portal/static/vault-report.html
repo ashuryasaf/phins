@@ -226,6 +226,7 @@
   var modelRequests = 0;
   var modelShownFor = null;
   var modelTimer = null;
+  var modelWaiting = false;
 
   if (!TOKEN) { window.location.href = '/login.html'; return; }
 
@@ -377,7 +378,8 @@
     $('doc-card').hidden = name !== 'medical';
     $('upload-title').textContent = UPLOAD_COPY[name][0];
     $('upload-kinds').textContent = UPLOAD_COPY[name][1];
-    if (name === 'model' && modelShownFor !== reportKey()) loadModel();
+    // The check for a reading in progress stops while the tab is hidden, so a view that was waiting is loaded again.
+    if (name === 'model' && (modelShownFor !== reportKey() || modelWaiting)) loadModel();
     if (name === 'medical') fitFrame();
   }
 
@@ -411,7 +413,7 @@
       meta.push('read ' + esc(when(reading.read_at)) + ' by ' + esc(reading.method.model) + ' · ' +
         esc(reading.facts.length) + ' kept, ' + esc(reading.dropped_count) + ' not kept · ' + esc(reading.seconds) + ' s' +
         ' · reading sha256 ' + esc(String(reading.record_sha256).slice(0, 16)) + '…');
-      if (!doc.by_current_model && reader.enabled) notes.push('This reading is by an earlier model or prompt. It is kept as it was.');
+      if (!doc.by_current_model && reader.enabled) notes.push('This reading is by an earlier model, prompt or version of the reader. It is kept as it was.');
       if (doc.other_readings) notes.push(esc(doc.other_readings) + (doc.other_readings === 1 ? ' other reading is' : ' other readings are') + ' stored for this document.');
       if (doc.progress === 'queued' || doc.progress === 'reading') notes.push('A reading by the current model is ' + (doc.progress === 'queued' ? 'waiting.' : 'under way.'));
       if (doc.progress === 'failed') notes.push('The reading by the current model failed: ' + esc(doc.progress_reason));
@@ -420,6 +422,7 @@
         notes.push('Lines ' + esc(part.from) + ' to ' + esc(part.to) + ' were not read: ' + esc(part.reason) + '.');
       });
       if (coverage.lines_cut) notes.push(esc(coverage.lines_cut) + ' long lines were sent in part.');
+      if (coverage.pages_not_read) notes.push('Not all of the file was read: ' + esc(coverage.pages_not_read) + '.');
       html += reading.facts.length
         ? '<div class="model-table-wrap"><table class="model-table"><thead><tr><th>Item (model\'s wording)</th><th>Value</th>' +
           '<th>Where it is written</th><th>Read with care</th><th>Status</th></tr></thead><tbody>' +
@@ -478,6 +481,7 @@
     var waiting = eligible.some(function (doc) {
       return ['queued', 'reading'].indexOf(doc.state) !== -1 || ['queued', 'reading'].indexOf(doc.progress) !== -1;
     });
+    modelWaiting = waiting;
     if (waiting) watchModel(view.customer_id);
   }
 
@@ -546,6 +550,9 @@
   // A different customer, or new files: what the tab shows is no longer theirs or no longer whole.
   function modelChanged() {
     modelShownFor = null;
+    modelWaiting = false;
+    // An answer already on its way is for the documents as they were: it is not shown, on either tab.
+    modelRequests++;
     clearTimeout(modelTimer);
     $('model-documents').innerHTML = '';
     $('model-tiles').innerHTML = '';

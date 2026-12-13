@@ -37,7 +37,7 @@ from services.vault import medical_extract, medical_vocab
 from services.vault.reading import DocumentReading, Line
 
 READER_ID = "vault-model-reader"
-READER_VERSION = "1"
+READER_VERSION = "2"
 AGENT_ID = "vault_model_reader"
 PROMPT_TYPE = "vault_model_reader"
 
@@ -214,19 +214,30 @@ def _edge(char: str, before: bool) -> str:
     return ""
 
 
-def find_on_line(value: str, line: str) -> Optional[Tuple[int, int]]:
-    """Where the value is written on the line, as offsets into the line; ``None`` when it is not."""
+def spans_on_line(value: str, line: str) -> List[Tuple[int, int]]:
+    """Every place the value is written on the line, left to right, as offsets into the line.
+
+    A Hebrew prefix letter joined to the word is not part of the value: the span starts after it.
+    """
     wanted = fold(value)
     if not wanted:
-        return None
+        return []
     folded, origin = _fold_map(line)
-    match = re.search(_edge(wanted[0], True) + re.escape(wanted) + _edge(wanted[-1], False), folded)
-    if not match:
-        return None
-    clean = _BIDI.sub("", str(line))
-    start = origin[match.start()]
-    end = origin[match.end() - 1] + 1
-    return (start, end) if clean == line else (0, len(line))
+    pattern = _edge(wanted[0], True) + "(?P<value>" + re.escape(wanted) + ")" + _edge(wanted[-1], False)
+    whole = _BIDI.sub("", str(line)) != line
+    found: List[Tuple[int, int]] = []
+    for match in re.finditer(pattern, folded):
+        if whole:
+            # Offsets are into the line without its direction marks; with them, the whole line is the place.
+            return [(0, len(line))]
+        found.append((origin[match.start("value")], origin[match.end("value") - 1] + 1))
+    return found
+
+
+def find_on_line(value: str, line: str) -> Optional[Tuple[int, int]]:
+    """Where the value is first written on the line, as offsets into the line; ``None`` when it is not."""
+    found = spans_on_line(value, line)
+    return found[0] if found else None
 
 
 def on_line(value: str, line: str) -> bool:
@@ -235,7 +246,18 @@ def on_line(value: str, line: str) -> bool:
 
 # ── Hiding identity numbers ───────────────────────────────────────────────────
 
-_ID_CANDIDATE = re.compile(r"(?<![\d" + MASK + r"])\d(?:[\d\- ]{3,12})\d(?!\d)")
+_ID_CANDIDATE = re.compile(r"(?<![\d" + MASK + r"])\d(?:[\d\-. ]{3,12})\d(?!\d)")
+# After an ID label: the number as it is written. A run of seven or more digits is the number, with any hyphened
+# part. A number that starts with a shorter group is read with the groups joined to it by one kind of separator.
+_LABELLED_ID = re.compile(
+    medical_extract._ID_LABEL
+    + r"(?P<id>\d{7,8}[ \-]\d(?![ .\-]?\d)"  # the check digit written apart
+      r"|\d{7,}(?:-\d+)*(?!\d)"
+      r"|\d{1,6}(?P<joined>[ .\-])\d+(?:(?P=joined)\d+){0,6}(?![ .\-]?\d)"
+      r"|\d{5,6}(?!\d))", re.IGNORECASE)
+# A whole number written in groups joined by one kind of separator: 123-456-789, 123 456 789, 123.456.789.
+_GROUPED_NUMBER = re.compile(
+    rf"(?<![\w,/{MASK}])(?<!\d[ .\-])\d+(?P<sep>[ .\-])\d+(?:(?P=sep)\d+)*(?![ .\-]?\d|[,/]\d|\w)")
 
 
 def _hidden(printed: str) -> str:
@@ -243,12 +265,62 @@ def _hidden(printed: str) -> str:
     return MASK * max(len(digits) - 4, 0) + digits[-4:]
 
 
+def _is_date(groups: List[str]) -> bool:
+    if len(groups) != 3:
+        return False
+    first, month, last = (int(group) for group in groups)
+    if not 1 <= month <= 12 or len(groups[1]) > 2:
+        return False
+    if len(groups[0]) == 4:
+        return 1900 <= first <= 2100 and len(groups[2]) <= 2 and 1 <= last <= 31
+    return len(groups[0]) <= 2 and 1 <= first <= 31 and len(groups[2]) == 4 and 1900 <= last <= 2100
+
+
+def _grouped(match: "re.Match[str]") -> str:
+    """A number of seven to nine digits written in groups is hidden like a run of that length.
+
+    Left as written: a date, a figure with decimals, an amount in the millions
+    written in thousands (1 200 000), a court case number (45871-03-26) and a
+    range of two figures (300-1000).
+    """
+    printed, separator = match.group(), match.group("sep")
+    groups = printed.split(separator)
+    if not 7 <= sum(len(group) for group in groups) <= 9:
+        return printed
+    if len(groups) == 2:
+        # 12345678-9 is a number and its check digit. Any other pair is a decimal figure or a range.
+        check_digit = separator != "." and len(groups[1]) == 1 and len(groups[0]) >= 6
+        return _hidden(printed) if check_digit else printed
+    if _is_date(groups):
+        return printed
+    if separator != "-" and [len(group) for group in groups] == [1, 3, 3]:
+        # 1 200 000 or 1.200.000: an amount in the millions, written in thousands.
+        return printed
+    if separator == "-" and len(groups) == 3 and len(groups[1]) == 2 and len(groups[2]) == 2 \
+            and 1 <= int(groups[1]) <= 12:
+        return printed
+    return _hidden(printed)
+
+
+def _labelled(match: "re.Match[str]") -> str:
+    printed = match.group("id")
+    if len(re.sub(r"\D", "", printed)) < 5:
+        return match.group()
+    return match.group()[: match.start("id") - match.start()] + _hidden(printed)
+
+
+def hide_numbers(text: str) -> str:
+    """Identity-like numbers in a text keep their last four digits: a labelled number, a grouped one, a long run."""
+    return medical_extract.redact(_GROUPED_NUMBER.sub(_grouped, _LABELLED_ID.sub(_labelled, text)))
+
+
 def mask_lines(lines: List[Line], customer: Dict[str, Any]) -> List[str]:
     """Each line as it may leave this module: identity numbers show their last four digits only.
 
     Hidden are a number printed after an ID label, the customer's own number
-    wherever it is printed (also with hyphens or spaces), and any run of seven
-    or more digits, which is the rule the medical report uses for its quotes.
+    wherever it is printed, a number of seven to nine digits written in groups
+    (with spaces, hyphens or dots), and any run of seven or more digits, which
+    is the rule the medical report uses for its quotes.
     """
     from services import customer_identity_service as identity
 
@@ -262,16 +334,10 @@ def mask_lines(lines: List[Line], customer: Dict[str, Any]) -> List[str]:
                 pass
         return match.group()
 
-    def labelled(match: "re.Match[str]") -> str:
-        printed = match.group("id")
-        kept = printed.rstrip("-")
-        return match.group()[: match.start("id") - match.start()] + _hidden(kept) + printed[len(kept):]
-
     masked = []
     for line in lines:
-        text = medical_extract._PATIENT_ID.sub(labelled, line.text)
-        text = _ID_CANDIDATE.sub(own, text)
-        masked.append(medical_extract.redact(text))
+        text = _ID_CANDIDATE.sub(own, _LABELLED_ID.sub(_labelled, line.text))
+        masked.append(hide_numbers(text))
     return masked
 
 
@@ -459,9 +525,9 @@ def cautions_for(value: str, line: str, span: Tuple[int, int]) -> List[str]:
 # ── Checking what the model returned ──────────────────────────────────────────
 
 def _shown(text: Any, limit: int) -> str:
-    """Model text as it may be stored: one line, no long digit run, cut to ``limit``."""
+    """Model text as it may be stored: one line, no identity-like number, cut to ``limit``."""
     cleaned = " ".join(_BIDI.sub("", str(text if text is not None else "")).split())
-    cleaned = medical_extract.redact(cleaned)
+    cleaned = hide_numbers(cleaned)
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
 
 
@@ -560,7 +626,7 @@ def read(reading: DocumentReading, customer: Dict[str, Any], *, kind: Dict[str, 
 
     facts: List[Dict[str, Any]] = []
     dropped: List[Dict[str, Any]] = []
-    seen: set = set()
+    taken: set = set()
     batches = 0
     for offset in range(0, len(sendable), size):
         part = sendable[offset: offset + size]
@@ -583,17 +649,21 @@ def read(reading: DocumentReading, customer: Dict[str, Any], *, kind: Dict[str, 
             item = item if isinstance(item, dict) else {}
             reason, number, span = check_item(item, by_number)
             cited = item.get("line") if isinstance(item.get("line"), int) and not isinstance(item.get("line"), bool) else None
-            if not reason and (number, fold(str(item.get("value")))) in seen:
-                reason = "repeats an item already kept"
+            if not reason:
+                # A figure written twice on a line is two places. A repeat is an item for a place already kept.
+                span = next((place for place in spans_on_line(str(item.get("value")), by_number[number])
+                             if (number, place) not in taken), None)
+                if span is None:
+                    reason = "repeats an item already kept"
             if reason:
                 dropped.append({"label": _shown(item.get("label"), MAX_LABEL_CHARS),
                                 "value": _shown(item.get("value"), MAX_VALUE_CHARS),
                                 "cited_line": cited, "reason": reason})
                 continue
-            seen.add((number, fold(str(item.get("value")))))
+            taken.add((number, span))
             line = by_number[number]
-            value = line[span[0]: span[1]] if span else str(item.get("value"))
-            notes = cautions_for(value, line, span or (0, len(line)))
+            value = line[span[0]: span[1]]
+            notes = cautions_for(value, line, span)
             if cited != number:
                 notes.append(TIED.format(cited=cited if cited is not None else "none", line=number))
             facts.append({
@@ -625,6 +695,8 @@ def read(reading: DocumentReading, customer: Dict[str, Any], *, kind: Dict[str, 
         "coverage": {
             "lines": len(lines), "lines_sent": len(sendable), "batches": batches, "not_sent": not_sent,
             "lines_cut": sum(1 for text in masked[: len(sendable)] if len(text) > MAX_LINE_CHARS),
+            # Pages the text reader did not read were never lines, so they were not sent either.
+            "pages_not_read": str(reading.note or ""),
         },
         "seconds": round(max(clock() - started, 0.0), 1),
     }

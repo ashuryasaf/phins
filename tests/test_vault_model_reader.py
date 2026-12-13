@@ -211,6 +211,42 @@ def test_identity_numbers_are_hidden_before_a_line_is_sent(customer):
     assert "864,300" in "\n".join(model_reader.mask_lines(_reading(corpus.CREDIT_EN).lines, customer))
 
 
+@pytest.mark.parametrize("written", [
+    "{a} {b} {c}", "{a}-{b}-{c}", "{a}.{b}.{c}", "{a}{b}{c2}-{d}", "{a}{b}{c2} {d}",
+])
+@pytest.mark.parametrize("label", ["ID: ", "ID No. ", "ת.ז. ", "מספר זהות: ", "Spouse ", "בן זוג "])
+def test_another_persons_number_written_in_groups_is_hidden(customer, written, label):
+    # Nine digits of another person, written with spaces, hyphens or dots, with and without an ID label.
+    number = written.format(a=OTHER_ID[:3], b=OTHER_ID[3:6], c=OTHER_ID[6:], c2=OTHER_ID[6:8], d=OTHER_ID[8])
+    [masked] = model_reader.mask_lines(_reading(f"{label}{number}, born 02/05/1971\n").lines, customer)
+    digits = re.sub(r"\D", "", masked.split(",")[0])
+    assert digits == OTHER_ID[-4:], masked
+    assert masked.endswith(", born 02/05/1971")
+    # The model's own text is stored under the same rule.
+    assert re.sub(r"\D", "", model_reader._shown(f"{label}{number}", 200)) == OTHER_ID[-4:]
+
+
+@pytest.mark.parametrize("line", [
+    "Report date: 01.11.2026, due 01-12-2026, issued 2026-11-01",
+    "Civil Case No. 45871-03-26",
+    "Credit score: 742 (scale 300-1000)",
+    "Bank Leumi Mortgage 1,200,000 864,300 5,480 Current",
+    "שכר יסוד 182.00 158.00 28,756.00",
+    "Gross 28900.00 net 19234.55",
+    "Sum insured 1 200 000 ILS (1.200.000)",
+    "Policy number 7741-220915",
+    "Tax years 2020-2026",
+    "ID: 123456782    Report date: 01/11/2026".replace("123456782", "•••••6782"),
+])
+def test_figures_that_are_not_identity_numbers_are_left_as_written(customer, line):
+    assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [line]
+
+
+def test_a_number_after_an_id_label_does_not_take_the_next_figure_with_it(customer):
+    [masked] = model_reader.mask_lines(_reading(f"ID: {OTHER_ID} 3 late payments, 01/11/2026\n").lines, customer)
+    assert masked == f"ID: •••••{OTHER_ID[-4:]} 3 late payments, 01/11/2026"
+
+
 @pytest.mark.parametrize("text, expected", [
     (corpus.CREDIT_EN, "credit_report"), (corpus.LEGAL_EN, "legal_claim"),
     (corpus.PAYSLIP_HE, "payslip"), (corpus.POLICY_EN, "policy_schedule"),
@@ -265,7 +301,43 @@ def test_only_values_written_on_their_line_are_kept(customer):
         assert model_reader.find_on_line(fact["value"], fact["snippet"])
     # The full ID was not sent, is not kept and is not in what was dropped.
     assert NATIONAL_ID not in "\n".join(model.sent) and NATIONAL_ID not in json.dumps(content)
-    assert content["coverage"] == {"lines": 13, "lines_sent": 13, "batches": 1, "not_sent": [], "lines_cut": 0}
+    assert content["coverage"] == {"lines": 13, "lines_sent": 13, "batches": 1, "not_sent": [], "lines_cut": 0,
+                                   "pages_not_read": ""}
+
+
+def test_the_same_figure_written_twice_on_a_line_is_two_proposals(customer):
+    text = "CREDIT DATA REPORT\nCar loan: limit 61,750 outstanding 61,750 monthly 1,850\nCredit score: 742\n"
+    reply = [{"label": "Car loan limit", "value": "61,750", "line": 2},
+             {"label": "Car loan outstanding", "value": "61750", "line": 2},
+             # There is no third 61,750 on the line, and no second 742 on line 3.
+             {"label": "Car loan balance", "value": "61,750", "line": 2},
+             {"label": "Credit score", "value": "742", "line": 3}, {"label": "Score", "value": "742", "line": 3}]
+    content, _model = _read_text(text, {"CREDIT DATA REPORT": reply}, customer)
+    kept = [(fact["label"], fact["value"], fact["line"]) for fact in content["facts"]]
+    assert kept == [("Car loan limit", "61,750", 2), ("Car loan outstanding", "61,750", 2), ("Credit score", "742", 3)]
+    assert [(item["label"], item["reason"]) for item in content["dropped"]] == [
+        ("Car loan balance", "repeats an item already kept"), ("Score", "repeats an item already kept")]
+
+
+def test_a_hebrew_prefix_letter_is_not_part_of_the_value(customer):
+    text = "תלוש שכר\nהשכר שולם לאלביט מערכות בחודש אוקטובר\nנטו לתשלום: 19,234.55\n"
+    reply = [{"label": "מעסיק", "value": "אלביט מערכות", "line": 2}, {"label": "חודש", "value": "אוקטובר", "line": 2},
+             {"label": "נטו", "value": "19,234.55", "line": 3}]
+    content, _model = _read_text(text, {"תלוש שכר": reply}, customer)
+    assert {fact["label"]: fact["value"] for fact in content["facts"]} == {
+        "מעסיק": "אלביט מערכות", "חודש": "אוקטובר", "נטו": "19,234.55"}
+    # A value the model returned with its prefix is kept as the model named it.
+    assert model_reader.spans_on_line("לאלביט", "שולם לאלביט מערכות") == [(5, 11)]
+    assert model_reader.spans_on_line("אלביט", "שולם לאלביט מערכות") == [(6, 11)]
+
+
+def test_pages_the_text_reader_did_not_read_are_stated_on_the_reading(customer):
+    reading = _reading(corpus.CREDIT_EN)
+    reading.note = "pages 1 to 40 of 52 were read"
+    content = model_reader.read(
+        reading, customer, kind={"type": "credit_report"}, owner={"status": "confirmed"}, settings=_settings(),
+        provider=Scripted({"CREDIT DATA REPORT": CREDIT_REPLY}))
+    assert content["coverage"]["pages_not_read"] == "pages 1 to 40 of 52 were read"
 
 
 def test_denied_and_alleged_items_carry_a_caution(customer):
@@ -509,6 +581,77 @@ def test_a_reading_that_fails_a_check_is_withheld_and_not_replaced(vault, custom
     status, body = _read(service, documents, customer, document_id)
     assert status == 409 and "withheld" in body["error"] and len(model.sent) == asked
     assert model_reader_store._MEMORY[key] == before
+
+
+def test_a_withheld_reading_does_not_hide_an_earlier_one_that_is_intact(vault, customer):
+    documents, upload, service, model, state = vault
+    document_id = upload("credit_report.txt", corpus.CREDIT_EN)
+    _read(service, documents, customer, document_id)
+    earlier = service.store.for_customer(CUSTOMER)[0][0]
+    state["settings"] = _settings(model="newer-model")
+    _read(service, documents, customer, document_id)
+    newer = next(key for key, _state, _record in service.store.for_customer(CUSTOMER) if key != earlier)
+
+    _tamper(newer, lambda customer_id, text, checksum: (customer_id, text.replace('"proposed": 4', '"proposed": 7'), checksum))
+    before = dict(model_reader_store._MEMORY)
+    for staff in (True, False):
+        row, view = _row(service, documents, customer, document_id, staff=staff)
+        # The broken reading is still withheld and counted; the earlier one is shown as what it is.
+        assert row["state"] == "read" and row["reading"]["id"] == earlier and len(row["reading"]["facts"]) == 4
+        assert row["current_withheld"] and not row["by_current_model"] and not row["can_request"]
+        assert "withheld and was not replaced" in row["state_reason"] and "earlier" in row["state_reason"]
+        assert view["summary"]["readings_withheld"] == 1 and view["summary"]["proposals"] == 4
+
+    asked = len(model.sent)
+    status, body = _read(service, documents, customer, document_id)
+    assert status == 409 and "withheld" in body["error"] and len(model.sent) == asked
+    assert model_reader_store._MEMORY == before
+
+
+def test_requests_that_arrive_together_start_one_reader(vault, customer, monkeypatch):
+    import threading
+
+    documents, upload, _service, _model, state = vault
+    gate, running, most = threading.Event(), [], []
+
+    class Slow(Scripted):
+        def structured_completion(self, system_prompt, user_content, schema):
+            running.append(1)
+            most.append(len(running))
+            gate.wait(10)
+            running.pop()
+            return super().structured_completion(system_prompt, user_content, schema)
+
+    model = Slow({"CREDIT DATA REPORT": CREDIT_REPLY, "STATEMENT OF CLAIM": LEGAL_REPLY})
+    service = model_reader_store.ModelReaderService(
+        provider_factory=lambda settings, context: model, settings=lambda: state["settings"])
+    started = []
+    real_thread = threading.Thread
+
+    def counted(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        if kwargs.get("name") == "vault-model-reader":
+            started.append(thread)
+        return thread
+
+    monkeypatch.setattr(model_reader_store.threading, "Thread", counted)
+    ids = [upload("credit_report.txt", corpus.CREDIT_EN), upload("claim.txt", corpus.LEGAL_EN)]
+    ready = threading.Barrier(8)
+
+    def ask(document_id):
+        ready.wait(10)
+        service._ensure_worker()
+        service.request_read(CUSTOMER, customer, documents, document_id)
+
+    callers = [real_thread(target=ask, args=(ids[index % 2],)) for index in range(8)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join(20)
+    gate.set()
+    assert service.wait_idle(20)
+    assert len(started) == 1 and max(most) == 1
+    assert len(service.store.for_customer(CUSTOMER)) == 2
 
 
 def test_nothing_is_stored_without_a_vault_key(vault, customer, monkeypatch):
@@ -866,5 +1009,13 @@ def test_the_page_shows_the_readings_as_proposals():
     assert "doc.state === 'not_read' && reader.enabled && !isStaff()" in html
     # The medical report is sized again when its tab is shown: it may have loaded while hidden.
     assert "frame.onload = fitFrame;" in html and "if (name === 'medical') fitFrame();" in html
+    # A view that was waiting for a reading is loaded again when its tab is shown again.
+    assert "if (name === 'model' && (modelShownFor !== reportKey() || modelWaiting)) loadModel();" in html
+    assert "modelWaiting = waiting;" in html
+    # A change of customer or of documents drops an answer that is already on its way, whichever tab is shown.
+    changed = html[html.index("function modelChanged()"):html.index("$('tab-medical').addEventListener")]
+    assert "modelRequests++;" in changed and changed.index("modelRequests++;") < changed.index("if (activeTab === 'model') loadModel();")
+    # Pages the text reader did not read, and a withheld reading beside an earlier one, are stated.
+    assert "coverage.pages_not_read" in html and "if (doc.state_reason) notes.push(esc(doc.state_reason));" in html
     served = requests.get(f"{BASE_URL}/vault-report.html")
     assert served.status_code == 200 and 'id="tab-model"' in served.text
