@@ -269,6 +269,32 @@ variables in Railway (or Render / your hosting platform):
 
 **Paper trading** is enabled by default. To switch to live trading, set
 `ALPACA_PAPER=false`. The terminal will show "Paper" or "Live" in the header.
+`ALPACA_ENABLED` and `ALPACA_BASE_URL` are not read by the broker client; the
+keys and `ALPACA_PAPER` are the whole configuration.
+
+**Checking the connection.** `GET /api/terminal/health` (terminal access key)
+asks Alpaca three things and reports each one apart:
+
+| Field | What answered |
+|---|---|
+| `connected` | The keys are set. Nothing was asked of Alpaca. |
+| `alive`, `account_status`, `latency_ms` | The trading API returned the account. The response is 503 when it did not. |
+| `data_alive` | The market-data API returned a stock trade (`data.stocks`: price, `traded_at`, `age_seconds`, or `error`). |
+| `data.crypto` | The same for the latest BTC/USD trade. |
+
+The trading API and the market-data API are separate hosts, so the terminal
+header shows the broker and the data feed as two lights.
+`GET /api/system/status` `real_time_connections.trading.alpaca` says only that
+the keys are set.
+
+**Quote dates.** Stock, ETF, bond-fund, and commodity-fund quotes on the
+savings, algo, and investor pages come from Alpaca's daily bars, then Alpha
+Vantage, then Stooq. Each quote carries the market date of its price (`date`,
+`age_days`). A price dated more than 5 days back (6 for currencies) is
+`status: "stale"`: it is listed under `quotes` and `integrity.stale` with its
+date, and is left out of `prices`, so no page shows it as current and it is
+not written to the portfolio price book. Currency rates are the ECB daily
+fixing (Frankfurter) and crypto is CoinGecko; neither comes from Alpaca.
 
 The trading terminal is accessible at `/trading-terminal.html` and requires the
 terminal access key to authenticate API calls. The key alone reads the account

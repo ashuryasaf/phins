@@ -1410,6 +1410,25 @@ Environment variables commonly used:
   well; it is refused (401 no session, 403 not admin) before the key is
   read. Add a new order route to that set
   (`tests/test_autopilot_safety_routes.py` compares it with the handlers)
+- **Market data (Alpaca and the public sources):** `ALPACA_API_KEY`,
+  `ALPACA_SECRET_KEY` (or `ALPACA_API_SECRET`), and `ALPACA_PAPER` are the
+  whole broker configuration; `ALPACA_ENABLED` and `ALPACA_BASE_URL` are not
+  read by the client. `TradingPlatformService.get_bars`, `get_crypto_bars`,
+  and `get_historical_bars` with no `start` return the latest `limit` bars,
+  oldest first. They ask Alpaca newest first (`sort=desc`), because a page is
+  filled from the start of the window in the order asked for; a new bars call
+  must do the same or `bars[-1]` is weeks old. A crypto pair is sent as
+  written (`BTC/USD`), never pre-encoded. `get_connection_status` reports
+  keys (`connected`), the trading API (`alive`), and the market-data API
+  (`data_alive`, `data.stocks`, `data.crypto`) apart. `MarketDataService`
+  (`services/market_data_service.py`) is the quote source for the savings,
+  algo, and investor pages: crypto from CoinGecko, currencies from the ECB
+  fixing, securities from Alpaca, then Alpha Vantage, then Stooq. A quote
+  dated more than `MAX_QUOTE_AGE_DAYS_BY_CLASS` back is `status: "stale"`,
+  is not in `prices`, and does not become the last good price. Pages and the
+  portfolio price book read `prices`; a new consumer of `quotes` must check
+  `status`. Tests in `tests/test_market_data_service.py` and
+  `tests/test_trading_platform_service.py`.
 - **Regulation viewer:** username `regulator`, role `regulator`. Demo
   password `regulator123` works until `PHINS_REGULATOR_PASSWORD` is set or
   the password is changed in the regulation view. `GET /api/regulator/outline`
