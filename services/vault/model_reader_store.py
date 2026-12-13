@@ -247,12 +247,15 @@ class ModelReaderService:
         self._idle = threading.Condition(self._lock)
         self._open = 0
         self._worker: Optional[threading.Thread] = None
+        self._worker_lock = threading.Lock()
 
     # -- queue -------------------------------------------------------------
     def _ensure_worker(self) -> None:
-        if self._worker is None or not self._worker.is_alive():
-            self._worker = threading.Thread(target=self._work, name="vault-model-reader", daemon=True)
-            self._worker.start()
+        # One document is read at a time: two requests that arrive together must not each start a reader.
+        with self._worker_lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._work, name="vault-model-reader", daemon=True)
+                self._worker.start()
 
     def _work(self) -> None:
         while True:
@@ -406,6 +409,7 @@ class ModelReaderService:
                 "eligible": candidate.eligible,
                 "reason": candidate.reason,
                 "state": NOT_READ, "state_reason": "", "reading": None, "by_current_model": False,
+                "current_withheld": False,
                 "other_readings": 0, "progress": "", "progress_reason": "", "can_request": False,
             }
             if candidate.eligible:
@@ -436,10 +440,16 @@ class ModelReaderService:
         current_key = (reading_key(customer_id, candidate.document_id, candidate.sha256, current_method)
                        if current_method else "")
         chosen = next((item for item in stored if item[0].get("id") == current_key), None)
-        if chosen is None and current_key and current_key in withheld_ids:
+        current_withheld = chosen is None and bool(current_key) and current_key in withheld_ids
+        if current_withheld and not stored:
             row["state"] = WITHHELD
             row["state_reason"] = "the stored reading failed its checksum; it is withheld and was not replaced"
             return
+        if current_withheld:
+            # The broken reading stays withheld. An earlier reading that is intact is still the customer's.
+            row["current_withheld"] = True
+            row["state_reason"] = ("the reading by the current model failed its checksum; it is withheld and was "
+                                   "not replaced. The reading shown is an earlier one")
         if chosen is None and stored:
             chosen = max(stored, key=lambda item: str(item[0].get("read_at") or ""))
         if chosen is not None:
@@ -457,7 +467,7 @@ class ModelReaderService:
                 "dropped": dropped if staff else [], "dropped_count": len(dropped),
                 "coverage": content.get("coverage") or {}, "seconds": content.get("seconds"),
             }
-        if not current_key or row["by_current_model"]:
+        if not current_key or row["by_current_model"] or current_withheld:
             return
         running = self.status(current_key)
         if running:
