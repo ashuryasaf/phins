@@ -334,3 +334,59 @@ def test_a_quote_with_no_market_date_is_not_judged_by_age(monkeypatch):
 
     assert quote["status"] == "ok"
     assert "age_days" not in quote
+
+
+# ---------------------------------------------------------------------
+# A source that is failing is not asked once per symbol on every load
+# ---------------------------------------------------------------------
+
+
+def test_a_failing_stooq_is_asked_once_and_then_left_alone(monkeypatch):
+    """On 13 Dec 2026 Stooq answered 404 slowly; 18 symbols held one quote call for 115 seconds."""
+    service = MarketDataService(cache_ttl_seconds=0)
+    asked = []
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        asked.append((params or {}).get("s"))
+        return StubResponse(status_code=404)
+
+    monkeypatch.setattr("services.market_data_service.requests.get", fake_get)
+
+    first = service.get_multi_asset_quotes(["SPY", "QQQ", "^SPX"])
+    second = service.get_multi_asset_quotes(["SPY", "QQQ", "^SPX"])
+
+    assert asked == ["spy.us"]
+    for result in (first, second):
+        assert result["prices"] == {}
+        assert sorted(result["unknown"]) == ["QQQ", "SPY", "^SPX"]
+        paused = result["integrity"]["providers_paused"]["stooq"]
+        assert paused["fault"] == "RuntimeError"
+        assert 0 < paused["retry_in_seconds"] <= MarketDataService.STOOQ_PAUSE_SECONDS
+
+
+def test_stooq_is_asked_again_when_the_pause_ends(monkeypatch):
+    service = MarketDataService(cache_ttl_seconds=0)
+    answers = iter([StubResponse(status_code=404), _stooq("SPY.US", TODAY, 741.20)])
+    monkeypatch.setattr("services.market_data_service.requests.get",
+                        lambda url, params=None, timeout=None, headers=None: next(answers))
+
+    assert service.get_multi_asset_quotes(["SPY"])["prices"] == {}
+    service._stooq_paused_until = 0.0
+    data = service.get_multi_asset_quotes(["SPY"])
+
+    assert data["prices"] == {"SPY": 741.20}
+    assert data["integrity"]["providers_paused"] == {}
+
+
+def test_a_symbol_stooq_does_not_carry_does_not_pause_the_source(monkeypatch):
+    service = MarketDataService(cache_ttl_seconds=0)
+    no_data = StubResponse(text_payload="Symbol,Date,Time,Open,High,Low,Close,Volume\nXYZ.US,N/D,N/D,N/D,N/D,N/D,N/D,N/D\n")
+    answers = iter([no_data, _stooq("SPY.US", TODAY, 741.20)])
+    monkeypatch.setattr("services.market_data_service.requests.get",
+                        lambda url, params=None, timeout=None, headers=None: next(answers))
+
+    data = service.get_multi_asset_quotes(["XYZ", "SPY"])
+
+    assert data["prices"] == {"SPY": 741.20}
+    assert data["unknown"] == ["XYZ"]
+    assert data["integrity"]["providers_paused"] == {}
