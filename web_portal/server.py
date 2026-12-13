@@ -39416,9 +39416,16 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps(payload, default=str).encode('utf-8'))
                 return
 
-            indicators = algo_trading_service.calculate_indicators(symbol)
+            # The gate counted non-seed bars. Read those bars. A seed
+            # appended after them is not the close, and an empty reading
+            # is not a live one.
+            indicators = algo_trading_service.calculate_indicators(symbol, live_only=True)
             payload = asdict(indicators)
-            payload['is_live'] = True
+            if indicators.current_price <= 0:
+                payload['rsi_14'] = None
+                payload['is_live'] = False
+            else:
+                payload['is_live'] = True
             self._set_json_headers()
             self.wfile.write(json.dumps(payload, default=str).encode('utf-8'))
             return

@@ -551,6 +551,11 @@ class AlgoTradingService:
             if len(history) < 15:
                 return TechnicalIndicators(symbol=symbol, timestamp=datetime.now().isoformat())
         last = history[-1] if history else None
+        # A portfolio_seed bar is a synthetic placeholder dated at fill time.
+        # Its timestamp is not a session close, including when those bars were
+        # appended after a shorter live series and are now the last bar.
+        if isinstance(last, dict) and last.get("source") == "portfolio_seed":
+            last = None
         if isinstance(last, dict) and self._close_too_old(
             symbol, last.get("date") or last.get("timestamp")
         ):
@@ -765,8 +770,12 @@ class AlgoTradingService:
         signal_type = SignalType.HOLD
         confidence = 0.5
         reasoning = ""
-        
-        if strategy == TradingStrategy.RSI_STRATEGY:
+
+        if indicators.current_price <= 0:
+            # The default RSI is 50. That is not a reading, and DCA would buy it.
+            confidence = 0.0
+            reasoning = "No current price."
+        elif strategy == TradingStrategy.RSI_STRATEGY:
             signal_type, confidence, reasoning = self._rsi_strategy(indicators)
         elif strategy == TradingStrategy.MACD_CROSSOVER:
             signal_type, confidence, reasoning = self._macd_strategy(indicators)
@@ -1428,8 +1437,9 @@ class AlgoTradingService:
             # Generate signal
             signal = self.generate_signal(symbol, bot.strategy)
             
-            # Check if signal warrants action
-            if signal.confidence >= 0.70:
+            # Check if signal warrants action. An empty indicator set has
+            # no price; its default RSI is not an order.
+            if signal.confidence >= 0.70 and signal.price_target > 0:
                 if signal.signal_type in [SignalType.BUY, SignalType.STRONG_BUY]:
                     order = self.create_order(
                         account_id=bot.account_id,
