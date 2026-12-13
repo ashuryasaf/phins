@@ -140,8 +140,8 @@
         </div>
     </div>
     <div class="status">
-        <span><span class="status-dot" id="brokerDot"></span><span id="brokerStatus">Connecting...</span></span>
-        <span title="Market data API"><span class="status-dot" id="dataDot"></span><span id="dataStatus">Data</span></span>
+        <span id="brokerLight" title="Trading API"><span class="status-dot" id="brokerDot"></span><span id="brokerStatus">Connecting...</span></span>
+        <span id="dataLight" title="Market data API"><span class="status-dot" id="dataDot"></span><span id="dataStatus">Data</span></span>
         <span id="latencyBadge" style="color:var(--muted);font-size:16px;" title="Alpaca API latency"></span>
         <span id="clock" style="color:var(--gold);"></span>
         <button class="hdr-btn" id="keyBtn" onclick="promptKey()">KEY</button>
@@ -609,9 +609,13 @@ async function checkBrokerHealth() {
         $('dataDot').className = 'status-dot ' + (d.data_alive ? 'on' : 'off');
         $('dataStatus').textContent = d.data_alive ? 'Alpaca' : (d.connected ? 'Data unreachable' : 'Offline');
         $('dataStatus').style.color = d.data_alive ? '' : 'var(--red)';
-        $('dataStatus').title = d.data_alive
-            ? 'Last ' + feed.symbol + ' trade ' + feed.traded_at
-            : (feed.error ? 'Market data: ' + feed.error : '');
+        // The reason sits on the light and its label together, so hovering either one names it.
+        $('dataLight').title = d.data_alive
+            ? 'Market data API: last ' + feed.symbol + ' trade ' + feed.traded_at
+            : 'Market data API' + (feed.error ? ': ' + feed.error : (d.connected ? '' : ': no keys set'));
+        $('brokerLight').title = 'Trading API: ' + (d.alive
+            ? 'account ' + (d.account_status || 'answered')
+            : (d.connected ? (d.account_status || 'no answer') : 'no keys set'));
     } catch(e) {
         brokerAlive = false;
     }
@@ -674,7 +678,7 @@ async function loadIntegrity() {
             <div style="color:var(--muted);font-size:16px;margin-top:4px;">Broker-Ledger Reconciliation</div>
         </div>`;
         html += `<div style="flex:1;text-align:center;padding:12px;background:var(--bg);border-radius:5px;border:1px solid var(--border);">
-            <div style="font-size:20px;font-weight:700;color:var(--text);">Broker: ${integrity.broker_positions || 0} positions</div>
+            <div style="font-size:20px;font-weight:700;color:var(--text);">Broker: ${integrity.broker_positions == null ? 'not read' : integrity.broker_positions + ' positions'}</div>
             <div style="font-size:20px;color:var(--muted);margin-top:4px;">Ledger: ${integrity.ledger_trades || 0} trades</div>
         </div>`;
         html += `</div>`;
@@ -684,15 +688,16 @@ async function loadIntegrity() {
             integrity.issues.forEach(issue => {
                 const color = issue.type === 'broker_only' ? 'var(--gold)' : 'var(--orange)';
                 html += `<div style="padding:8px;margin-bottom:4px;background:var(--bg);border-left:3px solid ${color};border-radius:3px;">
-                    <div style="color:${color};font-weight:700;font-size:16px;">${issue.type.toUpperCase().replace('_',' ')}</div>
+                    <div style="color:${color};font-weight:700;font-size:16px;">${issue.type.toUpperCase().replace(/_/g,' ')}</div>
                     <div style="font-size:18px;">${issue.message}</div>
-                    <div style="color:var(--muted);font-size:16px;">Symbols: ${(issue.symbols||[]).join(', ')}</div>
+                    ${(issue.symbols||[]).length ? `<div style="color:var(--muted);font-size:16px;">Symbols: ${issue.symbols.join(', ')}</div>` : ''}
                 </div>`;
             });
             html += '</div>';
         }
 
-        if (balanceSheet && !balanceSheet.error) {
+        // With the broker unread the account side of the sheet is zeros, not the account's figures.
+        if (balanceSheet && !balanceSheet.error && integrity.status !== 'not_checked') {
             const bs = balanceSheet;
             html += '<div class="report-grid" style="margin-top:8px;">';
             html += rCard('Total Assets', '$' + fmt(bs.assets?.total_assets), '');
@@ -985,8 +990,9 @@ document.addEventListener('click', (e) => { if (!e.target.closest('.chart-symbol
 
 // --- Equity Chart ---
 async function loadEquity(period) {
-    document.querySelectorAll('#eqTimeframes .chart-tf').forEach(b => b.classList.remove('active'));
-    event.target.classList.add('active');
+    // Also called on start with no click, so the button is found by its period.
+    document.querySelectorAll('#eqTimeframes .chart-tf').forEach(b =>
+        b.classList.toggle('active', (b.getAttribute('onclick') || '').includes("'" + period + "'")));
     try {
         const d = await apiFetch('/api/terminal/portfolio-history?period=' + period);
         const pts = d.points || [];
@@ -1091,9 +1097,9 @@ async function loadAccount() {
             $('accountPanel').innerHTML = `<div style="padding:10px;background:rgba(239,68,68,0.1);border:1px solid var(--red);border-radius:5px;margin-bottom:8px;">
                 <div style="color:var(--red);font-weight:700;">Broker Not Connected</div>
                 <div style="color:var(--muted);font-size:18px;margin-top:4px;">${d.message}</div>
-                <div style="margin-top:8px;font-size:16px;color:var(--muted);">
-                    Set <code>ALPACA_API_KEY</code> and <code>ALPACA_SECRET_KEY</code> in Railway environment variables.
-                </div>
+                ${d.keys_set ? '' : `<div style="margin-top:8px;font-size:16px;color:var(--muted);">
+                    Set <code>ALPACA_API_KEY</code> and <code>ALPACA_SECRET_KEY</code> in the server's environment variables.
+                </div>`}
                 <button onclick="reconnectBroker()" style="margin-top:8px;background:var(--gold);color:#000;border:none;padding:6px 16px;border-radius:4px;cursor:pointer;font-family:inherit;font-size:18px;font-weight:700;">RECONNECT</button>
             </div>`;
             return;

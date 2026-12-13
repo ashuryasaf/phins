@@ -1072,3 +1072,82 @@ def test_trade_request_surfaces_rate_limit_after_retry_exhaustion(monkeypatch):
 
     result = service._trade_request("GET", "/account")
     assert result["error"] == "Request failed after 3 attempts: HTTP 429 rate limited"
+
+
+def _refused_service(monkeypatch):
+    """Keys are set and the trading API refuses them."""
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    service = TradingPlatformService()
+    service._cache.clear()
+    monkeypatch.setattr(service, "_trade_request", lambda *args, **kwargs: {"error": "HTTP 401"})
+    return service
+
+
+def _ledger_with_one_trade(monkeypatch):
+    fake_portal = types.ModuleType("web_portal.server")
+    fake_portal.TRANSACTION_LEDGER = {
+        "TX-1": {"id": "TX-1", "customer_id": "TERMINAL", "type": "trade_buy", "amount": 2000,
+                 "metadata": {"symbol": "AAPL"}},
+    }
+    monkeypatch.setitem(sys.modules, "web_portal.server", fake_portal)
+    monkeypatch.setattr(web_portal, "server", fake_portal, raising=False)
+
+
+def test_an_account_alpaca_refuses_is_not_described_as_missing_keys(monkeypatch):
+    account = _refused_service(monkeypatch).get_account()
+
+    assert account["connected"] is False
+    assert account["keys_set"] is True
+    assert "refused" in account["message"]
+    assert "NOT SET" not in account["message"]
+
+
+def test_missing_keys_are_still_named(monkeypatch):
+    monkeypatch.delenv("ALPACA_API_KEY", raising=False)
+    monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
+    monkeypatch.delenv("ALPACA_API_SECRET", raising=False)
+    monkeypatch.setattr("services.trading_platform_service.ALPACA_API_KEY", "")
+    monkeypatch.setattr("services.trading_platform_service.ALPACA_SECRET_KEY", "")
+    account = TradingPlatformService().get_account()
+
+    assert account["keys_set"] is False
+    assert "ALPACA_API_KEY (NOT SET)" in account["message"]
+
+
+def test_reconciliation_is_not_clean_when_the_broker_was_not_read(monkeypatch):
+    _ledger_with_one_trade(monkeypatch)
+    result = _refused_service(monkeypatch).reconcile_integrity()
+
+    assert result["status"] == "not_checked"
+    assert result["connected"] is False
+    assert result["broker_positions"] is None and result["broker_equity"] is None
+    assert result["ledger_trades"] == 1
+    # The ledger's AAPL is not reported as missing from a broker nobody read.
+    assert [issue["type"] for issue in result["issues"]] == ["broker_not_read"]
+
+
+def test_reconciliation_still_compares_a_broker_that_answered(monkeypatch):
+    _ledger_with_one_trade(monkeypatch)
+    service = _keyed_service()
+    monkeypatch.setattr(service, "get_account", lambda: {"connected": True, "equity": 5000})
+    monkeypatch.setattr(service, "get_positions", lambda: [{"symbol": "AAPL", "market_value": 2100}])
+    clean = service.reconcile_integrity()
+    monkeypatch.setattr(service, "get_positions", lambda: [])
+    closed = service.reconcile_integrity()
+
+    assert clean["status"] == "clean" and clean["broker_positions"] == 1 and clean["issues"] == []
+    assert closed["status"] == "discrepancies_found"
+    assert [issue["type"] for issue in closed["issues"]] == ["ledger_only"]
+
+
+def test_an_unread_account_gets_no_analytics_and_no_health_score(monkeypatch):
+    service = _refused_service(monkeypatch)
+    analytics = service.get_bi_analytics()
+    optimize = service.ai_optimize_portfolio()
+
+    for answer in (analytics, optimize):
+        assert answer["connected"] is False
+        assert "could not be read" in answer["error"]
+    assert "summary" not in analytics
+    assert "portfolio_health" not in optimize and "optimization_score" not in optimize
