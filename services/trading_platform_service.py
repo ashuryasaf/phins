@@ -2093,6 +2093,13 @@ class TradingPlatformService:
         Income: realized gains from ledger.
         """
         account = self.get_account()
+        if account.get("connected") is False:
+            # Zeros for an account that was not read would be shown as its figures.
+            return {
+                "error": "The broker account could not be read, so there is no balance sheet. "
+                         + str(account.get("message") or ""),
+                "connected": False,
+            }
         positions = self.get_positions()
 
         cash = _sf(account.get("cash")) or 0

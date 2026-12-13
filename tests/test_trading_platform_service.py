@@ -1141,6 +1141,31 @@ def test_reconciliation_still_compares_a_broker_that_answered(monkeypatch):
     assert [issue["type"] for issue in closed["issues"]] == ["ledger_only"]
 
 
+def test_an_unread_account_gets_no_balance_sheet(monkeypatch):
+    sheet = _refused_service(monkeypatch).get_pretax_balance_sheet()
+
+    assert sheet["connected"] is False
+    assert "could not be read" in sheet["error"]
+    assert "assets" not in sheet and "equity" not in sheet
+
+
+def test_a_read_account_with_zero_cash_is_a_balance_sheet(monkeypatch):
+    fake_portal = types.ModuleType("web_portal.server")
+    fake_portal.TRANSACTION_LEDGER = {}
+    monkeypatch.setitem(sys.modules, "web_portal.server", fake_portal)
+    monkeypatch.setattr(web_portal, "server", fake_portal, raising=False)
+    service = _keyed_service()
+    monkeypatch.setattr(service, "get_account", lambda: {"connected": True, "cash": 0, "equity": 0})
+    monkeypatch.setattr(service, "get_positions", lambda: [])
+
+    sheet = service.get_pretax_balance_sheet()
+
+    assert "error" not in sheet
+    assert sheet["connected"] is True
+    assert sheet["assets"]["cash"] == 0
+    assert sheet["assets"]["total_assets"] == 0
+
+
 def test_an_unread_account_gets_no_analytics_and_no_health_score(monkeypatch):
     service = _refused_service(monkeypatch)
     analytics = service.get_bi_analytics()

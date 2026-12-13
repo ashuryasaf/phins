@@ -696,8 +696,10 @@ async function loadIntegrity() {
             html += '</div>';
         }
 
-        // With the broker unread the account side of the sheet is zeros, not the account's figures.
-        if (balanceSheet && !balanceSheet.error && integrity.status !== 'not_checked') {
+        // These cards are the account this balance-sheet response read.
+        // connected is false, with an error, when Alpaca did not return it.
+        const sheetRead = balanceSheet && !balanceSheet.error && balanceSheet.connected !== false;
+        if (sheetRead && integrity.status !== 'not_checked') {
             const bs = balanceSheet;
             html += '<div class="report-grid" style="margin-top:8px;">';
             html += rCard('Total Assets', '$' + fmt(bs.assets?.total_assets), '');
@@ -709,6 +711,8 @@ async function loadIntegrity() {
             html += rCard('Est. Tax', '$' + fmt(bs.tax_estimates?.total_est_tax), 'down');
             html += rCard('After-Tax Equity', '$' + fmt(bs.tax_estimates?.after_tax_equity), '');
             html += '</div>';
+        } else if (balanceSheet && balanceSheet.error && integrity.status !== 'not_checked') {
+            html += `<div style="color:var(--red);font-size:16px;margin-top:8px;">${balanceSheet.error}</div>`;
         }
         html += `<div style="color:var(--muted);font-size:16px;margin-top:8px;text-align:right;">Last checked: ${new Date().toLocaleTimeString()}</div>`;
         $('integrityPanel').innerHTML = html;
@@ -1821,6 +1825,23 @@ function formatScannerScore(score) {
     return (numericScore > 0 ? '+' : '') + numericScore.toFixed(1).replace(/\.0$/, '');
 }
 
+function scannerBarSource(rows) {
+    let alpaca = false;
+    let alpha = false;
+    let other = false;
+    rows.forEach(row => {
+        const src = (row.analysis && row.analysis.data_source) || '';
+        if (src === 'alpaca_live') alpaca = true;
+        else if (src.indexOf('alpha_vantage') === 0) alpha = true;
+        else other = true;
+    });
+    const names = [];
+    if (alpaca) names.push('Alpaca bars');
+    if (alpha) names.push('Alpha Vantage bars');
+    if (other) names.push('other bars');
+    return names.join(' and ');
+}
+
 async function loadScanner() {
     $('scannerPanel').innerHTML = '<div style="color:var(--muted);padding:8px 0;">Running AI analysis on live Alpaca data...</div>';
 
@@ -1859,10 +1880,11 @@ async function loadScanner() {
         </tr>`;
     });
     html += '</tbody></table>';
-    // A symbol with no analysis was not read: it is not counted as scanned, and no source is named for it.
-    const read = analyses.filter(a => a.analysis).length;
+    // A symbol with no analysis was not read. The source line names the bars those reads used.
+    const readRows = analyses.filter(a => a.analysis);
+    const read = readRows.length;
     html += read
-        ? `<div style="color:var(--muted);font-size:14px;margin-top:6px;">Source: Alpaca bars → AI Technical Engine | ${read} of ${analyses.length} symbols read</div>`
+        ? `<div style="color:var(--muted);font-size:14px;margin-top:6px;">Source: ${scannerBarSource(readRows)} → AI Technical Engine | ${read} of ${analyses.length} symbols read</div>`
         : `<div style="color:var(--red);font-size:14px;margin-top:6px;">No symbol could be read from Alpaca (${analyses.length} asked).</div>`;
     $('scannerPanel').innerHTML = html;
 }

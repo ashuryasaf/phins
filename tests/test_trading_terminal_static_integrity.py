@@ -110,7 +110,8 @@ def test_an_unread_broker_is_not_shown_as_zero_positions_or_a_balance_sheet():
     content = TRADING_TERMINAL_PATH.read_text(encoding="utf-8")
 
     assert "integrity.broker_positions == null ? 'not read'" in content
-    assert "!balanceSheet.error && integrity.status !== 'not_checked'" in content
+    assert "balanceSheet.connected !== false" in content
+    assert "sheetRead && integrity.status !== 'not_checked'" in content
     assert "Broker: ${integrity.broker_positions || 0} positions" not in content
 
 
@@ -126,7 +127,13 @@ def test_the_equity_chart_loads_without_a_click():
 def test_the_scanner_counts_only_the_symbols_it_read():
     content = TRADING_TERMINAL_PATH.read_text(encoding="utf-8")
 
-    assert "const read = analyses.filter(a => a.analysis).length;" in content
+    assert "const readRows = analyses.filter(a => a.analysis);" in content
+    assert "const read = readRows.length;" in content
     assert "${read} of ${analyses.length} symbols read" in content
     assert "No symbol could be read from Alpaca" in content
     assert "${analyses.length} symbols scanned" not in content
+    assert "Source: Alpaca bars →" not in content
+    source = content[content.index("function scannerBarSource"):content.index("async function loadScanner")]
+    assert "src === 'alpaca_live'" in source
+    assert "src.indexOf('alpha_vantage') === 0" in source
+    assert "Alpha Vantage bars" in source
