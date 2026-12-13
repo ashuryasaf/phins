@@ -303,6 +303,13 @@ date, and is left out of `prices`, so no page shows it as current and it is
 not written to the portfolio price book. Currency rates are the ECB daily
 fixing (Frankfurter) and crypto is CoinGecko; neither comes from Alpaca.
 
+**Index values.** `^SPX`, `^DJI`, `^NDX` and the other true indices were read
+from Stooq's keyless quote address, which answered 404 on 13 Dec 2026. They
+are listed under `unknown` and no page shows a value for them; SPY, QQQ and
+DIA are funds that track an index, not the index. When Stooq fails, it is not
+asked again for 10 minutes and the quote result names it under
+`integrity.providers_paused` with the fault.
+
 The trading terminal is accessible at `/trading-terminal.html` and requires the
 terminal access key to authenticate API calls. The key alone reads the account
 and can halt AutoPilot. Placing, cancelling or closing an order, funding,
