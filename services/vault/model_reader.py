@@ -37,7 +37,7 @@ from services.vault import medical_extract, medical_vocab
 from services.vault.reading import DocumentReading, Line
 
 READER_ID = "vault-model-reader"
-READER_VERSION = "2"
+READER_VERSION = "3"
 AGENT_ID = "vault_model_reader"
 PROMPT_TYPE = "vault_model_reader"
 
@@ -246,18 +246,12 @@ def on_line(value: str, line: str) -> bool:
 
 # ── Hiding identity numbers ───────────────────────────────────────────────────
 
-_ID_CANDIDATE = re.compile(r"(?<![\d" + MASK + r"])\d(?:[\d\-. ]{3,12})\d(?!\d)")
-# After an ID label: the number as it is written. A run of seven or more digits is the number, with any hyphened
-# part. A number that starts with a shorter group is read with the groups joined to it by one kind of separator.
-_LABELLED_ID = re.compile(
-    medical_extract._ID_LABEL
-    + r"(?P<id>\d{7,8}[ \-]\d(?![ .\-]?\d)"  # the check digit written apart
-      r"|\d{7,}(?:-\d+)*(?!\d)"
-      r"|\d{1,6}(?P<joined>[ .\-])\d+(?:(?P=joined)\d+){0,6}(?![ .\-]?\d)"
-      r"|\d{5,6}(?!\d))", re.IGNORECASE)
-# A whole number written in groups joined by one kind of separator: 123-456-789, 123 456 789, 123.456.789.
-_GROUPED_NUMBER = re.compile(
-    rf"(?<![\w,/{MASK}])(?<!\d[ .\-])\d+(?P<sep>[ .\-])\d+(?:(?P=sep)\d+)*(?![ .\-]?\d|[,/]\d|\w)")
+_DIGITS = re.compile(r"\d+")
+_SPACE, _TIGHT = " ", ".-"
+MAX_ID_DIGITS = 9
+# After an ID label: every group of digits that follows, joined by single spaces, hyphens or dots. How much of it is
+# the identity number is decided in ``_labelled``.
+_LABELLED_ID = re.compile(medical_extract._ID_LABEL + r"(?P<id>\d+(?:[ .\-]\d+)*)", re.IGNORECASE)
 
 
 def _hidden(printed: str) -> str:
@@ -276,42 +270,170 @@ def _is_date(groups: List[str]) -> bool:
     return len(groups[0]) <= 2 and 1 <= first <= 31 and len(groups[2]) == 4 and 1900 <= last <= 2100
 
 
-def _grouped(match: "re.Match[str]") -> str:
-    """A number of seven to nine digits written in groups is hidden like a run of that length.
+def _identity_like(groups: List[str], separator: str) -> bool:
+    """Seven to nine digits written in groups joined by one kind of separator read as an identity number.
 
-    Left as written: a date, a figure with decimals, an amount in the millions
+    Not read as one: a date, a figure with decimals, an amount in the millions
     written in thousands (1 200 000), a court case number (45871-03-26) and a
     range of two figures (300-1000).
     """
-    printed, separator = match.group(), match.group("sep")
-    groups = printed.split(separator)
-    if not 7 <= sum(len(group) for group in groups) <= 9:
-        return printed
+    if not 7 <= sum(len(group) for group in groups) <= MAX_ID_DIGITS:
+        return False
     if len(groups) == 2:
         # 12345678-9 is a number and its check digit. Any other pair is a decimal figure or a range.
-        check_digit = separator != "." and len(groups[1]) == 1 and len(groups[0]) >= 6
-        return _hidden(printed) if check_digit else printed
+        return separator != "." and len(groups[1]) == 1 and len(groups[0]) >= 6
     if _is_date(groups):
-        return printed
+        return False
     if separator != "-" and [len(group) for group in groups] == [1, 3, 3]:
         # 1 200 000 or 1.200.000: an amount in the millions, written in thousands.
-        return printed
+        return False
     if separator == "-" and len(groups) == 3 and len(groups[1]) == 2 and len(groups[2]) == 2 \
             and 1 <= int(groups[1]) <= 12:
-        return printed
-    return _hidden(printed)
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class _Group:
+    """One run of digits in a text, and how it sits among its neighbours."""
+
+    start: int
+    end: int
+    digits: str
+    join: Optional[str]  # the single space, hyphen or dot that joins it to the next group
+    part: bool           # part of another figure: 1,200 or 01/02/2026, glued to a letter, or the tail of a hidden number
+    hidden_tail: bool    # the four digits a hidden number keeps
+
+
+def _groups(text: str) -> List[_Group]:
+    found = list(_DIGITS.finditer(text))
+    groups: List[_Group] = []
+    for index, match in enumerate(found):
+        start, end = match.span()
+        before, after = text[start - 1] if start else "", text[end] if end < len(text) else ""
+        join = None
+        if index + 1 < len(found) and found[index + 1].start() == end + 1 and after in _SPACE + _TIGHT:
+            join = after
+        tail = before == MASK
+        part = tail or (before.isalpha() or before == "_") or (after.isalpha() or after == "_") \
+            or (before in ",/" and start >= 2 and text[start - 2].isdigit()) \
+            or (after in ",/" and end + 1 < len(text) and text[end + 1].isdigit())
+        groups.append(_Group(start, end, match.group(), join, part, tail))
+    return groups
+
+
+def _replace(text: str, groups: List[_Group], hide: List[bool], linked: List[bool]) -> str:
+    """The text with each marked stretch of groups shown as one hidden number."""
+    out, at, index = [], 0, 0
+    while index < len(groups):
+        if not hide[index]:
+            index += 1
+            continue
+        last = index
+        while last + 1 < len(groups) and linked[last]:
+            last += 1
+        out.append(text[at:groups[index].start])
+        out.append(_hidden(text[groups[index].start:groups[last].end]))
+        at, index = groups[last].end, last + 1
+    out.append(text[at:])
+    return "".join(out)
+
+
+def _windows(groups: List[_Group], one_separator: bool):
+    """Every stretch of joined groups of up to nine digits, as (first, last, digits, separator)."""
+    for first, group in enumerate(groups):
+        digits = len(group.digits)
+        if digits <= MAX_ID_DIGITS:
+            yield first, first, digits, None
+        for last in range(first + 1, len(groups)):
+            separator = groups[last - 1].join
+            if separator is None or (one_separator and separator != groups[first].join):
+                break
+            digits += len(groups[last].digits)
+            if digits > MAX_ID_DIGITS:
+                break
+            yield first, last, digits, groups[first].join
+
+
+def _hide_grouped(text: str) -> str:
+    """Hide every identity-like stretch of groups, whatever number stands beside it.
+
+    A line can carry a number beside other numbers (``5 123 456 789 2026``), and
+    nothing says where one ends. Every stretch that reads as an identity number
+    is hidden, so stretches that overlap are hidden together. A group that is
+    part of another figure (12.50, 1,200, 01/02/2026) ends a stretch of
+    space-separated groups; it is not counted into it.
+    """
+    groups = _groups(text)
+    hide, linked = [False] * len(groups), [False] * len(groups)
+    for first, last, _digits, separator in _windows(groups, one_separator=True):
+        if first == last or any(group.part for group in groups[first:last + 1]):
+            continue
+        if separator == _SPACE and ((first and groups[first - 1].join in _TIGHT_SET) or groups[last].join in _TIGHT_SET):
+            continue
+        if _identity_like([group.digits for group in groups[first:last + 1]], separator):
+            for index in range(first, last + 1):
+                hide[index] = True
+            for index in range(first, last):
+                linked[index] = True
+    return _replace(text, groups, hide, linked)
+
+
+_TIGHT_SET = frozenset(_TIGHT)
 
 
 def _labelled(match: "re.Match[str]") -> str:
+    """After an ID label the number starts at the label; this decides where it ends.
+
+    A hyphened or dotted number is taken whole. Groups written with spaces are
+    taken while they add up to no more than nine digits, so a figure further
+    along the line is left as written. A run of seven or more digits is the
+    number, with its hyphened parts.
+    """
     printed = match.group("id")
-    if len(re.sub(r"\D", "", printed)) < 5:
+    # Two characters past the number show whether its last group belongs to a date or an amount (01/02, 1,200).
+    groups = _groups(match.string[match.start("id"): match.end("id") + 2])
+    first = groups[0]
+    last, digits = 0, len(first.digits)
+    if first.join == "-" or (first.join == "." and digits < 7):
+        # A run of seven or more digits takes every hyphened part; a shorter start takes up to seven more groups.
+        while groups[last].join == first.join and (digits >= 7 or last < 7):
+            last += 1
+    elif first.join == _SPACE:
+        while groups[last].join == _SPACE and not groups[last + 1].part and groups[last + 1].join not in _TIGHT_SET \
+                and digits + len(groups[last + 1].digits) <= MAX_ID_DIGITS:
+            last += 1
+            digits += len(groups[last].digits)
+    taken = printed[: groups[last].end]
+    if len(re.sub(r"\D", "", taken)) < 5:
         return match.group()
-    return match.group()[: match.start("id") - match.start()] + _hidden(printed)
+    return match.group()[: match.start("id") - match.start()] + _hidden(taken) + printed[groups[last].end:]
 
 
 def hide_numbers(text: str) -> str:
     """Identity-like numbers in a text keep their last four digits: a labelled number, a grouped one, a long run."""
-    return medical_extract.redact(_GROUPED_NUMBER.sub(_grouped, _LABELLED_ID.sub(_labelled, text)))
+    return medical_extract.redact(_hide_grouped(_LABELLED_ID.sub(_labelled, text)))
+
+
+def _hide_own(text: str, customer: Dict[str, Any]) -> str:
+    """The customer's own number wherever it is printed, alone or in groups, whatever stands beside it."""
+    from services import customer_identity_service as identity
+
+    groups = _groups(text)
+    hide, linked = [False] * len(groups), [False] * len(groups)
+    for first, last, digits, _separator in _windows(groups, one_separator=False):
+        if digits < 5 or any(group.hidden_tail for group in groups[first:last + 1]):
+            continue
+        try:
+            own = identity.matches(customer, "".join(group.digits for group in groups[first:last + 1])) is True
+        except Exception:
+            own = False
+        if own:
+            for index in range(first, last + 1):
+                hide[index] = True
+            for index in range(first, last):
+                linked[index] = True
+    return _replace(text, groups, hide, linked)
 
 
 def mask_lines(lines: List[Line], customer: Dict[str, Any]) -> List[str]:
@@ -319,26 +441,11 @@ def mask_lines(lines: List[Line], customer: Dict[str, Any]) -> List[str]:
 
     Hidden are a number printed after an ID label, the customer's own number
     wherever it is printed, a number of seven to nine digits written in groups
-    (with spaces, hyphens or dots), and any run of seven or more digits, which
-    is the rule the medical report uses for its quotes.
+    (with spaces, hyphens or dots) whatever number stands beside it, and any run
+    of seven or more digits, which is the rule the medical report uses for its
+    quotes.
     """
-    from services import customer_identity_service as identity
-
-    def own(match: "re.Match[str]") -> str:
-        digits = re.sub(r"\D", "", match.group())
-        if 5 <= len(digits) <= 9:
-            try:
-                if identity.matches(customer, digits) is True:
-                    return _hidden(match.group())
-            except Exception:
-                pass
-        return match.group()
-
-    masked = []
-    for line in lines:
-        text = _ID_CANDIDATE.sub(own, _LABELLED_ID.sub(_labelled, line.text))
-        masked.append(hide_numbers(text))
-    return masked
+    return [hide_numbers(_hide_own(_LABELLED_ID.sub(_labelled, line.text), customer)) for line in lines]
 
 
 # ── What kind of document it is ───────────────────────────────────────────────

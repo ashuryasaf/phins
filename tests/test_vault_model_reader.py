@@ -36,6 +36,7 @@ from web_portal import api_customer_vault  # noqa: E402
 
 BASE_URL = os.environ.get("TEST_BASE_URL", "http://localhost:8000")
 NATIONAL_ID = corpus.NATIONAL_ID
+MASK = model_reader.MASK
 OTHER_ID = corpus._israeli_id("98765432")
 CUSTOMER = "CUST-VMR-1"
 LOCAL = "http://127.0.0.1:11434/v1/chat/completions"
@@ -237,6 +238,11 @@ def test_another_persons_number_written_in_groups_is_hidden(customer, written, l
     "Policy number 7741-220915",
     "Tax years 2020-2026",
     "ID: 123456782    Report date: 01/11/2026".replace("123456782", "•••••6782"),
+    "Civil Case No. 45871-03-26, hearing 12 2027",
+    "Hours 186 rate 45 gross 8370",
+    "5000 1200 300 4500",
+    "Premium 1 200 000 over 240 months",
+    "182.00 158.00 28,756.00 12 5",
 ])
 def test_figures_that_are_not_identity_numbers_are_left_as_written(customer, line):
     assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [line]
@@ -245,6 +251,75 @@ def test_figures_that_are_not_identity_numbers_are_left_as_written(customer, lin
 def test_a_number_after_an_id_label_does_not_take_the_next_figure_with_it(customer):
     [masked] = model_reader.mask_lines(_reading(f"ID: {OTHER_ID} 3 late payments, 01/11/2026\n").lines, customer)
     assert masked == f"ID: •••••{OTHER_ID[-4:]} 3 late payments, 01/11/2026"
+
+
+def _split(number: str, separator: str) -> str:
+    return separator.join((number[:3], number[3:6], number[6:]))
+
+
+@pytest.mark.parametrize("separator", [" ", "-", "."])
+@pytest.mark.parametrize("line", [
+    "{n} 2026", "12 {n}", "page 3 {n}", "{n} 5", "Account 5 {n} balance 4500", "tel 03 {n}", "Levi,{n}",
+    "{n} 01/02/2026", "{n} 12.50", "14 12 2026 {n}", "{n} 1,200", "2026-11-01 {n} 3",
+])
+def test_a_grouped_number_beside_another_number_is_hidden(customer, separator, line):
+    # Another person's nine digits, written in groups, on a line that carries other figures.
+    written = line.format(n=_split(OTHER_ID, separator))
+    [masked] = model_reader.mask_lines(_reading(written + "\n").lines, customer)
+    shown = re.sub(r"\D", "", masked)
+    assert OTHER_ID[:5] not in shown and OTHER_ID[1:6] not in shown and OTHER_ID[2:7] not in shown, masked
+    assert MASK in masked
+    # The model's own text is stored under the same rule, and hiding twice changes nothing.
+    assert model_reader._shown(written, 200) == model_reader.hide_numbers(written)
+    assert model_reader.hide_numbers(masked) == masked
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("{n} 2026", "{h} 2026"), ("page 3 {n}", "page 3 {h}"), ("Account 5 {n} balance 4500", "Account 5 {h} balance 4500"),
+    ("{n} 01/02/2026", "{h} 01/02/2026"), ("{n} 12.50", "{h} 12.50"), ("{n} 1,200", "{h} 1,200"),
+])
+def test_the_figure_beside_a_hidden_number_is_left_when_it_cannot_be_part_of_it(customer, line, expected):
+    hidden = MASK * 5 + OTHER_ID[-4:]
+    for separator in (" ", "-", "."):
+        written = line.format(n=_split(OTHER_ID, separator))
+        assert model_reader.mask_lines(_reading(written + "\n").lines, customer) == [expected.format(h=hidden)]
+
+
+@pytest.mark.parametrize("written, rest", [
+    ("{a} {b} {c}", " 4500"), ("{a} {b} {c}", " 12 2026"), ("{a}-{b}-{c}", " 4500"), ("{a}.{b}.{c}", " 3 late payments"),
+    ("{a}{b}{c2} {d}", " 4500"), ("{a}{b}{c2}-{d}", " 4500 12"), ("{a}{b}{c}", " 4 500"), ("{a}{b} {c}", " 250"),
+])
+@pytest.mark.parametrize("label", ["ID: ", "ID No. ", "ת.ז. ", "מספר זהות: "])
+def test_a_labelled_number_written_in_groups_leaves_the_figures_after_it(customer, written, rest, label):
+    number = written.format(a=OTHER_ID[:3], b=OTHER_ID[3:6], c=OTHER_ID[6:], c2=OTHER_ID[6:8], d=OTHER_ID[8])
+    [masked] = model_reader.mask_lines(_reading(f"{label}{number}{rest}\n").lines, customer)
+    assert masked == f"{label}{MASK * 5}{OTHER_ID[-4:]}{rest}"
+
+
+def test_a_row_of_whole_figures_that_could_hold_a_number_is_hidden(customer):
+    # 186 45 8370 is written the way a nine-digit number in groups is. Nothing on the line says it is not one.
+    [masked] = model_reader.mask_lines(_reading("186 45 8370 250\n").lines, customer)
+    assert masked == MASK * 8 + "0250"
+    # With two spaces between the columns, or decimals, the same figures are a row of figures.
+    for row in ("186  45  8370  250", "186.00 45.00 8,370.00 250"):
+        assert model_reader.mask_lines(_reading(row + "\n").lines, customer) == [row]
+
+
+def test_a_labelled_number_does_not_take_a_date_or_an_amount_with_it(customer):
+    [masked] = model_reader.mask_lines(_reading("ID: 53124 01/02/2026\nID: 531 246 12.50\n").lines, customer)[:1]
+    assert masked == f"ID: {MASK}3124 01/02/2026"
+    assert model_reader.hide_numbers("ID: 531 246 12.50") == f"ID: {MASK * 2}1246 12.50"
+
+
+@pytest.mark.parametrize("line", [
+    "{n} 2026", "12 {n}", "ref {n}-2", "5 {n} 4500 12", "tel 03 {n} 7", "A{n}", "{n}, {n}",
+])
+def test_the_customers_own_number_is_hidden_whatever_stands_beside_it(customer, line):
+    for number in (NATIONAL_ID, _split(NATIONAL_ID, " "), _split(NATIONAL_ID, "-"),
+                   f"{NATIONAL_ID[:8]}-{NATIONAL_ID[8]}", f"{NATIONAL_ID[:2]} {NATIONAL_ID[2:5]}.{NATIONAL_ID[5:]}"):
+        [masked] = model_reader.mask_lines(_reading(line.format(n=number) + "\n").lines, customer)
+        shown = re.sub(r"\D", "", masked)
+        assert NATIONAL_ID[:6] not in shown and NATIONAL_ID[2:8] not in shown, masked
 
 
 @pytest.mark.parametrize("text, expected", [
