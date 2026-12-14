@@ -1164,7 +1164,9 @@ def test_api_staff_reads_and_requests_are_on_the_audit_trail(served, monkeypatch
     assert requested["actor"] == "claims.desk" and requested["entity_id"] == customer_id
     assert requested["details"]["document_id"] == ids["credit_report.txt"]
     assert requested["details"]["model"] == "test-model" and requested["details"]["where"] == "this machine"
-    assert NATIONAL_ID not in json.dumps(rows) and "864" not in json.dumps(rows)
+    # The balance as printed and as a bare number. A shorter needle would also match a checksum's hex.
+    written = json.dumps(rows)
+    assert NATIONAL_ID not in written and "864,300" not in written and "864300" not in written
 
 
 def test_api_nothing_is_served_or_sent_when_the_audit_row_is_refused(served, monkeypatch):
