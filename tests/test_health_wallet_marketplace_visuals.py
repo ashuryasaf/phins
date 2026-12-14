@@ -107,6 +107,21 @@ def test_supplier_listing_accepts_media_before_save():
     assert "media upload failed" in legacy
 
 
+def test_supplier_portal_exposes_delivery_jobs_board():
+    portal_html = open(os.path.join(ROOT, "web_portal", "static", "supplier-portal.html"), encoding="utf-8").read()
+    assert 'data-tab="delivery-jobs"' in portal_html
+    assert 'id="tab-delivery-jobs"' in portal_html
+    assert "/api/delivery/my-jobs" in portal_html
+    assert "/api/delivery/bid" in portal_html
+    assert "/api/delivery/update-status" in portal_html
+    assert "refreshDeliveryJobs" in portal_html
+    assert "submitDeliveryBid" in portal_html
+    assert "delivery-jobs" in portal_html
+    # Deep-link waits for profile so refresh does not stall on a null type.
+    assert "requestedTab !== 'delivery-jobs'" in portal_html
+    assert "Status is final — no further updates." in portal_html
+
+
 def test_wallet_browse_keeps_sibling_categories_distinct():
     assert portal.offer_matches_wallet_browse("homecare", "consultation") is False
     assert portal.offer_matches_wallet_browse("consultation", "consultation") is True

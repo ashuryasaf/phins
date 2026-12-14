@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from services import delivery_bidding_service as dbs  # noqa: E402
 from services.delivery_bidding_service import (  # noqa: E402
+    BIDDING_OPENED_EVENT,
     BIDDING_WINDOW_CLOSED_EVENT,
     DEFAULT_SUPPLIER_SERVICE_RADIUS_KM,
     MIN_SETTLED_ORDERS_FOR_BLEND,
@@ -30,6 +31,7 @@ from services.delivery_bidding_service import (  # noqa: E402
     DeliveryBiddingService,
     DeliveryRequest,
     DeliveryStatus,
+    delivery_jobs_board_url,
     geohash_decode_bbox,
     geohash_encode,
     geohash_neighbors,
@@ -82,13 +84,19 @@ def svc():
     """Isolated service with an in-memory outbox and no settlement accessor."""
     return DeliveryBiddingService(
         suppliers={
-            'SUP-NYC': _supplier('NYC Couriers', latitude=40.73, longitude=-73.99, service_radius_km=25),
-            'SUP-LA': _supplier('LA Runners', latitude=34.05, longitude=-118.24, service_radius_km=50),
-            'SUP-ANY': _supplier('Nationwide Freight', service_areas=['nationwide']),
+            'SUP-NYC': _supplier('NYC Couriers', latitude=40.73, longitude=-73.99,
+                                 service_radius_km=25, contact_email='nyc@example.com'),
+            'SUP-LA': _supplier('LA Runners', latitude=34.05, longitude=-118.24,
+                               service_radius_km=50, contact_email='la@example.com'),
+            'SUP-ANY': _supplier('Nationwide Freight', service_areas=['nationwide'],
+                                contact_email='any@example.com'),
             'SUP-TX': _supplier('Texas Only', service_areas=['Houston, TX']),
         },
         health_wallets={'CUST-1': {'balance': 1000.0, 'transactions': []}},
         event_publisher=lambda *a, **k: None,
+        # Keep unit tests off the live notification stack; dedicated notify tests
+        # inject their own recorder.
+        notify_func=lambda *a, **k: {'success': True, 'skipped': True, 'reason': 'test_stub'},
     )
 
 
@@ -271,6 +279,172 @@ class TestSupplierDistance:
         assert accepted['success'] and accepted['bid']['distance_to_pickup_km'] < 25
         no_coords = _bid(svc, rid, 'SUP-ANY')
         assert no_coords['success'] and no_coords['bid']['distance_to_pickup_km'] is None
+
+    def test_opening_a_request_emits_opened_event_and_notifies_eligibles(self, svc):
+        notices = []
+
+        def _notify(supplier, request, board_url):
+            # Real notifier path is exercised separately; stub records area-only intent.
+            from services.delivery_bidding_service import location_area_summary, package_public_label
+            notices.append({
+                'supplier_id': supplier.get('supplier_id'),
+                'board_url': board_url,
+                'request_id': request.request_id,
+                'has_email': bool(supplier.get('contact_email')),
+                'pickup_area': location_area_summary(request.pickup_location),
+                'package': package_public_label(request),
+            })
+            if not supplier.get('contact_email'):
+                return {'success': False, 'skipped': True, 'reason': 'no_email'}
+            return {'success': True}
+
+        svc.notify_func = _notify
+        result = svc.create_delivery_request(
+            order_id='ORD-OPEN-1', customer_id='CUST-1',
+            pickup_location=NYC, delivery_location=NEWARK, package_info=PACKAGE)
+        assert result['success']
+        assert result['eligible_suppliers_count'] >= 2
+        assert result['notifications_scheduled'] is True
+        assert 'notifications' not in result  # detail stays off the customer response
+        thread = getattr(svc, '_last_notify_thread', None)
+        assert thread is not None
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert len(notices) == result['eligible_suppliers_count']
+        assert any(n['supplier_id'] == 'SUP-NYC' for n in notices)
+        assert all(n['pickup_area'].get('address') == '' for n in notices)
+        assert all(n['pickup_area'].get('latitude') is None for n in notices)
+        assert all('Main St' not in n['package'] for n in notices)
+        opened = [e for e in svc.outbox_events if e['event_type'] == BIDDING_OPENED_EVENT]
+        assert len(opened) == 1
+        assert opened[0]['aggregate_id'] == result['request_id']
+        assert 'SUP-NYC' in opened[0]['payload']['eligible_supplier_ids']
+        assert 'SUP-LA' not in opened[0]['payload']['eligible_supplier_ids']
+        assert opened[0]['payload']['jobs_board_path'] == '/supplier-portal.html?tab=delivery-jobs'
+        assert opened[0]['payload']['notifications_scheduled'] is True
+        assert all('delivery-jobs' in n['board_url'] for n in notices)
+        assert 'delivery-jobs' in delivery_jobs_board_url()
+
+    def test_jobs_for_supplier_lists_open_bids_and_assigned(self, svc):
+        rid = _create(svc, pickup=NYC, delivery=NEWARK)
+        board = svc.jobs_for_supplier('SUP-NYC')
+        assert board['success'] and board['delivery_supplier'] is True
+        assert rid in [j['request_id'] for j in board['open_jobs']]
+        open_row = next(j for j in board['open_jobs'] if j['request_id'] == rid)
+        # Pre-award: city/area only — no street or exact coordinates.
+        assert open_row['location_detail'] == 'area'
+        assert open_row['pickup_location'].get('address') in ('', None)
+        assert open_row['pickup_location'].get('latitude') is None
+        assert open_row['delivery_location'].get('postal_code') in ('', None)
+        assert open_row['medical_item'] is None
+        assert 'SUP-LA' not in [  # LA is out of radius; its board stays empty for this NYC job
+            j['request_id'] for j in svc.jobs_for_supplier('SUP-LA')['open_jobs']
+        ]
+        assert svc.jobs_for_supplier('missing')['success'] is False
+
+        bid = _bid(svc, rid, 'SUP-NYC', price=18.0)
+        assert bid['success']
+        after_bid = svc.jobs_for_supplier('SUP-NYC')
+        open_row = next(j for j in after_bid['open_jobs'] if j['request_id'] == rid)
+        assert open_row['my_bid']['bid_id'] == bid['bid_id']
+        assert after_bid['my_bids'][0]['my_bid']['bid_id'] == bid['bid_id']
+        assert after_bid['my_bids'][0]['location_detail'] == 'area'
+
+        selected = svc.select_bid(rid, bid['bid_id'])
+        assert selected['success']
+        assigned = svc.jobs_for_supplier('SUP-NYC')
+        assert rid in [j['request_id'] for j in assigned['assigned_jobs']]
+        assert rid not in [j['request_id'] for j in assigned['open_jobs']]
+        assigned_row = next(j for j in assigned['assigned_jobs'] if j['request_id'] == rid)
+        assert assigned_row['location_detail'] == 'street'
+        assert assigned_row['pickup_location'].get('latitude') is not None
+        assert assigned['my_bids'][0]['location_detail'] == 'street'
+
+        clinic = _supplier('Clinic', supplier_type='healthcare_provider')
+        svc.suppliers['SUP-CLINIC'] = clinic
+        other = svc.jobs_for_supplier('SUP-CLINIC')
+        assert other['success'] and other['delivery_supplier'] is False
+        assert other['open_jobs'] == [] and other['assigned_jobs'] == []
+
+        # Terminal fulfilment leaves the assigned board (history stays on my_bids).
+        assert svc.update_delivery_status(rid, 'picked_up', 'SUP-NYC')['success']
+        assert svc.update_delivery_status(rid, 'delivered', 'SUP-NYC')['success']
+        after_done = svc.jobs_for_supplier('SUP-NYC')
+        assert rid not in [j['request_id'] for j in after_done['assigned_jobs']]
+        assert rid in [j['request_id'] for j in after_done['my_bids']]
+
+        # A second delivered must not re-credit supplier totals.
+        supplier = svc.suppliers['SUP-NYC']
+        orders_after = supplier.get('total_orders', 0)
+        revenue_after = supplier.get('total_revenue', 0)
+        refused = svc.update_delivery_status(rid, 'delivered', 'SUP-NYC')
+        assert refused['success'] is False
+        assert 'already delivered' in refused['error']
+        assert supplier.get('total_orders', 0) == orders_after
+        assert supplier.get('total_revenue', 0) == revenue_after
+        assert svc.delivery_requests[rid].supplier_payment_posted is True
+
+    def test_open_window_email_uses_area_not_street(self, svc, monkeypatch):
+        captured = {}
+
+        class _FakeResult:
+            success = True
+
+            def to_dict(self):
+                return {'success': True}
+
+        class _FakeService:
+            def send(self, request):
+                captured['subject'] = request.subject
+                captured['content'] = request.content
+                return _FakeResult()
+
+        monkeypatch.setattr(
+            'services.notification_service.get_notification_service',
+            lambda: _FakeService(),
+        )
+        rid = _create(svc, pickup=NYC, delivery=NEWARK)
+        request = svc.delivery_requests[rid]
+        result = dbs.default_delivery_job_notifier(
+            {'supplier_id': 'SUP-NYC', 'contact_email': 'courier@example.com'},
+            request,
+            delivery_jobs_board_url(),
+        )
+        assert result['success'] is True
+        body = captured['content']
+        assert '1 Main St' not in body and '3 Broad St' not in body
+        assert 'Pickup area:' in body and 'Drop-off area:' in body
+        assert 'Street addresses are shown only after your bid is selected' in body
+
+    def test_concurrent_delivered_posts_supplier_totals_once(self, svc):
+        rid = _create(svc, pickup=NYC, delivery=NEWARK)
+        bid = _bid(svc, rid, 'SUP-NYC', price=22.0)
+        assert bid['success']
+        assert svc.select_bid(rid, bid['bid_id'])['success']
+        assert svc.update_delivery_status(rid, 'picked_up', 'SUP-NYC')['success']
+        supplier = svc.suppliers['SUP-NYC']
+        before_orders = supplier.get('total_orders', 0)
+        before_revenue = float(supplier.get('total_revenue', 0) or 0)
+        results = []
+
+        def _deliver():
+            results.append(svc.update_delivery_status(rid, 'delivered', 'SUP-NYC'))
+
+        threads = [threading.Thread(target=_deliver) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        assert all(not t.is_alive() for t in threads)
+        wins = [r for r in results if r.get('success')]
+        losses = [r for r in results if not r.get('success')]
+        assert len(wins) == 1
+        assert len(losses) == 7
+        assert all('already delivered' in r.get('error', '') for r in losses)
+        assert supplier.get('total_orders', 0) == before_orders + 1
+        assert float(supplier.get('total_revenue', 0) or 0) == before_revenue + 22.0
+        assert svc.delivery_requests[rid].status.value == 'delivered'
+        assert svc.delivery_requests[rid].supplier_payment_posted is True
 
     def test_supplier_coordinates_may_live_under_location(self, svc):
         svc.suppliers['SUP-NESTED'] = _supplier(
@@ -576,7 +750,9 @@ class TestSlaClock:
         # A second late bid sees the already-closed status; no second event.
         again = _bid(svc, rid, 'SUP-TX')
         assert again['success'] is False and 'Bidding is closed' in again['error']
-        assert len([e for e in svc.outbox_events if e['aggregate_id'] == rid]) == 1
+        closed = [e for e in svc.outbox_events
+                  if e['aggregate_id'] == rid and e['event_type'] == BIDDING_WINDOW_CLOSED_EVENT]
+        assert len(closed) == 1
 
     def test_reading_bids_or_searching_nearby_applies_expiry_lazily(self, svc):
         rid = _create(svc)
@@ -606,24 +782,34 @@ class TestSlaClock:
             published.append((event_type, aggregate_type, aggregate_id, payload))
             return {'id': 'OUTBOX-1'}
 
-        svc = DeliveryBiddingService(event_publisher=publisher)
+        svc = DeliveryBiddingService(
+            event_publisher=publisher,
+            notify_func=lambda *a, **k: {'success': True, 'skipped': True, 'reason': 'test_stub'},
+        )
         rid = _create(svc)
         _expire(svc, rid)
         svc.expire_bidding_windows()
-        assert published[0][:3] == (BIDDING_WINDOW_CLOSED_EVENT, 'delivery_request', rid)
+        closed_pubs = [p for p in published if p[0] == BIDDING_WINDOW_CLOSED_EVENT]
+        assert closed_pubs[0][:3] == (BIDDING_WINDOW_CLOSED_EVENT, 'delivery_request', rid)
+        assert any(p[0] == BIDDING_OPENED_EVENT and p[2] == rid for p in published)
         record = svc.outbox_events[-1]
         assert record['published'] is True and record['outbox_id'] == 'OUTBOX-1'
+        assert record['event_type'] == BIDDING_WINDOW_CLOSED_EVENT
 
         def broken(*_a, **_k):
             raise RuntimeError('outbox unavailable')
 
-        svc_broken = DeliveryBiddingService(event_publisher=broken)
+        svc_broken = DeliveryBiddingService(
+            event_publisher=broken,
+            notify_func=lambda *a, **k: {'success': True, 'skipped': True, 'reason': 'test_stub'},
+        )
         rid2 = _create(svc_broken)
         _expire(svc_broken, rid2)
         sweep = svc_broken.expire_bidding_windows()
         assert sweep['cancelled'] == 1  # the state transition still happens
         record = svc_broken.outbox_events[-1]
         assert record['published'] is False and record['publish_error'] == 'outbox unavailable'
+        assert record['event_type'] == BIDDING_WINDOW_CLOSED_EVENT
 
     def test_default_publisher_is_local_only_outside_database_mode(self, monkeypatch):
         monkeypatch.setenv('USE_DATABASE', 'false')
@@ -646,7 +832,9 @@ class TestSlaClock:
         assert health['reliability_blend'] == {'settled_weight': SETTLED_RELIABILITY_WEIGHT,
                                                'min_settled_orders': MIN_SETTLED_ORDERS_FOR_BLEND}
         assert health['next_window_deadline'] == svc.delivery_requests[rid].bidding_ends_at
-        assert health['outbox_events'] == 0
+        # Creating a request emits delivery.bidding_opened into the process outbox.
+        assert health['outbox_events'] == 1
+        assert svc.outbox_events[0]['event_type'] == BIDDING_OPENED_EVENT
 
 
 # ---------------------------------------------------------------------------
@@ -757,10 +945,12 @@ class TestHttpWiring:
         import web_portal.server as portal
         previous = dbs._delivery_service
         dbs._delivery_service = None  # bind a fresh singleton to the portal stores
-        portal.SUPPLIERS['SUP-HTTP-NYC'] = _supplier('HTTP NYC Couriers', latitude=40.73, longitude=-73.99,
-                                                     service_radius_km=25)
-        portal.SUPPLIERS['SUP-HTTP-LA'] = _supplier('HTTP LA Runners', latitude=34.05, longitude=-118.24,
-                                                    service_radius_km=50)
+        portal.SUPPLIERS['SUP-HTTP-NYC'] = _supplier(
+            'HTTP NYC Couriers', latitude=40.73, longitude=-73.99,
+            service_radius_km=25, contact_email='nyc-http@example.com')
+        portal.SUPPLIERS['SUP-HTTP-LA'] = _supplier(
+            'HTTP LA Runners', latitude=34.05, longitude=-118.24,
+            service_radius_km=50, contact_email='la-http@example.com')
         yield portal
         for sid in self.SUPPLIER_IDS:
             portal.SUPPLIERS.pop(sid, None)
@@ -825,6 +1015,22 @@ class TestHttpWiring:
         assert nearby['precision'] == 4
         assert _http(f'{base}/api/delivery/nearby?latitude=40.75&longitude=-73.99', token=tokens['customer1'])[0] == 403
         assert _http(f'{base}/api/delivery/nearby?latitude=abc', token=tokens['supplier_nyc'])[0] == 400
+
+        # Courier jobs board: session supplier only; NYC sees the open request.
+        assert created.get('notifications_scheduled') is True
+        assert 'notifications' not in created
+        opened_events = [e for e in portal.portal_delivery_bidding_service().outbox_events
+                         if e['event_type'] == BIDDING_OPENED_EVENT and e['aggregate_id'] == rid]
+        assert len(opened_events) == 1
+        status, jobs = _http(f'{base}/api/delivery/my-jobs', token=tokens['supplier_nyc'])
+        assert status == 200 and jobs['delivery_supplier'] is True
+        assert rid in [j['request_id'] for j in jobs['open_jobs']]
+        assert _http(f'{base}/api/delivery/my-jobs', token=tokens['customer1'])[0] == 403
+        status, spoof_jobs = _http(f'{base}/api/delivery/my-jobs?supplier_id=SUP-HTTP-LA',
+                                   token=tokens['supplier_nyc'])
+        assert status == 403
+        status, la_jobs = _http(f'{base}/api/delivery/my-jobs', token=tokens['supplier_la'])
+        assert status == 200 and rid not in [j['request_id'] for j in la_jobs['open_jobs']]
 
         # Eligible suppliers are admin-only and reflect the distance filter.
         assert _http(f'{base}/api/delivery/eligible/{rid}', token=tokens['supplier_nyc'])[0] == 403

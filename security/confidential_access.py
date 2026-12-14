@@ -203,6 +203,19 @@ NBA_LEGAL_SERVICES_REQUEST_FILES = (
     "/investor-docs/nba-law-legal-services-request-22nov2026.he.md",
 )
 
+# Platform one-pager for prospective investors, English and Hebrew. It
+# states no figure and no term. Staff read it with a session; an HTML edition
+# can be opened on a share link, one language per link, and the PDF and
+# Markdown stay staff-only.
+PLATFORM_ONE_PAGER_FILES = (
+    "/investor-docs/phins-platform-one-pager.html",
+    "/investor-docs/phins-platform-one-pager.pdf",
+    "/investor-docs/phins-platform-one-pager.md",
+    "/investor-docs/phins-platform-one-pager.he.html",
+    "/investor-docs/phins-platform-one-pager.he.pdf",
+    "/investor-docs/phins-platform-one-pager.he.md",
+)
+
 # Corporate, Legal & Funding Document Center: the hub and the instruments it
 # lists under /legal/. A share minted for the hub opens the hub and these
 # pages for reading. It does not open a signing or registry API, a download,
@@ -244,7 +257,7 @@ DEFAULT_CONFIDENTIAL_FILES = (
     "/business-plan.html",
     "/business-plan.he.html",
     LEGAL_CENTER_PATH,
-) + BUSINESS_PLAN_DOWNLOADS + CUSTOMER_COVER_SCOPE_PATHS + INVESTOR_DECK_PAGES + REINSURER_DECK_PAGES + FRISHMAN_DECK_PAGES + NBA_LEGAL_SERVICES_REQUEST_FILES
+) + BUSINESS_PLAN_DOWNLOADS + CUSTOMER_COVER_SCOPE_PATHS + INVESTOR_DECK_PAGES + REINSURER_DECK_PAGES + FRISHMAN_DECK_PAGES + NBA_LEGAL_SERVICES_REQUEST_FILES + PLATFORM_ONE_PAGER_FILES
 
 # API endpoints that expose anchored signatures + signed content snapshots,
 # plus the business-plan APIs (the model is the document).

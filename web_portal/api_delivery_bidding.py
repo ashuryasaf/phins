@@ -10,6 +10,8 @@ Endpoints:
 - GET  /api/delivery/nearby?latitude&longitude&radius_km
                                               - open requests near a point via the
                                                 geohash index (supplier/admin)  [B11]
+- GET  /api/delivery/my-jobs                  - open / bid / assigned jobs for the
+                                                session supplier (supplier/admin)
 - GET  /api/delivery/eligible/<request_id>    - suppliers eligible for a request (admin)
 - POST /api/delivery/bid                      - submit a supplier bid (supplier/admin)
 - GET  /api/delivery/bids/<request_id>        - ranked bids + ranking weights
@@ -129,6 +131,30 @@ def handle_delivery_nearby(qs: Dict[str, Any], ctx: Dict[str, Any]) -> Response:
     limit = first('limit')
     result = get_delivery_bidding_service().find_open_requests_near(
         latitude, longitude, radius_km=radius, limit=int(limit) if limit else None)
+    return 200, result
+
+
+def handle_delivery_my_jobs(qs: Dict[str, Any], ctx: Dict[str, Any]) -> Response:
+    if _role(ctx) not in ('admin', 'supplier'):
+        return 403, {'error': 'Supplier or admin access required'}
+
+    def first(key, default=None):
+        value = qs.get(key, default)
+        return value[0] if isinstance(value, list) and value else value
+
+    supplier_id = str(first('supplier_id') or _session_supplier_id(ctx) or '')
+    if _role(ctx) == 'supplier':
+        own = _session_supplier_id(ctx)
+        if not own:
+            return 403, {'error': 'Supplier session has no supplier_id'}
+        if supplier_id and supplier_id != own:
+            return 403, {'error': 'A supplier may only read its own jobs'}
+        supplier_id = own
+    if not supplier_id:
+        return 400, {'error': 'supplier_id is required'}
+    result = get_delivery_bidding_service().jobs_for_supplier(supplier_id)
+    if not result.get('success'):
+        return 404, {'error': result.get('error', 'Supplier not found')}
     return 200, result
 
 
@@ -278,6 +304,8 @@ def handle_get(path: str, qs: Dict[str, Any], ctx: Dict[str, Any]) -> Response:
         return 401, {'error': 'Authentication required'}
     if path == '/api/delivery/nearby':
         return handle_delivery_nearby(qs, ctx)
+    if path == '/api/delivery/my-jobs':
+        return handle_delivery_my_jobs(qs, ctx)
     if path.startswith('/api/delivery/eligible/'):
         return handle_delivery_eligible(path.rsplit('/', 1)[1], ctx)
     if path.startswith('/api/delivery/bids/'):

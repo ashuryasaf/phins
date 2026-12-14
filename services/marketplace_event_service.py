@@ -29,7 +29,8 @@ Event names follow the canonical list in the architecture doc:
     remittance.received,
     refund.created, refund.completed,
     integrity.violation_detected,
-    delivery.bidding_window_closed
+    delivery.bidding_window_closed,
+    delivery.bidding_opened
 """
 
 from __future__ import annotations
@@ -65,8 +66,10 @@ CANONICAL_EVENT_TYPES = frozenset({
     'refund.created',
     'refund.completed',
     'integrity.violation_detected',
-    # B11: delivery bidding SLA clock (services/delivery_bidding_service.py)
+    # B11: delivery bidding SLA clock + open-window courier notify
+    # (services/delivery_bidding_service.py)
     'delivery.bidding_window_closed',
+    'delivery.bidding_opened',
 })
 
 
