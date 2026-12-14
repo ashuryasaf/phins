@@ -428,6 +428,48 @@ def test_a_labelled_number_stops_before_a_date_an_amount_or_a_case_number(custom
     assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [expected.format(m1=MASK, m2=MASK * 2)]
 
 
+@pytest.mark.parametrize("written, rest", [
+    # The separator changes inside the number.
+    ("{a}-{b} {c}", ""), ("{a} {b}-{c}", ""), ("{a}.{b} {c}", ""), ("{a} {b}.{c}", ""),
+    ("{a[0]}-{a[1]}{a[2]}{b[0]}{b[1]} {b[2]}{c}", ""), ("{a} {b[0]}{b[1]}-{b[2]}{c[0]} {c[1]}{c[2]}", ""),
+    ("{a}-{b} {c}", " visit 12"), ("{a}-{b[0]}{b[1]} {b[2]}{c}", ", born 02/05/1971"),
+    ("{a} {b[0]}{b[1]} {b[2]}.{c}", ""), ("{a}-{b[0]}{b[1]}.{b[2]}{c}", " 2026-11-01"),
+    # Nine digits are whole: the figure after them is left.
+    ("{a}-{b} {c}", " 4500"), ("{a}-{b[0]}{b[1]} {b[2]}{c}", " 300"),
+    # It changes after seven digits: the groups that bring the number to nine are still part of it.
+    ("{a}{b[0]}{b[1]}-{b[2]}{c[0]} {c[1]}{c[2]}", " 2026"), ("{a}{b} {c[0]}-{c[1]}-{c[2]}", " 12.50"),
+    # A figure is joined to its last group by a hyphen or a slash.
+    ("{a} {b} {c}", "-03-26"), ("{a} {b} {c}", "/03/2026"), ("{a}{b} {c}", "-03-26 hearing"),
+    ("{a}-{b} {c}", "-03-26"), ("{a}{b}{c[0]} {c[1]}{c[2]}", "-03-26"),
+])
+@pytest.mark.parametrize("label", ["ID: ", "ת.ז. "])
+def test_a_labelled_number_is_hidden_whole_when_its_separators_change_or_a_figure_is_joined_to_it(
+        customer, written, rest, label):
+    parts = dict(a=OTHER_ID[:3], b=OTHER_ID[3:6], c=OTHER_ID[6:])
+    [masked] = model_reader.mask_lines(_reading(f"{label}{written.format(**parts)}{rest}\n").lines, customer)
+    assert masked == f"{label}{MASK * 5}{OTHER_ID[-4:]}{rest}"
+    assert model_reader.hide_numbers(masked) == masked
+
+
+@pytest.mark.parametrize("line, expected", [
+    # A date or an amount after a number whose separator changed is left as written.
+    ("ID: 987-654 12-03-2026", "ID: {m2}7654 12-03-2026"), ("ID: 987-654 12.50", "ID: {m2}7654 12.50"),
+    ("ID: 987-654 1,200", "ID: {m2}7654 1,200"), ("ID: 9876543 24/03/2026", "ID: {m3}6543 24/03/2026"),
+    # Nine digits are whole, so the figure after them stays; so does the one that would pass nine.
+    ("ID: 987-654-324 5", "ID: {m5}4324 5"), ("ID: 98765-43 24 4500", "ID: {m5}4324 4500"),
+    ("ID: 98765-432 2026", "ID: {m4}5432 2026"),
+    # Eight digits before a case number's tail are the number.
+    ("ID: 98 765 432-03-26", "ID: {m4}5432-03-26"),
+    # An amount with decimals at the label, and a short figure before a date, are not a number.
+    ("ID: 12.50 300", "ID: 12.50 300"), ("ID: 5 12-03-2026", "ID: 5 12-03-2026"),
+    ("ID: 987 654 324.50", "ID: {m2}7654 324.50"), ("ID: 53124 12.50", "ID: {m1}3124 12.50"),
+])
+def test_a_labelled_number_with_changing_separators_leaves_the_figures_after_it(customer, line, expected):
+    shown = expected.format(m1=MASK, m2=MASK * 2, m3=MASK * 3, m4=MASK * 4, m5=MASK * 5)
+    assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [shown]
+    assert model_reader.hide_numbers(shown) == shown
+
+
 @pytest.mark.parametrize("label, line, kept", [
     ("Loan 1,200.50 balance", "Loan 1,200.50 balance 864300", True),
     ("Rate 3.5", "Rate 3.5 balance 864300", True),

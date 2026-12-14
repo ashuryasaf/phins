@@ -489,6 +489,39 @@ def _hide_grouped(text: str) -> str:
     return _replace(text, groups, hide, linked)
 
 
+# How far past a labelled number its text is read, to see what its last group is joined to (/03/2026, ,200).
+LABEL_TAIL_CHARS = 12
+
+
+def _ends_labelled(text: str, groups: List[_Group], index: int, digits: int) -> bool:
+    """Whether a labelled number of ``digits`` digits ends at ``index``: the next group belongs to another figure.
+
+    Another figure is a date, an amount with decimals or a comma, a court case number, a reading written with
+    a slash. A group that brings the number to nine digits is still part of it when a hyphen or a slash joins
+    it to something that is not a date (987 654 324-03-26, 987 654 324/03/2026). So is a group of three or
+    more digits that brings it to seven or eight, before a hyphen (12 345 678-03-26). Groups joined by dots are
+    part of it when they bring it to nine digits and are neither a date nor an amount with decimals
+    (987 654.324, not 531 246 12.50).
+    """
+    after = groups[index + 1]
+    if not after.part and not (after.join in _TIGHT_SET and _other_figure(groups, index + 1)
+                               and not _check_digits(groups, index + 1, longest=2, dotted=True)):
+        return False
+    figure = _joined_figure(text, groups, index + 1)
+    if figure is None and after.join == "." and not after.part:
+        last = index + 1
+        while groups[last].join == ".":
+            last += 1
+        dotted = groups[index + 1: last + 1]
+        whole = digits + sum(len(group.digits) for group in dotted) == MAX_ID_DIGITS
+        return not whole or dotted[-1].part or len(dotted[-1].digits) <= 2 \
+            or _is_date([group.digits for group in dotted])
+    total = digits + len(after.digits)
+    if figure is None or _is_date(figure) or not 7 <= total <= MAX_ID_DIGITS:
+        return True
+    return total < MAX_ID_DIGITS and (after.join != "-" or len(after.digits) < 3)
+
+
 def _labelled(match: "re.Match[str]") -> str:
     """After an ID label the number starts at the label; this decides where it ends.
 
@@ -498,23 +531,44 @@ def _labelled(match: "re.Match[str]") -> str:
     date or an amount with decimals is not taken. A check digit after a hyphen
     or a dot is. A run of seven or more digits is the number, with its
     hyphened parts.
+
+    When the separator changes before the number holds seven digits
+    (987-654 324, 987 654-324, 987 654.324), nothing says where it ends,
+    so every group that follows is taken, up to a date or an amount, and
+    it ends when it holds nine digits. When it changes after seven
+    (98765-43 24), groups are taken while they add up to no more than
+    nine. An amount with decimals at the label (12.50 300) is not carried
+    on.
     """
     printed = match.group("id")
-    # Two characters past the number show whether its last group belongs to a date or an amount (01/02, 1,200).
-    groups = _groups(match.string[match.start("id"): match.end("id") + 2])
+    text = match.string[match.start("id"): match.end("id") + LABEL_TAIL_CHARS]
+    groups = _groups(text)
     first = groups[0]
     last, digits = 0, len(first.digits)
     if first.join == "-" or (first.join == "." and digits < 7):
         # A run of seven or more digits takes every hyphened part; a shorter start takes up to seven more groups.
         while groups[last].join == first.join and (digits >= 7 or last < 7):
             last += 1
+        digits = sum(len(group.digits) for group in groups[: last + 1])
     elif first.join == _SPACE:
         while groups[last].join == _SPACE:
             after = groups[last + 1]
-            if after.part or (after.join in _TIGHT_SET and _other_figure(groups, last + 1)
-                              and not _check_digits(groups, last + 1, longest=2, dotted=True)):
+            if _ends_labelled(text, groups, last, digits):
                 break
             if digits >= 7 and digits + len(after.digits) > MAX_ID_DIGITS:
+                break
+            last += 1
+            digits += len(after.digits)
+    decimal = first.join == "." and last == 1 and len(groups[1].digits) <= 2 and groups[1].join == _SPACE
+    if groups[last].join is not None and groups[last].join != first.join and not decimal:
+        # The separator changed. Short of seven digits nothing says where the number ends. With seven or more it
+        # is carried on to nine at most, as spaced groups are. Nine digits are whole: what follows them is
+        # another figure (987-654 324 4500, 987-654 324-03-26).
+        whole = digits >= 7
+        while (groups[last].join == _SPACE and digits != MAX_ID_DIGITS) \
+                or (groups[last].join in _TIGHT_SET and digits < MAX_ID_DIGITS):
+            after = groups[last + 1]
+            if _ends_labelled(text, groups, last, digits) or (whole and digits + len(after.digits) > MAX_ID_DIGITS):
                 break
             last += 1
             digits += len(after.digits)
@@ -523,7 +577,7 @@ def _labelled(match: "re.Match[str]") -> str:
     taken = printed[: groups[last].end]
     if len(re.sub(r"\D", "", taken)) < 5:
         return match.group()
-    return match.group()[: match.start("id") - match.start()] + _hidden(taken) + printed[groups[last].end:]
+    return match.group()[: match.start("id") - match.start()] + _hidden(taken) + printed[len(taken):]
 
 
 def hide_numbers(text: str) -> str:
