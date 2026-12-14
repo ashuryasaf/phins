@@ -488,8 +488,9 @@ def test_a_labelled_number_with_changing_separators_leaves_the_figures_after_it(
     # Dots that read as an amount in the millions.
     ("ID 98 7.654.324", "ID {m5}4324"), ("ID: 98 7.654.324 4500", "ID: {m5}4324 4500"),
     # The figure after the nine digits is left; a check digit is hidden with them.
-    ("ID: 9876 5.43 24 12.50", "ID: {m5}4324 12.50"), ("ID: 987 65.43 24-03-26", "ID: {m5}4324-03-26"),
-    ("ID: 987 65.43 24-2", "ID: {m6}3242"),
+    ("ID: 9876 5.43 24 12.50", "ID: {m5}4324 12.50"), ("ID: 987 65.43 24-1000", "ID: {m5}4324-1000"),
+    ("ID: 98.76 54 324/03/2026", "ID: {m5}4324/03/2026"),
+    ("ID: 987 65.43 24-2", "ID: {m6}3242"), ("ID: 98 7.65 43-24-2", "ID: {m6}3242"),
 ])
 def test_nine_digits_after_an_id_label_are_hidden_however_they_are_joined(customer, line, expected):
     shown = expected.format(m5=MASK * 5, m6=MASK * 6)
@@ -500,8 +501,10 @@ def test_nine_digits_after_an_id_label_are_hidden_however_they_are_joined(custom
 @pytest.mark.parametrize("line", [
     # Fewer than nine digits.
     "ID: 12.50 300", "ID: 987 65.43 2", "ID: 3 1.200.000",
-    # A date or a court case number is among them, or follows the ninth digit.
+    # A date or a court case number is among them, or the ninth digit is inside one.
     "ID: 5 12-03-2026", "ID: 7 01.02.2026", "ID: 12 345-03-26", "ID: 98-7.12.2026", "ID: 987 65.43 24-03-2026",
+    "ID: 12.50 7 12-03-2026 2026-11-01", "ID: 0.75 2026-11-01", "ID: 12.50 45871-03-26 5.432",
+    "ID: 98.76 543 24/03/2026", "ID: 987 65.43 24-03-26",
     # One of them is part of another figure, or a dot follows the ninth digit.
     "ID: 4 15.50 1,200", "ID: 98 7.65 120/80", "ID: 12 34 56789.50",
 ])

@@ -529,8 +529,11 @@ def _ends_labelled(text: str, groups: List[_Group], index: int, digits: int) -> 
 
 
 def _dated(groups: List[_Group], last: int) -> bool:
-    """Whether a date or a court case number, written with dots or hyphens, is among the groups up to ``last``."""
-    for index in range(last - 1):
+    """Whether a date or a court case number, written with dots or hyphens, starts among the groups before ``last``.
+
+    One that starts before ``last`` and ends after it counts: ``last`` is then in the middle of it.
+    """
+    for index in range(min(last, len(groups) - 2)):
         joins = {group.join for group in groups[index: index + 2]}
         if len(joins) != 1 or not joins <= _TIGHT_SET:
             continue
@@ -546,29 +549,31 @@ def _whole_labelled(match: "re.Match[str]") -> str:
 
     ``_labelled`` leaves a number as written when it ends before five digits: a dot read as a decimal point
     ends 123 45.67 89 at 123. Nine digits from an ID label are a whole identity number however they are
-    joined (123 45.67 89, 12.34 56789, 98 7.654.324), so they are hidden as one. Not when a date or a court
-    case number is among them (5 12-03-2026), when one of them is part of another figure (1,200, 120/80,
-    5mg), or when a dot or a date follows the ninth digit (12 34 56789.50, 123 45.67 89-03-2026). A check
-    digit after a hyphen is hidden with them.
+    joined (123 45.67 89, 12.34 56789, 98 7.654.324), so they are hidden as one. A check digit after a
+    hyphen is hidden with them, and a figure a hyphen or a slash joins to their end is left (89-1000,
+    789/03/2026).
+
+    They stay as written when a date or a court case number is among them or begins at the ninth digit
+    (5 12-03-2026, 123 45.67 89-03-2026, 12.50 45871-03-26), when one of them is part of another figure
+    (1,200, 120/80, 5mg), or when a dot follows the ninth digit (12 34 56789.50).
     """
     printed = match.group("id")
     text = match.string[match.start("id"): match.end("id") + LABEL_TAIL_CHARS]
     groups = _groups(text)
     last, digits = 0, len(groups[0].digits)
-    if groups[0].part:
-        return match.group()
-    while digits < MAX_ID_DIGITS and groups[last].join is not None:
+    while digits < MAX_ID_DIGITS and groups[last].join is not None and not groups[last].part:
         last += 1
         digits += len(groups[last].digits)
-        if groups[last].part:
-            return match.group()
-    if not last or digits != MAX_ID_DIGITS or groups[last].join == "." or _dated(groups, last):
+    end = groups[last]
+    if not last or digits != MAX_ID_DIGITS or end.join == "." or _dated(groups, last + 1):
         return match.group()
-    if groups[last].join == "-":
-        if _is_date(_joined_figure(text, groups, last) or []):
+    if end.part:
+        # Only a slash after the ninth digit, joining it to something that is not a date.
+        figure = _joined_figure(text, groups, last) if text[end.end: end.end + 1] == "/" else None
+        if figure is None or _is_date(figure):
             return match.group()
-        if _check_digits(groups, last, longest=2):
-            last += 1
+    elif _check_digits(groups, last, longest=2):
+        last += 1
     taken = printed[: groups[last].end]
     return match.group()[: match.start("id") - match.start()] + _hidden(taken) + printed[len(taken):]
 
