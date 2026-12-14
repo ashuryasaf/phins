@@ -373,6 +373,8 @@ def test_a_grouped_number_joined_to_another_figure_by_a_hyphen_is_hidden(custome
     "12 345 678.50", "186 45 8370.00", "186.00 45 8370.00", "182.00 45 8370 12.5",
     "12 345 2026-11-01", "01-12-2026 12 345", "2026-11-01 12 345 2026-12-01", "45871-03-26 12 345",
     "12 345-6", "Pages 12 345-350",
+    # A single digit after a hyphen is not the check digit of a date or of an amount in the millions.
+    "visit 12 03 2026-5 tablets", "2026 11 01-7 days", "paid 1 200 000-3 instalments", "1 250 000-2 units 45 300",
 ])
 def test_a_date_or_an_amount_with_decimals_beside_whole_figures_is_left_as_written(customer, line):
     assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [line]

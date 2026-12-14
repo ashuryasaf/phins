@@ -415,6 +415,19 @@ def _own_windows(text: str, groups: List[_Group]):
             yield first, last, digits
 
 
+def _date_or_amount(groups: List[_Group], last: int) -> bool:
+    """Whether the spaced groups that end here are, taken together, a date or an amount in the millions.
+
+    12 03 2026-5 is a date and a figure after it, and 1 200 000-3 an amount and a figure: the digit after the
+    hyphen is not their check digit.
+    """
+    first = last
+    while first and groups[first - 1].join == _SPACE and not groups[first - 1].part:
+        first -= 1
+    written = [group.digits for group in groups[first:last + 1]]
+    return _is_date(written) or [len(digits) for digits in written] == [1, 3, 3]
+
+
 def _hide_grouped(text: str) -> str:
     """Hide every identity-like stretch of groups, whatever number stands beside it.
 
@@ -436,7 +449,7 @@ def _hide_grouped(text: str) -> str:
         if separator == _SPACE:
             if first and groups[first - 1].join in _TIGHT_SET and _other_figure(groups, first):
                 continue
-            if _check_digits(groups, last, longest=1):
+            if _check_digits(groups, last, longest=1) and not _date_or_amount(groups, last):
                 reads = reads or _identity_like(written + [groups[last + 1].digits], separator)
                 last += 1
             elif groups[last].join in _TIGHT_SET and _other_figure(groups, last):
