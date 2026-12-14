@@ -1473,6 +1473,30 @@ Environment variables commonly used:
   `tests/test_market_data_service.py`,
   `tests/test_trading_platform_service.py`, and
   `tests/test_trading_terminal_static_integrity.py`.
+- **Customer trade price:** a customer's own buy or sell
+  (`POST /api/savings/invest`, `/api/savings/sell`, `/api/portfolio/trade`,
+  `/buy`, `/sell`, and the manual `/api/algo/trade`) is priced from
+  `MarketDataService.trade_quote` and from nothing else. That is a quote
+  with `status: "ok"`, a positive price, and a market date; a crypto quote
+  must also be at most `MAX_TRADE_QUOTE_AGE_SECONDS` (900) old. Anything
+  else, a failed read included, is refused with 503
+  `{success: false, error, code: "no_live_price", symbol, reason}`
+  (`no_live_price`), and no cash, holding, order, or ledger row is written.
+  The tracker refuses a buy the balance cannot cover and a sale with no
+  position before a quote is read; the savings routes do the same for an
+  asset that is not offered and a sale the holding cannot cover. The trade
+  row keeps what it
+  was priced from (`quote_stamp`: `price_source`, `price_date`,
+  `price_time`, `price_read_at`). `GET /api/portfolio/price` answers 503
+  for a symbol with no live quote, and tracker positions are marked to live
+  quotes or keep their last price (`price_status: "held"`). Bots and
+  `/api/algo/rebalance` pass no quote and still read the price book. Route
+  a new customer trade through `customer_trade_quote` in
+  `web_portal/server.py`; do not price one from `MARKET_DATA`. A read that
+  finds no quote is held in the 30-second quote cache, so a retry inside
+  that window is refused as well. Tests in
+  `tests/test_market_data_service.py`, `tests/test_savings_writer_alignment.py`,
+  and `tests/test_algo_trading.py`.
 - **Regulation viewer:** username `regulator`, role `regulator`. Demo
   password `regulator123` works until `PHINS_REGULATOR_PASSWORD` is set or
   the password is changed in the regulation view. `GET /api/regulator/outline`
