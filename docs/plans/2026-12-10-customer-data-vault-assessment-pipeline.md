@@ -254,6 +254,8 @@ Read path: decrypt, hash, compare. A mismatch returns no bytes, writes one integ
 
 Open decision O2 covers very large media (object storage behind the same interface).
 
+**Status, 14 December 2026.** Built: `customer_vault_objects` and `customer_vault_object_chunks` (4 MiB chunks), the `documents` row written in the same transaction before the upload answers, the fail-closed read, the disk cache, and the restart test (D1, AE6, AE7, AE9; D2 with the database on; D7 for the database copy only, because the disk cache file is still plaintext). It differs from the text above in three places: the bytes use the shared vault key through `security/vault.py` rather than a keyring purpose of their own, no cipher key id is stored, and `PHINS_VAULT_MODE` is `off` or on (there is no `dual`, because the disk file is still written as a cache). Not built: `customer_vault_events`, the scanner on every rail (D8), and the import of files whose record was already lost. In memory mode a mismatched file is still returned with `integrity_warning` (D2).
+
 ### Layer 3 — Reading
 
 A reader turns bytes into a `DocumentReading`: pages; for each page, words with boxes and confidence, lines, blocks in reading order, tables as cells with row and column, key and value pairs where the layout gives them; for audio and video, segments with start and end times and speaker; the language of each block; the reader's id and version. The reading is stored encrypted, keyed by `sha256 + reader id + reader version + options`, the way `ParseResultCache` keys Mislaka output. A failed reading is a stored failure with its reason and is not cached as a result.
