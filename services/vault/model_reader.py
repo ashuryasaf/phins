@@ -500,8 +500,8 @@ def _ends_labelled(text: str, groups: List[_Group], index: int, digits: int) -> 
     a slash. A group that brings the number to nine digits is still part of it when a hyphen or a slash joins
     it to something that is not a date (987 654 324-03-26, 987 654 324/03/2026). So is a group of three or
     more digits that brings it to seven or eight, before a hyphen (12 345 678-03-26). Groups joined by dots are
-    part of it when they bring it to nine digits and are neither a date nor an amount with decimals
-    (987 654.324, not 531 246 12.50).
+    part of it when they do not pass nine digits and are neither a date nor an amount
+    (987 654.324, 12 345.678, not 531 246 12.50).
     """
     after = groups[index + 1]
     if not after.part and not (after.join in _TIGHT_SET and _other_figure(groups, index + 1)
@@ -513,9 +513,14 @@ def _ends_labelled(text: str, groups: List[_Group], index: int, digits: int) -> 
         while groups[last].join == ".":
             last += 1
         dotted = groups[index + 1: last + 1]
-        whole = digits + sum(len(group.digits) for group in dotted) == MAX_ID_DIGITS
-        return not whole or dotted[-1].part or len(dotted[-1].digits) <= 2 \
-            or _is_date([group.digits for group in dotted])
+        written = [group.digits for group in dotted]
+        fits = digits + sum(len(part) for part in written) <= MAX_ID_DIGITS
+        if not fits or dotted[-1].part:
+            return True
+        if groups[index].join == ".":
+            return False
+        decimal = len(dotted) == 2 and len(written[1]) <= 2
+        return decimal or _is_date(written) or [len(part) for part in written] == [1, 3, 3]
     total = digits + len(after.digits)
     if figure is None or _is_date(figure) or not 7 <= total <= MAX_ID_DIGITS:
         return True
@@ -564,11 +569,9 @@ def _labelled(match: "re.Match[str]") -> str:
         # The separator changed. Short of seven digits nothing says where the number ends. With seven or more it
         # is carried on to nine at most, as spaced groups are. Nine digits are whole: what follows them is
         # another figure (987-654 324 4500, 987-654 324-03-26).
-        whole = digits >= 7
-        while (groups[last].join == _SPACE and digits != MAX_ID_DIGITS) \
-                or (groups[last].join in _TIGHT_SET and digits < MAX_ID_DIGITS):
+        while groups[last].join is not None and digits < MAX_ID_DIGITS:
             after = groups[last + 1]
-            if _ends_labelled(text, groups, last, digits) or (whole and digits + len(after.digits) > MAX_ID_DIGITS):
+            if _ends_labelled(text, groups, last, digits) or (digits >= 7 and digits + len(after.digits) > MAX_ID_DIGITS):
                 break
             last += 1
             digits += len(after.digits)
