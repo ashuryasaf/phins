@@ -1477,13 +1477,19 @@ Environment variables commonly used:
   (`POST /api/savings/invest`, `/api/savings/sell`, `/api/portfolio/trade`,
   `/buy`, `/sell`, and the manual `/api/algo/trade`) is priced from
   `MarketDataService.trade_quote` and from nothing else. That is a quote
-  with `status: "ok"`, a positive price, and a market date; a crypto quote
-  must also be at most `MAX_TRADE_QUOTE_AGE_SECONDS` (900) old. Anything
-  else, a failed read included, is refused with 503
+  with `status: "ok"` and a positive price that the market made now: a
+  security or a currency quote dated today (UTC), a crypto quote at most
+  `MAX_TRADE_QUOTE_AGE_SECONDS` (900) old. The close of an earlier
+  session is still shown on the dashboards and does not fill a trade
+  (`earlier_session`), so a security is not traded on a weekend or before
+  its first quote of the day. Anything else, a failed read included, is
+  refused with 503
   `{success: false, error, code: "no_live_price", symbol, reason}`
-  (`no_live_price`), and no cash, holding, order, or ledger row is written.
+  (`no_live_price`; `last_price_date` when there is an older price), and no
+  cash, holding, order, or ledger row is written.
   The tracker refuses a buy the balance cannot cover and a sale with no
-  position before a quote is read; the savings routes do the same for an
+  position before a quote is read, and checks both again under the
+  customer's locks once it is read; the savings routes do the same for an
   asset that is not offered and a sale the holding cannot cover. The trade
   row keeps what it
   was priced from (`quote_stamp`: `price_source`, `price_date`,

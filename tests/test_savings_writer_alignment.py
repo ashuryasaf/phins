@@ -3140,6 +3140,46 @@ def test_a_sale_the_holding_cannot_cover_is_refused_before_a_quote_is_read(monke
         _drop_savings_account(customer_id, account)
 
 
+@pytest.mark.parametrize("quotes, status, left", [
+    (lambda symbols: {symbol: _live_quote(symbol, 1.5) for symbol in symbols}, 200, 20.0),
+    (_no_quote("held_price"), 503, 120.0),
+])
+def test_a_sale_the_holding_comes_to_cover_is_priced_from_a_quote_read_then(monkeypatch, quotes, status, left):
+    """A buy lands between the route's look at the holding and the account lock.
+
+    No quote was read for a sale the holding could not cover. The sale is not
+    refused for that: the quote is read then, and decides.
+    """
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-10"
+    account = _holding(customer_id)
+    asked = []
+    sell = portal.portfolio_service.sell_asset
+
+    def after_a_buy(account_id, symbol, quantity, **priced):
+        account.assets[0].quantity = 120.0
+        return sell(account_id, symbol, quantity, **priced)
+
+    monkeypatch.setattr(portal.portfolio_service, "sell_asset", after_a_buy)
+    monkeypatch.setattr(portal._market_data, "trade_quotes",
+                        lambda symbols: asked.append(list(symbols)) or quotes(symbols))
+    try:
+        answered, body = _post_json("/api/savings/sell", {
+            "account_id": account.account_id, "symbol": "USDC", "quantity": 100.0})
+        assert answered == status, body
+        assert asked == [["USDC"]]
+        assert account.assets[0].quantity == left
+        if status == 200:
+            assert body["price"] == 1.5 and body["price_source"] == "test-feed"
+            assert account.transactions[-1]["price_source"] == "test-feed"
+        else:
+            assert body == dict(NO_LIVE_PRICE, reason="held_price")
+            assert len(account.transactions) == 1
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
 def test_the_savings_service_refuses_a_quote_that_is_not_a_live_one_and_keeps_the_price_book_for_bots():
     from services.investment_portfolio_service import InvestmentPortfolioService
 
@@ -3247,6 +3287,67 @@ def test_a_tracker_trade_that_cannot_be_made_is_refused_before_a_quote_is_read()
     assert short == {"success": False, "error": "Insufficient investment balance"}
     assert absent == {"success": False, "error": "No position found for BTC"}
     assert asked == [] and recorded == []
+
+
+def test_a_tracker_trade_checks_its_cover_again_after_the_quote_is_read():
+    """Two trades pass the first check, and the second lands while the first is reading its quote."""
+    from services.portfolio_tracker_service import PortfolioType, TradeType
+
+    tracker, recorded = _tracker(cash=150.0)
+    landed = []
+
+    def while_reading(trade_type):
+        reads = []
+
+        def quotes(symbols):
+            reads.append(symbols)
+            if len(reads) == 1:
+                landed.append(tracker.execute_trade("CUST-T", "BTC", trade_type, 100.0, PortfolioType.INVESTMENT))
+            return {symbol: _live_quote(symbol, 50000.0) for symbol in symbols}
+        return quotes
+
+    tracker.quote_source = while_reading(TradeType.BUY)
+    second = tracker.execute_trade("CUST-T", "BTC", TradeType.BUY, 100.0, PortfolioType.INVESTMENT)
+    assert landed[0]["success"] is True
+    assert second == {"success": False, "error": "Insufficient investment balance"}
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 50.0
+    assert len(recorded) == 1
+
+    # The same for a sale: the position is sold once, not twice.
+    del landed[:]
+    tracker.quote_source = while_reading(TradeType.SELL)
+    second = tracker.execute_trade("CUST-T", "BTC", TradeType.SELL, 100.0, PortfolioType.INVESTMENT)
+    assert landed[0]["success"] is True
+    assert second == {"success": False, "error": "No position found for BTC"}
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 150.0
+    assert tracker.positions["CUST-T"] == {} and len(recorded) == 2
+
+
+def test_tracker_trades_at_the_same_moment_do_not_overdraw_the_cash():
+    import threading
+    from services.portfolio_tracker_service import PortfolioType, TradeType
+
+    reading = threading.Barrier(4, timeout=10)
+
+    def quotes(symbols):
+        try:
+            reading.wait()          # every trade has passed its first check before any is priced
+        except threading.BrokenBarrierError:
+            pass
+        return {symbol: _live_quote(symbol, 50000.0) for symbol in symbols}
+
+    tracker, recorded = _tracker(quotes, cash=250.0)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(
+        tracker.execute_trade("CUST-T", "BTC", TradeType.BUY, 100.0, PortfolioType.INVESTMENT))) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+
+    assert sorted(result["success"] for result in results) == [False, False, True, True]
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 50.0
+    assert len(recorded) == 2
 
 
 def test_the_tracker_price_and_trade_routes_answer_503_with_no_live_price(monkeypatch):
