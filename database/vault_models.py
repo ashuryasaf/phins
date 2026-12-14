@@ -9,6 +9,11 @@ the register of uploads; these tables hold what was uploaded:
 * ``customer_vault_object_chunks`` — the bytes, encrypted through
   ``security.vault`` and split so a long recording does not sit in one row.
 
+* ``customer_vault_record_seals`` — which object a ``documents`` row was
+  uploaded with. A row whose customer was changed afterwards no longer names
+  the object it was sealed under and does not open. A ``documents`` row with
+  no seal was uploaded before the store and has only its disk file.
+
 ``sha256`` is the digest of the plaintext. ``cipher_sha256`` and
 ``chunk_sha256`` are digests of what is stored. An object is written once: a
 row is never replaced with different bytes, and a mismatch on read is withheld.
@@ -54,3 +59,13 @@ class CustomerVaultObjectChunk(Base):
     seq = Column(Integer, primary_key=True)
     payload = Column(LargeBinary, nullable=False)
     chunk_sha256 = Column(String(64), nullable=False)
+
+
+class CustomerVaultRecordSeal(Base):
+    """The object an upload record was written with. Written once, with the record."""
+
+    __tablename__ = 'customer_vault_record_seals'
+
+    document_id = Column(String(120), primary_key=True)
+    object_id = Column(String(80), nullable=False, index=True)
+    created_date = Column(DateTime, default=datetime.utcnow, nullable=False)

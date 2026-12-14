@@ -2,12 +2,13 @@
 
 Process memory and local disk do not survive a restart or a redeploy with no
 volume, so with the database on an upload is three writes in one transaction:
-the bytes (``customer_vault_objects`` and their encrypted chunks) and the
-``documents`` row. The upload answers only after that transaction commits.
+the bytes (``customer_vault_objects`` and their encrypted chunks), the
+``documents`` row, and the seal that names the object the row was written
+with. The upload answers only after that transaction commits.
 
 The disk file is a cache. A read serves the disk copy when it matches the
 checksum on the row and the sealed copy otherwise, and it serves nothing when
-no copy matches. Nothing here replaces stored bytes: an object is written once,
+no copy matches or when the row names another customer than its seal. Nothing here replaces stored bytes: an object is written once,
 and a row whose bytes fail their checksum is reported, never rewritten.
 
 ``PHINS_VAULT_MODE=off`` keeps the earlier behaviour (process memory and disk).
@@ -287,6 +288,7 @@ def _drop_object(session: Any, key: str) -> None:
 def delete(document_id: str) -> bool:
     """Remove the record, and the bytes when no other record of the same customer holds them."""
     from database.models import Document
+    from database.vault_models import CustomerVaultRecordSeal
 
     with _session() as session:
         row = session.get(Document, str(document_id or ""))
@@ -297,6 +299,8 @@ def delete(document_id: str) -> bool:
         # Held before the record goes. An upload of the same file writes its record first and then waits here,
         # so either this delete sees that record and keeps the bytes, or the upload finds them gone and writes them.
         held = _held_object(session, key)
+        session.query(CustomerVaultRecordSeal).filter(
+            CustomerVaultRecordSeal.document_id == str(row.id)).delete(synchronize_session=False)
         session.delete(row)
         session.flush()
         others = session.query(Document.id).filter(Document.sha256_checksum == sha256)
@@ -353,6 +357,7 @@ def store_upload(record: Dict[str, Any], raw: bytes) -> None:
     from sqlalchemy.exc import IntegrityError
 
     from database.models import Document
+    from database.vault_models import CustomerVaultRecordSeal
 
     sha256 = str(record.get("sha256_checksum") or "")
     if not raw or hashlib.sha256(raw).hexdigest() != sha256 or int(record.get("file_size") or 0) != len(raw):
@@ -373,6 +378,8 @@ def store_upload(record: Dict[str, Any], raw: bytes) -> None:
             session.add(Document(**record))
             session.flush()
             _put_object(session, owner, sha256, raw, str(record.get("mime_type") or ""), sealed)
+            session.add(CustomerVaultRecordSeal(document_id=str(record.get("id") or ""),
+                                                object_id=object_id(owner, sha256)))
 
     try:
         write()
@@ -392,12 +399,17 @@ def has_object(customer_id: str, sha256: str) -> bool:
         return bool(row) and str(row[0]) == sha256 and str(row[1] or "") == str(customer_id or "")
 
 
-def sealed(sha256: str) -> bool:
-    """Whether these bytes are sealed for any customer. A record written before the store has none."""
-    from database.vault_models import CustomerVaultObject
+def sealed_under(document_id: str) -> Optional[str]:
+    """The object this record was uploaded with, or ``None`` for a record from before the store.
+
+    It is the record's own seal, so what another customer uploads does not change the answer.
+    """
+    from database.vault_models import CustomerVaultRecordSeal
 
     with _session() as session:
-        return session.query(CustomerVaultObject.id).filter(CustomerVaultObject.sha256 == sha256).first() is not None
+        row = session.query(CustomerVaultRecordSeal.object_id).filter(
+            CustomerVaultRecordSeal.document_id == str(document_id or "")).first()
+        return str(row[0]) if row else None
 
 
 def read_object(customer_id: str, sha256: str) -> Tuple[str, Optional[bytes]]:
@@ -455,13 +467,13 @@ def clear_for_tests() -> int:
     if not enabled():
         return 0
     from database.models import Document, DocumentProcessingJob
-    from database.vault_models import CustomerVaultObject, CustomerVaultObjectChunk
+    from database.vault_models import CustomerVaultObject, CustomerVaultObjectChunk, CustomerVaultRecordSeal
 
     removed = 0
     with _session() as session:
         # The job table is also the agent queue: only the jobs of a document go with the documents.
         removed += int(session.query(DocumentProcessingJob).filter(
             DocumentProcessingJob.document_id.isnot(None)).delete(synchronize_session=False) or 0)
-        for model in (Document, CustomerVaultObjectChunk, CustomerVaultObject):
+        for model in (Document, CustomerVaultRecordSeal, CustomerVaultObjectChunk, CustomerVaultObject):
             removed += int(session.query(model).delete(synchronize_session=False) or 0)
     return removed

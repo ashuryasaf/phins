@@ -654,7 +654,86 @@ def test_a_record_moved_to_another_customer_does_not_open(durable_documents):
     record = service.get_document(upload.document_id, include_data=True)
     assert record["customer_id"] == "CUST-D9"
     assert "data" not in record and record["integrity_warning"] is True
+    report = service.verify_integrity(upload.document_id)
+    assert report["valid"] is False and report["sealed_copy"] == "other_customer" and report["disk_copy"] == "ok"
+
+    # The customer it was moved to holding the same file does not open it: the record was sealed for another.
+    service.upload_document(file_name="mine.txt", file_data_b64=_b64("customer eight's letter"),
+                            customer_id="CUST-D9", skip_processing=True)
+    record = service.get_document(upload.document_id, include_data=True)
+    assert "data" not in record and record["integrity_warning"] is True
     assert service.verify_integrity(upload.document_id)["valid"] is False
+
+
+def _as_before_the_store(document_id: str) -> None:
+    """Leave a record as one written before the store: no sealed copy and no seal, only its disk file."""
+    _sql("DELETE FROM customer_vault_record_seals WHERE document_id = :id", id=document_id)
+    _sql("DELETE FROM customer_vault_object_chunks")
+    _sql("DELETE FROM customer_vault_objects")
+
+
+def test_an_upload_is_sealed_to_the_object_it_was_written_with(durable_documents):
+    from database.vault_models import CustomerVaultObject, CustomerVaultRecordSeal
+
+    service = _durable_service(durable_documents / "docs")
+    first = service.upload_document(file_name="a.txt", file_data_b64=_b64("one file, filed twice"),
+                                    customer_id="CUST-D20", skip_processing=True)
+    second = service.upload_document(file_name="b.txt", file_data_b64=_b64("one file, filed twice"),
+                                     customer_id="CUST-D20", skip_processing=True)
+    [stored] = _vault_rows(CustomerVaultObject)
+    assert {row.document_id: row.object_id for row in _vault_rows(CustomerVaultRecordSeal)} == {
+        first.document_id: stored.id, second.document_id: stored.id}
+    assert vault_objects.sealed_under(first.document_id) == stored.id
+    assert vault_objects.sealed_under("DOC-NOT-THERE") is None
+
+    assert service.delete_document(first.document_id, hard=True) is True
+    assert [row.document_id for row in _vault_rows(CustomerVaultRecordSeal)] == [second.document_id]
+    assert service.delete_document(second.document_id, hard=True) is True
+    assert _vault_rows(CustomerVaultRecordSeal) == [] and _vault_rows(CustomerVaultObject) == []
+
+
+def test_a_record_from_before_the_store_still_opens_after_another_customer_uploads_the_same_file(durable_documents):
+    from database.vault_models import CustomerVaultObject
+
+    service = _durable_service(durable_documents / "docs")
+    old = service.upload_document(file_name="form.txt", file_data_b64=_b64("a blank claim form"),
+                                  customer_id="CUST-D21", skip_processing=True)
+    _as_before_the_store(old.document_id)
+
+    other = service.upload_document(file_name="form.txt", file_data_b64=_b64("a blank claim form"),
+                                    customer_id="CUST-D22", skip_processing=True)
+    assert [row.customer_id for row in _vault_rows(CustomerVaultObject)] == ["CUST-D22"]
+
+    record = service.get_document(old.document_id, include_data=True)
+    assert base64.b64decode(record["data"]) == b"a blank claim form" and "integrity_warning" not in record
+    report = service.verify_integrity(old.document_id)
+    assert report["valid"] is True and report["sealed_copy"] == "none" and report["disk_copy"] == "ok"
+    # The other customer's sealed copy is not read for it: with the disk file gone, the old record has nothing.
+    os.remove(old.storage_path)
+    assert "data" not in service.get_document(old.document_id, include_data=True)
+    assert service.verify_integrity(old.document_id)["valid"] is False
+    assert base64.b64decode(service.get_document(other.document_id, include_data=True)["data"]) == b"a blank claim form"
+
+
+def test_a_record_whose_sealed_copy_is_gone_opens_from_its_disk_file_and_says_so(durable_documents):
+    service = _durable_service(durable_documents / "docs")
+    upload = service.upload_document(file_name="note.txt", file_data_b64=_b64("the only copy left"),
+                                     customer_id="CUST-D23", skip_processing=True)
+    _sql("DELETE FROM customer_vault_object_chunks")
+    _sql("DELETE FROM customer_vault_objects")
+    service.upload_document(file_name="note.txt", file_data_b64=_b64("the only copy left"),
+                            customer_id="CUST-D24", skip_processing=True)
+
+    record = service.get_document(upload.document_id, include_data=True)
+    assert base64.b64decode(record["data"]) == b"the only copy left" and "integrity_warning" not in record
+    report = service.verify_integrity(upload.document_id)
+    assert report["valid"] is True and report["sealed_copy"] == "missing" and report["disk_copy"] == "ok"
+    assert "sealed copy of the file is missing" in report["warning"]
+
+    os.remove(upload.storage_path)
+    assert "data" not in service.get_document(upload.document_id, include_data=True)
+    report = service.verify_integrity(upload.document_id)
+    assert report["valid"] is False and report["error"] == "The sealed copy of the file is missing"
 
 
 def test_a_record_from_before_the_store_still_opens_from_its_disk_file(durable_documents):
@@ -663,8 +742,7 @@ def test_a_record_from_before_the_store_still_opens_from_its_disk_file(durable_d
     service = _durable_service(durable_documents / "docs")
     upload = service.upload_document(file_name="old.txt", file_data_b64=_b64("filed last year"),
                                      customer_id="CUST-D13", skip_processing=True)
-    _sql("DELETE FROM customer_vault_object_chunks")
-    _sql("DELETE FROM customer_vault_objects")
+    _as_before_the_store(upload.document_id)
     assert _vault_rows(CustomerVaultObject) == []
 
     record = service.get_document(upload.document_id, include_data=True)

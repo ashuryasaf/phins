@@ -602,21 +602,35 @@ class DocumentProcessingService:
             disk = 'missing'
         else:
             disk = 'ok' if hashlib.sha256(cached).hexdigest() == expected_sha else 'mismatch'
-        if sealed == vault.MISSING and self._unsealed_legacy(vault, record):
-            # Uploaded before the store: the disk file is the only copy there has ever been.
-            sealed, raw = 'none', (cached if disk == 'ok' else None)
+        seal = self._seal(vault, record)
+        if seal == 'moved':
+            return {
+                'valid': False,
+                'expected_sha256': expected_sha,
+                'sealed_copy': 'other_customer',
+                'disk_copy': disk,
+                'error': 'The record names a different customer than the one the file was uploaded for',
+            }
+        if sealed == vault.MISSING:
+            # No sealed copy to read, so the disk file is the only one. A record from before the store
+            # never had another.
+            raw = cached if disk == 'ok' else None
+            if seal == 'none':
+                sealed = 'none'
         report: Dict[str, Any] = {
-            'valid': sealed == vault.OK or (sealed == 'none' and disk == 'ok'),
+            'valid': raw is not None,
             'expected_sha256': expected_sha,
             'sealed_copy': sealed,
             'disk_copy': disk,
         }
-        if sealed == 'none' and raw is None:
-            report['error'] = ('File not found on disk' if disk == 'missing'
-                               else 'The file on disk does not match its checksum')
-        elif raw is not None:
+        if raw is not None:
             report['actual_sha256'] = hashlib.sha256(raw).hexdigest()
             report['file_size'] = len(raw)
+            if sealed == vault.MISSING:
+                report['warning'] = 'The sealed copy of the file is missing; the disk file is the only copy'
+        elif sealed == 'none':
+            report['error'] = ('File not found on disk' if disk == 'missing'
+                               else 'The file on disk does not match its checksum')
         else:
             report['error'] = ('The sealed copy of the file is missing' if sealed == vault.MISSING
                                else 'The sealed copy of the file does not match its checksum')
@@ -733,9 +747,20 @@ class DocumentProcessingService:
         status, _raw = vault.read_object(self._field(record, 'customer_id') or '', self._field(record, 'sha256_checksum'))
         return status == vault.MISMATCH
 
-    def _unsealed_legacy(self, vault, record) -> bool:
-        """A record written before the durable store: no customer holds a sealed copy of its bytes."""
-        return not vault.sealed(self._field(record, 'sha256_checksum'))
+    def _seal(self, vault, record) -> str:
+        """How a record stands to the object it was uploaded with.
+
+        ``'own'``: sealed under the customer the record names. ``'moved'``:
+        sealed under another customer, so the record was changed afterwards.
+        ``'none'``: written before the durable store, with no sealed copy.
+        It is read from the record's own seal, so what another customer
+        uploads does not change it.
+        """
+        sealed_under = vault.sealed_under(self._field(record, 'id'))
+        if sealed_under is None:
+            return 'none'
+        owner = self._field(record, 'customer_id') or ''
+        return 'own' if sealed_under == vault.object_id(owner, self._field(record, 'sha256_checksum')) else 'moved'
 
     def _stored_bytes(self, record) -> Tuple[Optional[bytes], bool]:
         """The file of a record and whether it matches the checksum recorded at upload.
@@ -745,7 +770,9 @@ class DocumentProcessingService:
         only when a copy matches: the disk file when it does, else the sealed
         copy, which is then written back to disk when the file is gone. A disk
         file that does not match is left where it is. A record from before the
-        store has only its disk file, and that is served when it matches.
+        store has only its disk file, and that is served when it matches. A
+        record that names another customer than the one it was sealed for
+        serves nothing.
         """
         expected = self._field(record, 'sha256_checksum')
         cached = self._read_cache(record)
@@ -755,8 +782,9 @@ class DocumentProcessingService:
                 return None, False
             return cached, hashlib.sha256(cached).hexdigest() == expected
         owner = self._field(record, 'customer_id') or ''
-        if cached is not None and hashlib.sha256(cached).hexdigest() == expected and (
-                vault.has_object(owner, expected) or self._unsealed_legacy(vault, record)):
+        if self._seal(vault, record) == 'moved':
+            return None, False
+        if cached is not None and hashlib.sha256(cached).hexdigest() == expected:
             return cached, True
         status, raw = vault.read_object(owner, expected)
         if status != vault.OK:
