@@ -322,6 +322,19 @@ def test_the_customers_own_number_is_hidden_whatever_stands_beside_it(customer, 
         assert NATIONAL_ID[:6] not in shown and NATIONAL_ID[2:8] not in shown, masked
 
 
+@pytest.mark.parametrize("label, line, kept", [
+    ("Loan 1,200.50 balance", "Loan 1,200.50 balance 864300", True),
+    ("Rate 3.5", "Rate 3.5 balance 864300", True),
+    ("Instalment 12.50", "Instalment 12 of 50, balance 864300", False),
+    ("Limit 20,000", "Limit 20 accounts, 000 defaults, balance 864300", False),
+    ("Loan 2 balance", "Loan 1 balance 864300", False),
+])
+def test_a_figure_in_the_name_of_an_item_is_read_whole(label, line, kept):
+    # 1,200.50 is one figure. Read as 1, 200 and 50 it would pass on a line that carries those three apart.
+    reason, number, _where = model_reader.check_item({"label": label, "value": "864300", "line": 1}, {1: line})
+    assert (reason == "" and number == 1) if kept else reason == "the name of the item carries a figure that is not on the line"
+
+
 @pytest.mark.parametrize("text, expected", [
     (corpus.CREDIT_EN, "credit_report"), (corpus.LEGAL_EN, "legal_claim"),
     (corpus.PAYSLIP_HE, "payslip"), (corpus.POLICY_EN, "policy_schedule"),

@@ -246,7 +246,7 @@ def on_line(value: str, line: str) -> bool:
 
 # ── Hiding identity numbers ───────────────────────────────────────────────────
 
-_DIGITS = re.compile(r"\d+")
+_DIGIT_RUN = re.compile(r"\d+")
 _SPACE, _TIGHT = " ", ".-"
 MAX_ID_DIGITS = 9
 # After an ID label: every group of digits that follows, joined by single spaces, hyphens or dots. How much of it is
@@ -306,7 +306,7 @@ class _Group:
 
 
 def _groups(text: str) -> List[_Group]:
-    found = list(_DIGITS.finditer(text))
+    found = list(_DIGIT_RUN.finditer(text))
     groups: List[_Group] = []
     for index, match in enumerate(found):
         start, end = match.span()
