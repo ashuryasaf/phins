@@ -518,8 +518,9 @@ def _ends_labelled(text: str, groups: List[_Group], index: int, digits: int) -> 
         if not fits or dotted[-1].part:
             return True
         if groups[index].join == ".":
-            # The number is already written with dots (98-7.654.324). A date after it is still a date (98-7.12.2026).
-            return _is_date([groups[index].digits] + written)
+            # The number is already written with dots, so the dotted groups after it are part of it
+            # (98-7.654.324). That holds when they could be a date too: 98-7.12.2026 is also nine digits.
+            return False
         decimal = len(dotted) == 2 and len(written[1]) <= 2
         return decimal or _is_date(written) or [len(part) for part in written] == [1, 3, 3]
     total = digits + len(after.digits)
