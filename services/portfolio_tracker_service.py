@@ -24,6 +24,8 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 import json
 
+from services.market_data_service import no_live_price, quote_stamp
+
 
 class PositionType(str, Enum):
     """Position type for tax purposes"""
@@ -77,6 +79,12 @@ class Position:
     strategy: Optional[str] = None
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
+
+    # Where current_price comes from: 'live' is a dated live quote read now,
+    # 'held' is the price of the last trade or the last live read.
+    price_status: str = 'held'
+    price_source: Optional[str] = None
+    price_date: Optional[str] = None
     
     def __post_init__(self):
         self.calculate_pnl()
@@ -138,6 +146,12 @@ class Trade:
     bot_id: Optional[str] = None
     strategy: Optional[str] = None
     signal_id: Optional[str] = None
+
+    # The quote a buy or sell was priced from
+    price_source: Optional[str] = None
+    price_date: Optional[str] = None
+    price_time: Optional[str] = None
+    price_read_at: Optional[str] = None
     
     def to_dict(self) -> Dict:
         d = asdict(self)
@@ -193,20 +207,20 @@ class PortfolioTrackerService:
     Integrates investment and algo trading portfolios.
     """
     
-    # Simulated market prices (would connect to real APIs in production)
-    MARKET_PRICES = {
-        'BTC': {'price': 42500, 'change_24h': 2.5, 'name': 'Bitcoin'},
-        'ETH': {'price': 2280, 'change_24h': 1.8, 'name': 'Ethereum'},
-        'SPY': {'price': 478, 'change_24h': 0.3, 'name': 'S&P 500 ETF'},
-        'QQQ': {'price': 415, 'change_24h': 0.5, 'name': 'Nasdaq 100 ETF'},
-        'AAPL': {'price': 195, 'change_24h': 0.8, 'name': 'Apple Inc'},
-        'MSFT': {'price': 375, 'change_24h': 0.6, 'name': 'Microsoft'},
-        'GOOGL': {'price': 140, 'change_24h': 0.4, 'name': 'Alphabet'},
-        'BND': {'price': 72, 'change_24h': 0.1, 'name': 'Bond ETF'},
-        'GLD': {'price': 185, 'change_24h': 0.2, 'name': 'Gold ETF'},
-        'VTI': {'price': 245, 'change_24h': 0.3, 'name': 'Total Stock Market'},
-        'SOL': {'price': 108, 'change_24h': 3.2, 'name': 'Solana'},
-        'LINK': {'price': 15.5, 'change_24h': 2.1, 'name': 'Chainlink'},
+    # Display names. A price is never taken from here: it comes from quote_source.
+    ASSET_NAMES = {
+        'BTC': 'Bitcoin',
+        'ETH': 'Ethereum',
+        'SPY': 'S&P 500 ETF',
+        'QQQ': 'Nasdaq 100 ETF',
+        'AAPL': 'Apple Inc',
+        'MSFT': 'Microsoft',
+        'GOOGL': 'Alphabet',
+        'BND': 'Bond ETF',
+        'GLD': 'Gold ETF',
+        'VTI': 'Total Stock Market',
+        'SOL': 'Solana',
+        'LINK': 'Chainlink',
     }
     
     def __init__(self, 
@@ -215,8 +229,14 @@ class PortfolioTrackerService:
                  transaction_ledger: Dict = None,
                  nft_ledger: Dict = None,
                  record_transaction_func=None,
-                 generate_nft_token_func=None):
-        """Initialize with data store references"""
+                 generate_nft_token_func=None,
+                 quote_source=None):
+        """Initialize with data store references.
+
+        ``quote_source`` takes a list of symbols and returns, per symbol, the
+        dated live quote a trade is priced from (``MarketDataService.trade_quotes``).
+        Without it no trade is priced and positions keep their last price.
+        """
         # NOTE: Use 'if X is None' instead of 'X or {}' to preserve empty dict references
         self.health_wallets = health_wallets if health_wallets is not None else {}
         self.investment_accounts = investment_accounts if investment_accounts is not None else {}
@@ -224,30 +244,66 @@ class PortfolioTrackerService:
         self.nft_ledger = nft_ledger if nft_ledger is not None else {}
         self.record_transaction = record_transaction_func
         self.generate_nft_token = generate_nft_token_func
+        self.quote_source = quote_source
         
         # Portfolio data
         self.positions: Dict[str, Dict[str, Position]] = {}  # customer_id -> position_id -> Position
         self.trades: Dict[str, List[Trade]] = {}  # customer_id -> trades
         self.algo_balances: Dict[str, Dict] = {}  # customer_id -> algo trading balance
         self.cash_balances: Dict[str, float] = {}  # customer_id -> cash available for trading
-    
+
+    def live_quotes(self, symbols: List[str]) -> Dict[str, Dict]:
+        """The dated live quote for each symbol, or the reason there is none. Nothing is made up."""
+        wanted = []
+        for symbol in symbols:
+            name = str(symbol or '').strip().upper()
+            if name and name not in wanted:
+                wanted.append(name)
+        found: Dict[str, Dict] = {}
+        if wanted and self.quote_source is not None:
+            try:
+                found = self.quote_source(wanted) or {}
+            except Exception:
+                found = {}
+        quotes = {}
+        for name in wanted:
+            quote = found.get(name) if isinstance(found, dict) else None
+            if not isinstance(quote, dict):
+                quote = {'ok': False, 'symbol': name, 'reason': 'no_quote'}
+            quotes[name] = quote
+        return quotes
+
     def get_market_price(self, symbol: str) -> Dict:
-        """Get current market price for a symbol"""
-        base = self.MARKET_PRICES.get(symbol.upper(), {'price': 100, 'change_24h': 0, 'name': symbol})
-        
-        # Add some randomness for real-time feel
-        volatility = 0.001
-        if symbol.upper() in ['BTC', 'ETH', 'SOL', 'LINK']:
-            volatility = 0.003
-        
-        price_change = base['price'] * random.uniform(-volatility, volatility)
-        return {
-            'symbol': symbol.upper(),
-            'name': base['name'],
-            'price': base['price'] + price_change,
-            'change_24h': base['change_24h'] + random.uniform(-0.5, 0.5),
-            'timestamp': datetime.now().isoformat()
+        """The dated live quote for a symbol. ``price`` is ``None`` when there is none."""
+        name = str(symbol or '').strip().upper()
+        quote = self.live_quotes([name]).get(name) or {'ok': False, 'symbol': name, 'reason': 'no_quote'}
+        market = {
+            'symbol': name,
+            'name': self.ASSET_NAMES.get(name, name),
+            'price': quote.get('price') if quote.get('ok') else None,
+            'status': 'live' if quote.get('ok') else 'unavailable',
+            'timestamp': datetime.now().isoformat(),
         }
+        if quote.get('ok'):
+            market.update(quote_stamp(quote))
+        else:
+            market['reason'] = quote.get('reason') or 'no_quote'
+        return market
+
+    def _mark(self, positions: List[Position]) -> None:
+        """Mark positions to their live quotes. A position with no live quote keeps the price it has."""
+        quotes = self.live_quotes([pos.symbol for pos in positions])
+        for pos in positions:
+            quote = quotes.get(str(pos.symbol or '').strip().upper()) or {}
+            if quote.get('ok'):
+                pos.current_price = quote['price']
+                pos.price_status = 'live'
+                pos.price_source = quote.get('source')
+                pos.price_date = quote.get('date')
+                pos.last_update = datetime.now().isoformat()
+            else:
+                pos.price_status = 'held'
+            pos.calculate_pnl()
     
     def get_cash_balance(self, customer_id: str) -> float:
         """Get cash balance available for trading"""
@@ -414,12 +470,14 @@ class PortfolioTrackerService:
     def execute_trade(self, customer_id: str, symbol: str, trade_type: TradeType, 
                       amount: float, portfolio_type: PortfolioType = PortfolioType.ALGO_TRADING,
                       bot_id: str = None, strategy: str = None) -> Dict:
-        """Execute a buy or sell trade with P&L tracking"""
-        
-        market = self.get_market_price(symbol)
-        price = market['price']
-        quantity = amount / price
-        
+        """Execute a buy or sell trade with P&L tracking.
+
+        The trade is priced from a dated live quote. With none it is refused
+        and nothing is written.
+        """
+        if trade_type not in (TradeType.BUY, TradeType.SELL):
+            return {'success': False, 'error': 'Invalid trade type'}
+
         # Initialize customer data if needed
         if customer_id not in self.positions:
             self.positions[customer_id] = {}
@@ -427,22 +485,34 @@ class PortfolioTrackerService:
             self.trades[customer_id] = []
         if customer_id not in self.algo_balances:
             self.algo_balances[customer_id] = {'available': 0, 'in_positions': 0, 'total_pnl': 0}
-        
+
+        position_id = f"POS-{customer_id}-{symbol}-{portfolio_type.value}"
+
+        # What can be refused without a price is refused before one is read.
         if trade_type == TradeType.BUY:
-            # Check balance
             if portfolio_type == PortfolioType.ALGO_TRADING:
                 if self.algo_balances[customer_id]['available'] < amount:
                     return {'success': False, 'error': 'Insufficient algo trading balance'}
+            elif self.investment_accounts.get(customer_id, {}).get('balance', 0) < amount:
+                return {'success': False, 'error': 'Insufficient investment balance'}
+        elif position_id not in self.positions.get(customer_id, {}):
+            return {'success': False, 'error': f'No position found for {symbol}'}
+
+        quote = self.live_quotes([symbol]).get(str(symbol or '').strip().upper()) or {}
+        if not quote.get('ok'):
+            return no_live_price(quote, symbol)
+        price = quote['price']
+        quantity = amount / price
+        market_name = self.ASSET_NAMES.get(str(symbol or '').upper(), symbol)
+        
+        if trade_type == TradeType.BUY:
+            if portfolio_type == PortfolioType.ALGO_TRADING:
                 self.algo_balances[customer_id]['available'] -= amount
                 self.algo_balances[customer_id]['in_positions'] += amount
             else:
-                inv_acc = self.investment_accounts.get(customer_id, {})
-                if inv_acc.get('balance', 0) < amount:
-                    return {'success': False, 'error': 'Insufficient investment balance'}
                 self.investment_accounts[customer_id]['balance'] -= amount
             
             # Create or update position
-            position_id = f"POS-{customer_id}-{symbol}-{portfolio_type.value}"
             if position_id in self.positions[customer_id]:
                 # Average into existing position
                 pos = self.positions[customer_id][position_id]
@@ -459,7 +529,7 @@ class PortfolioTrackerService:
                     position_id=position_id,
                     customer_id=customer_id,
                     symbol=symbol,
-                    name=market['name'],
+                    name=market_name,
                     quantity=quantity,
                     avg_cost=price,
                     current_price=price,
@@ -474,12 +544,7 @@ class PortfolioTrackerService:
             realized_pnl = 0
             margin_pct = 0
             
-        elif trade_type == TradeType.SELL:
-            # Find position
-            position_id = f"POS-{customer_id}-{symbol}-{portfolio_type.value}"
-            if position_id not in self.positions.get(customer_id, {}):
-                return {'success': False, 'error': f'No position found for {symbol}'}
-            
+        else:
             pos = self.positions[customer_id][position_id]
             if pos.quantity < quantity:
                 return {'success': False, 'error': f'Insufficient quantity. Have {pos.quantity}, need {quantity}'}
@@ -509,9 +574,11 @@ class PortfolioTrackerService:
             # Remove position if fully sold
             if pos.quantity <= 0:
                 del self.positions[customer_id][position_id]
-        
-        else:
-            return {'success': False, 'error': 'Invalid trade type'}
+
+        pos.price_status = 'live'
+        pos.price_source = quote.get('source')
+        pos.price_date = quote.get('date')
+        stamp = quote_stamp(quote)
         
         # Record trade
         trade = Trade(
@@ -527,7 +594,8 @@ class PortfolioTrackerService:
             realized_pnl=realized_pnl if trade_type == TradeType.SELL else 0,
             margin_pct=margin_pct if trade_type == TradeType.SELL else 0,
             bot_id=bot_id,
-            strategy=strategy
+            strategy=strategy,
+            **stamp,
         )
         
         # Record on ledger
@@ -546,7 +614,8 @@ class PortfolioTrackerService:
                     'margin_pct': margin_pct,
                     'portfolio_type': portfolio_type.value,
                     'bot_id': bot_id,
-                    'strategy': strategy
+                    'strategy': strategy,
+                    **stamp,
                 }
             )
             trade.nft_token_id = tx.get('nft_token_id')
@@ -557,6 +626,8 @@ class PortfolioTrackerService:
         return {
             'success': True,
             'trade': trade.to_dict(),
+            'price': price,
+            **stamp,
             'realized_pnl': realized_pnl,
             'margin_pct': margin_pct,
             'position': self.positions[customer_id].get(position_id).to_dict() if position_id in self.positions.get(customer_id, {}) else None,
@@ -568,27 +639,18 @@ class PortfolioTrackerService:
         position_id = f"POS-{customer_id}-{symbol}-{portfolio_type.value}"
         pos = self.positions.get(customer_id, {}).get(position_id)
         if pos:
-            # Update current price
-            market = self.get_market_price(symbol)
-            pos.current_price = market['price']
-            pos.calculate_pnl()
+            self._mark([pos])
             return pos.to_dict()
         return None
     
     def get_all_positions(self, customer_id: str, portfolio_type: PortfolioType = None) -> List[Dict]:
         """Get all positions for a customer"""
-        positions = []
-        for pos_id, pos in self.positions.get(customer_id, {}).items():
-            if portfolio_type and pos.portfolio_type != portfolio_type:
-                continue
-            
-            # Update current price
-            market = self.get_market_price(pos.symbol)
-            pos.current_price = market['price']
-            pos.calculate_pnl()
-            positions.append(pos.to_dict())
-        
-        return positions
+        held = [
+            pos for pos in self.positions.get(customer_id, {}).values()
+            if not portfolio_type or pos.portfolio_type == portfolio_type
+        ]
+        self._mark(held)
+        return [pos.to_dict() for pos in held]
     
     def get_portfolio_summary(self, customer_id: str, 
                                portfolio_type: PortfolioType = PortfolioType.COMBINED) -> PortfolioSummary:
@@ -766,7 +828,8 @@ def get_portfolio_tracker(**kwargs) -> PortfolioTrackerService:
 
 
 def init_portfolio_tracker(health_wallets, investment_accounts, transaction_ledger,
-                           nft_ledger, record_transaction_func, generate_nft_token_func):
+                           nft_ledger, record_transaction_func, generate_nft_token_func,
+                           quote_source=None):
     """Initialize portfolio tracker with dependencies"""
     global _portfolio_tracker
     _portfolio_tracker = PortfolioTrackerService(
@@ -775,6 +838,7 @@ def init_portfolio_tracker(health_wallets, investment_accounts, transaction_ledg
         transaction_ledger=transaction_ledger,
         nft_ledger=nft_ledger,
         record_transaction_func=record_transaction_func,
-        generate_nft_token_func=generate_nft_token_func
+        generate_nft_token_func=generate_nft_token_func,
+        quote_source=quote_source,
     )
     return _portfolio_tracker

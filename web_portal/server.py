@@ -188,6 +188,42 @@ def build_live_market_payload(live_quotes: Optional[Dict[str, Any]]) -> Dict[str
     return data
 
 
+from services.market_data_service import no_live_price, quote_stamp
+
+
+def customer_trade_quotes(symbols: List[Any]) -> Dict[str, Dict[str, Any]]:
+    """The dated live quote each customer buy or sell is priced from; ``ok`` is false where there is none.
+
+    The rule is ``MarketDataService.trade_quotes``. A failed read is no quote,
+    never a price from the built-in tables.
+    """
+    wanted = []
+    for symbol in symbols or []:
+        name = str(symbol or '').strip().upper()
+        if name and name not in wanted:
+            wanted.append(name)
+    market_data = globals().get('_market_data')
+    found: Any = {}
+    reason = 'market_data_unavailable'
+    if market_data is not None and wanted:
+        reason = 'no_quote'
+        try:
+            found = market_data.trade_quotes(wanted)
+        except Exception:
+            found, reason = {}, 'quote_read_failed'
+    quotes = {}
+    for name in wanted:
+        quote = found.get(name) if isinstance(found, dict) else None
+        quotes[name] = quote if isinstance(quote, dict) else {'ok': False, 'symbol': name, 'reason': reason}
+    return quotes
+
+
+def customer_trade_quote(symbol: Any) -> Dict[str, Any]:
+    """``customer_trade_quotes`` for one symbol."""
+    name = str(symbol or '').strip().upper()
+    return customer_trade_quotes([name]).get(name) or {'ok': False, 'symbol': name, 'reason': 'no_symbol'}
+
+
 def filter_overview_assets_to_live(assets: Optional[List[Dict[str, Any]]],
                                    live_prices: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Drop overview rows that were not refreshed from a live quote book."""
@@ -16136,7 +16172,8 @@ def _init_portfolio_tracker():
             transaction_ledger=TRANSACTION_LEDGER,
             nft_ledger=NFT_LEDGER,
             record_transaction_func=record_transaction,
-            generate_nft_token_func=generate_nft_token
+            generate_nft_token_func=generate_nft_token,
+            quote_source=customer_trade_quotes,
         )
         portfolio_tracker_enabled = True
         print("✓ Portfolio Tracker service enabled (real-time P&L monitoring)")
@@ -41685,6 +41722,15 @@ For claims or questions, please contact:
                 return
             
             price = portfolio_tracker_service.get_market_price(symbol)
+            if price.get('price') is None:
+                self._set_json_headers(503)
+                self.wfile.write(json.dumps({
+                    'error': f"No live price is available for {price.get('symbol')}",
+                    'symbol': price.get('symbol'),
+                    'status': 'unavailable',
+                    'reason': price.get('reason'),
+                }).encode('utf-8'))
+                return
             self._set_json_headers()
             self.wfile.write(json.dumps(price, default=str).encode('utf-8'))
             return
@@ -65231,6 +65277,17 @@ For claims or questions, please contact:
                 )
                 account = portfolio_service.accounts.get(account_id) if portfolio_service else None
                 customer_id = getattr(account, 'customer_id', None) if account is not None else None
+
+                # A customer's own buy is priced from a dated live quote and
+                # from nothing else. It is read before any row is locked or
+                # any cash is reserved, so a refusal leaves no trace.
+                quote = {'ok': False, 'symbol': symbol, 'reason': 'not_read'}
+                if account is not None and symbol in portfolio_service.MARKET_DATA:
+                    quote = customer_trade_quote(symbol)
+                    if not quote.get('ok'):
+                        self._set_json_headers(503)
+                        self.wfile.write(json.dumps(no_live_price(quote, symbol)).encode('utf-8'))
+                        return
                 sibling_accounts = []
                 if customer_id:
                     try:
@@ -65318,6 +65375,7 @@ For claims or questions, please contact:
                             try:
                                 result = portfolio_service.invest(
                                     account_id, symbol, amount, spend_cash=not funded_from_stores,
+                                    quote=quote,
                                 )
                             except Exception:
                                 _return_invest_reserve()
@@ -65375,11 +65433,15 @@ For claims or questions, please contact:
                 if result.get('success') and audit:
                     try:
                         audit.log('system', 'invest', 'savings_account', account_id, 
-                                 {'symbol': symbol, 'amount': amount, 'price': result.get('price')})
+                                 {'symbol': symbol, 'amount': amount, 'price': result.get('price'),
+                                  'price_source': result.get('price_source'),
+                                  'price_date': result.get('price_date')})
                     except Exception:
                         pass
                 
-                self._set_json_headers(200 if result.get('success') else 400)
+                self._set_json_headers(
+                    200 if result.get('success') else 503 if result.get('code') == 'no_live_price' else 400
+                )
                 self.wfile.write(json.dumps(result).encode('utf-8'))
             except Exception as e:
                 self._set_json_headers(400)
@@ -65408,18 +65470,39 @@ For claims or questions, please contact:
                 if not self._enforce_customer_write(self._savings_account_owner(account_id), 'savings account', allow_staff=False):
                     return
                 
+                # A customer's own sale is priced from a dated live quote and
+                # from nothing else. It is read only for a sale the holding
+                # can cover, and before the account is locked.
+                quote = {'ok': False, 'symbol': symbol, 'reason': 'not_read'}
+                selling_account = portfolio_service.accounts.get(account_id) if portfolio_service else None
+                selling_asset = next(
+                    (item for item in getattr(selling_account, 'assets', None) or [] if item.symbol == symbol),
+                    None,
+                )
+                if selling_asset is not None and quantity <= selling_asset.quantity:
+                    quote = customer_trade_quote(symbol)
+                    if not quote.get('ok'):
+                        self._set_json_headers(503)
+                        self.wfile.write(json.dumps(no_live_price(quote, symbol)).encode('utf-8'))
+                        return
+
                 from services.savings_pipeline_service import named_row_lock
                 with named_row_lock(f"savings:{account_id}"):
-                    result = portfolio_service.sell_asset(account_id, symbol, quantity)
+                    result = portfolio_service.sell_asset(account_id, symbol, quantity, quote=quote)
                 
                 if result.get('success') and audit:
                     try:
                         audit.log('system', 'sell', 'savings_account', account_id, 
-                                 {'symbol': symbol, 'quantity': quantity, 'proceeds': result.get('proceeds')})
+                                 {'symbol': symbol, 'quantity': quantity, 'proceeds': result.get('proceeds'),
+                                  'price': result.get('price'),
+                                  'price_source': result.get('price_source'),
+                                  'price_date': result.get('price_date')})
                     except Exception:
                         pass
                 
-                self._set_json_headers(200 if result.get('success') else 400)
+                self._set_json_headers(
+                    200 if result.get('success') else 503 if result.get('code') == 'no_live_price' else 400
+                )
                 self.wfile.write(json.dumps(result).encode('utf-8'))
             except Exception as e:
                 self._set_json_headers(400)
@@ -65803,6 +65886,14 @@ For claims or questions, please contact:
                     self.wfile.write(json.dumps({'error': 'account_id, symbol, and side are required'}).encode('utf-8'))
                     return
                 
+                # A manual trade is priced from a dated live quote and from
+                # nothing else. With none, no order is made.
+                quote = customer_trade_quote(symbol)
+                if not quote.get('ok'):
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps(no_live_price(quote, symbol)).encode('utf-8'))
+                    return
+
                 from services.algo_trading_service import OrderType
                 order = algo_trading_service.create_order(
                     account_id=account_id,
@@ -65812,11 +65903,13 @@ For claims or questions, please contact:
                     order_type=OrderType.MARKET,
                     stop_loss_pct=float(data.get('stop_loss_pct', 5)),
                     take_profit_pct=float(data.get('take_profit_pct', 10)),
-                    signal_id=data.get('signal_id')
+                    signal_id=data.get('signal_id'),
+                    quote=quote,
                 )
                 
                 from dataclasses import asdict
                 order_dict = asdict(order)
+                order_dict.update(quote_stamp(quote))
                 
                 # Integrate with profit engine for P&L tracking
                 profit_data = {}
@@ -67182,7 +67275,7 @@ For claims or questions, please contact:
                         margin = result.get('margin_pct', 0)
                         result['message'] += f" with {'+' if pnl >= 0 else ''}{margin:.2f}% margin (${pnl:,.2f} P&L)"
                 else:
-                    self._set_json_headers(400)
+                    self._set_json_headers(503 if result.get('code') == 'no_live_price' else 400)
                 
                 self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
             except Exception as e:
@@ -67236,12 +67329,11 @@ For claims or questions, please contact:
                     self._set_json_headers()
                     save_ledger_data()
                     
-                    # Get current market info
-                    market = portfolio_tracker_service.get_market_price(symbol)
-                    result['current_price'] = market['price']
-                    result['message'] = f"Bought ${amount:,.2f} of {symbol} @ ${market['price']:,.2f}"
+                    # The price the trade was made at, from its dated live quote.
+                    result['current_price'] = result['price']
+                    result['message'] = f"Bought ${amount:,.2f} of {symbol} @ ${result['price']:,.2f}"
                 else:
-                    self._set_json_headers(400)
+                    self._set_json_headers(503 if result.get('code') == 'no_live_price' else 400)
                 
                 self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
             except Exception as e:
@@ -67297,10 +67389,10 @@ For claims or questions, please contact:
                         'realized_pnl': pnl,
                         'margin_pct': margin,
                         'is_profit': pnl >= 0,
-                        'holding_type': result.get('position', {}).get('position_type', 'short')
+                        'holding_type': (result.get('position') or {}).get('position_type', 'short')
                     }
                 else:
-                    self._set_json_headers(400)
+                    self._set_json_headers(503 if result.get('code') == 'no_live_price' else 400)
                 
                 self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
             except Exception as e:
