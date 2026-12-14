@@ -37,7 +37,7 @@ from services.vault import medical_extract, medical_vocab
 from services.vault.reading import DocumentReading, Line
 
 READER_ID = "vault-model-reader"
-READER_VERSION = "3"
+READER_VERSION = "4"
 AGENT_ID = "vault_model_reader"
 PROMPT_TYPE = "vault_model_reader"
 
