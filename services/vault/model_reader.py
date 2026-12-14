@@ -518,13 +518,59 @@ def _ends_labelled(text: str, groups: List[_Group], index: int, digits: int) -> 
         if not fits or dotted[-1].part:
             return True
         if groups[index].join == ".":
-            return False
+            # The number is already written with dots (98-7.654.324). A date after it is still a date (98-7.12.2026).
+            return _is_date([groups[index].digits] + written)
         decimal = len(dotted) == 2 and len(written[1]) <= 2
         return decimal or _is_date(written) or [len(part) for part in written] == [1, 3, 3]
     total = digits + len(after.digits)
     if figure is None or _is_date(figure) or not 7 <= total <= MAX_ID_DIGITS:
         return True
     return total < MAX_ID_DIGITS and (after.join != "-" or len(after.digits) < 3)
+
+
+def _dated(groups: List[_Group], last: int) -> bool:
+    """Whether a date or a court case number, written with dots or hyphens, is among the groups up to ``last``."""
+    for index in range(last - 1):
+        joins = {group.join for group in groups[index: index + 2]}
+        if len(joins) != 1 or not joins <= _TIGHT_SET:
+            continue
+        written = [group.digits for group in groups[index: index + 3]]
+        if _is_date(written) or ("-" in joins and len(written[1]) == 2 and len(written[2]) == 2
+                                 and 1 <= int(written[1]) <= 12):
+            return True
+    return False
+
+
+def _whole_labelled(match: "re.Match[str]") -> str:
+    """A labelled number that is still shown in full, when the groups from the label hold exactly nine digits.
+
+    ``_labelled`` leaves a number as written when it ends before five digits: a dot read as a decimal point
+    ends 123 45.67 89 at 123. Nine digits from an ID label are a whole identity number however they are
+    joined (123 45.67 89, 12.34 56789, 98 7.654.324), so they are hidden as one. Not when a date or a court
+    case number is among them (5 12-03-2026), when one of them is part of another figure (1,200, 120/80,
+    5mg), or when a dot or a date follows the ninth digit (12 34 56789.50, 123 45.67 89-03-2026). A check
+    digit after a hyphen is hidden with them.
+    """
+    printed = match.group("id")
+    text = match.string[match.start("id"): match.end("id") + LABEL_TAIL_CHARS]
+    groups = _groups(text)
+    last, digits = 0, len(groups[0].digits)
+    if groups[0].part:
+        return match.group()
+    while digits < MAX_ID_DIGITS and groups[last].join is not None:
+        last += 1
+        digits += len(groups[last].digits)
+        if groups[last].part:
+            return match.group()
+    if not last or digits != MAX_ID_DIGITS or groups[last].join == "." or _dated(groups, last):
+        return match.group()
+    if groups[last].join == "-":
+        if _is_date(_joined_figure(text, groups, last) or []):
+            return match.group()
+        if _check_digits(groups, last, longest=2):
+            last += 1
+    taken = printed[: groups[last].end]
+    return match.group()[: match.start("id") - match.start()] + _hidden(taken) + printed[len(taken):]
 
 
 def _labelled(match: "re.Match[str]") -> str:
@@ -544,6 +590,9 @@ def _labelled(match: "re.Match[str]") -> str:
     (98765-43 24), groups are taken while they add up to no more than
     nine. An amount with decimals at the label (12.50 300) is not carried
     on.
+
+    A number that ends with fewer than five digits is left as written
+    here. ``_whole_labelled`` looks at it again.
     """
     printed = match.group("id")
     text = match.string[match.start("id"): match.end("id") + LABEL_TAIL_CHARS]
@@ -585,7 +634,9 @@ def _labelled(match: "re.Match[str]") -> str:
 
 def hide_numbers(text: str) -> str:
     """Identity-like numbers in a text keep their last four digits: a labelled number, a grouped one, a long run."""
-    return medical_extract.redact(_hide_grouped(_LABELLED_ID.sub(_labelled, text)))
+    hidden = medical_extract.redact(_hide_grouped(_LABELLED_ID.sub(_labelled, text)))
+    # Last, so it only sees a labelled number that nothing above hid any part of.
+    return _LABELLED_ID.sub(_whole_labelled, hidden)
 
 
 def _hide_own(text: str, customer: Dict[str, Any]) -> str:
