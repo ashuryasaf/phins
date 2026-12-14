@@ -142,12 +142,32 @@ def _investor_pdf_generator():
     return mod
 
 
+# The founder's sign-off closes the page. It is the one place a digit appears:
+# the two phone numbers.
+ONE_PAGER_SIGN_OFF = {ONE_PAGER_STEM: "Kind regards,", f"{ONE_PAGER_STEM}.he": "בברכה,"}
+ONE_PAGER_CONTACT_LINKS = [
+    ("www.phins.ai", "https://www.phins.ai"),
+    ("asaf@phins.ai", "mailto:asaf@phins.ai"),
+    ("+972-505712162", "https://wa.me/972505712162"),
+    ("+972-3-5558214", "tel:+97235558214"),
+]
+_MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+
+
+def _one_pager_parts(stem: str):
+    """The page above the sign-off, and the sign-off."""
+    opening = ONE_PAGER_SIGN_OFF[stem]
+    body, found, rest = _one_pager_md(stem).rpartition("\n" + opening)
+    assert found, stem
+    return body, opening + rest
+
+
 def _one_pager_texts(mod, stem: str):
-    """Every text a reader of this edition sees: body, title, letterhead lines."""
+    """Every text a reader of this edition sees above the sign-off: body, title, letterhead lines."""
     md_name = f"investor-docs/{stem}.md"
     meta = mod.DESIGNED_BRIEFS[md_name]
     title = next(t for src, _pdf, t in mod.DOCUMENTS if src == md_name)
-    return [_one_pager_md(stem), title, meta["eyebrow"], meta["subtitle"], meta["footer"]]
+    return [_one_pager_parts(stem)[0], title, meta["eyebrow"], meta["subtitle"], meta["footer"]]
 
 
 def test_one_pager_states_no_figure_and_no_term():
@@ -307,8 +327,8 @@ def test_hebrew_one_pager_reads_right_to_left_without_a_second_wrap():
     seen = []
     real = mod._rtl_paragraph
 
-    def spy(text, style, max_width):
-        para = real(text, style, max_width)
+    def spy(text, style, max_width, links=()):
+        para = real(text, style, max_width, links=links)
         lines = mod._rtl_break_lines(text, style.fontName, style.fontSize, max(1.0, max_width))
         seen.append((para, len(lines), style, max_width, text))
         return para
@@ -327,6 +347,63 @@ def test_hebrew_one_pager_reads_right_to_left_without_a_second_wrap():
         para.wrap(inner, 100000)
         assert len(para.blPara.lines) == expected_lines, text
     assert top_level >= 9
+
+
+def test_one_pager_closes_with_the_founders_linked_contact_details():
+    from pypdf import PdfReader
+
+    docs = STATIC / "investor-docs"
+    assert _one_pager_parts(ONE_PAGER_STEM)[1] == (
+        "Kind regards, **Asaf Ashury, Adv.**, Founder\n\n"
+        "Web: [www.phins.ai](https://www.phins.ai) | Email: [asaf@phins.ai](mailto:asaf@phins.ai) | "
+        "Mobile: [+972-505712162](https://wa.me/972505712162) | Office: [+972-3-5558214](tel:+97235558214)\n"
+    )
+    hebrew = _one_pager_parts(f"{ONE_PAGER_STEM}.he")[1]
+    assert hebrew.startswith("בברכה, **עו״ד אסף אשורי**, מייסד\n\nאתר: [www.phins.ai]")
+    # A left-to-right mark keeps the plus sign in front of each number.
+    assert hebrew.count("\u200e[+972-") == 2
+    for stem in ONE_PAGER_EDITIONS:
+        sign_off = _one_pager_parts(stem)[1]
+        assert sign_off.endswith("\n") and len(sign_off.splitlines()) == 3, stem
+        assert _MD_LINK.findall(sign_off) == ONE_PAGER_CONTACT_LINKS, stem
+        # Outside the two phone numbers and their links, the sign-off has no digit either.
+        assert not any(ch.isdigit() for ch in _MD_LINK.sub("", sign_off)), stem
+        page = (docs / f"{stem}.html").read_text(encoding="utf-8")
+        for label, url in ONE_PAGER_CONTACT_LINKS:
+            new_tab = ' target="_blank" rel="noopener"' if url.startswith("https://") else ""
+            assert f'<a href="{url}"{new_tab}>{label}</a>' in page, (stem, url)
+        # The downloaded PDF carries the same four links, each on its label.
+        pdf_page = PdfReader(str(docs / f"{stem}.pdf")).pages[0]
+        targets = sorted(note.get_object()["/A"]["/URI"] for note in pdf_page["/Annots"])
+        assert targets == sorted(url for _label, url in ONE_PAGER_CONTACT_LINKS), stem
+        printed = pdf_page.extract_text().replace("\u200e", "")
+        for label, _url in ONE_PAGER_CONTACT_LINKS:
+            assert label in printed, (stem, label)
+
+
+def test_contact_links_are_clickable_and_other_links_keep_their_form():
+    pytest.importorskip("bidi")
+    mod = _investor_pdf_generator()
+    blue = mod.LINK_COLOR
+    assert mod._inline("Web: [www.phins.ai](https://www.phins.ai)") == (
+        f'Web: <a href="https://www.phins.ai" color="{blue}">www.phins.ai</a>')
+    assert mod._inline("[mail](mailto:a@b.co) [call](tel:+100)") == (
+        f'<a href="mailto:a@b.co" color="{blue}">mail</a> <a href="tel:+100" color="{blue}">call</a>')
+    # A link to a page of the site, or to anything that is not a contact, is printed as before.
+    assert mod._inline("[the plan](/business-plan.html)") == "the plan (/business-plan.html)"
+    assert mod._inline("[x](javascript:alert)") == "x (javascript:alert)"
+    assert mod._rtl_plain("נייד: [+972-1](tel:+9721) [x](/y.html)") == "נייד: +972-1 x (/y.html)"
+    assert mod._inline_html("[site](https://a.co) [m](mailto:a@b.co) [p](/x.html)") == (
+        '<a href="https://a.co" target="_blank" rel="noopener">site</a> '
+        '<a href="mailto:a@b.co">m</a> <a href="/x.html">p</a>')
+    # In a reordered line each label is linked once, and never inside an address already written.
+    lines = mod._rtl_link_lines(
+        ["a.co | a.co", "x &amp; y"], [("a.co", "https://a.co"), ("x & y", "mailto:x@a.co"), ("gone", "tel:+1")])
+    assert lines == [
+        f'<a href="https://a.co" color="{blue}">a.co</a> | a.co',
+        f'<a href="mailto:x@a.co" color="{blue}">x &amp; y</a>',
+    ]
+    assert mod._rtl_link_lines(["plain"], []) == ["plain"]
 
 
 def test_one_pager_is_listed_for_investors_and_sent_from_the_share_list():
