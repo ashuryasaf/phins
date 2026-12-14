@@ -1479,8 +1479,14 @@ class AlgoTradingService:
         if not self.portfolio_service:
             raise ValueError("Portfolio service not initialized")
         
-        market_data = self.portfolio_service.MARKET_DATA.get(symbol, {})
-        price = market_data.get("price", 0)
+        # ``quote`` is the dated live quote a customer's manual trade is priced
+        # from. A bot order has none and reads the price book.
+        quote = kwargs.get('quote')
+        if quote is not None:
+            price = float(quote.get("price") or 0) if quote.get("ok") else 0
+        else:
+            market_data = self.portfolio_service.MARKET_DATA.get(symbol, {})
+            price = market_data.get("price", 0)
         quantity = amount / price if price > 0 else 0
         
         stop_loss = None
@@ -1516,12 +1522,12 @@ class AlgoTradingService:
         
         # Auto-execute market orders
         if order_type == OrderType.MARKET:
-            self.execute_order(order.order_id)
+            self.execute_order(order.order_id, quote=quote)
         
         return order
     
-    def execute_order(self, order_id: str) -> Dict:
-        """Execute a trade order"""
+    def execute_order(self, order_id: str, quote: Optional[Dict] = None) -> Dict:
+        """Execute a trade order. ``quote`` prices a customer's manual trade; see ``create_order``."""
         order = self.orders.get(order_id)
         if not order:
             return {"success": False, "error": "Order not found"}
@@ -1533,17 +1539,20 @@ class AlgoTradingService:
             return {"success": False, "error": "Portfolio service not available"}
         
         try:
+            priced = {} if quote is None else {"quote": quote}
             if order.side == "buy":
                 result = self.portfolio_service.invest(
                     order.account_id,
                     order.symbol,
-                    order.quantity * order.price
+                    order.quantity * order.price,
+                    **priced,
                 )
             else:
                 result = self.portfolio_service.sell_asset(
                     order.account_id,
                     order.symbol,
-                    order.quantity
+                    order.quantity,
+                    **priced,
                 )
             
             if result.get("success"):

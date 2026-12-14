@@ -29,6 +29,8 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 import json
 
+from services.market_data_service import no_live_price, quote_stamp
+
 # Asset class definitions
 class AssetClass(str, Enum):
     EQUITY = "equity"
@@ -317,13 +319,32 @@ class InvestmentPortfolioService:
         
         return {"success": True, "transaction": transaction, "new_balance": account.balance}
     
-    def invest(self, account_id: str, symbol: str, amount: float, *, spend_cash: bool = True) -> Dict:
+    def _quoted_price(self, symbol: str, quote: Optional[Dict]) -> Optional[float]:
+        """The price of a dated live quote, written to the price book; ``None`` when the quote is not one."""
+        if not isinstance(quote, dict) or not quote.get("ok"):
+            return None
+        try:
+            price = float(quote.get("price"))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(price) or price <= 0:
+            return None
+        if symbol in self.MARKET_DATA:
+            self.MARKET_DATA[symbol]["price"] = price
+        return price
+
+    def invest(self, account_id: str, symbol: str, amount: float, *, spend_cash: bool = True,
+               quote: Optional[Dict] = None) -> Dict:
         """Invest funds into a specific asset.
 
         ``spend_cash`` is false when the caller already reserved the cash on
         the investment row and the health wallet. The caller then removes
         the investment-row portion from this cash figure. Wallet cash that
         was never on the portfolio is not removed here.
+
+        ``quote`` is the dated live quote a customer's own buy is priced from
+        (``MarketDataService.trade_quote``). A quote that is not one refuses
+        the buy. With no quote the price book is used, as the bots do.
         """
         account = self.accounts.get(account_id)
         if not account:
@@ -336,7 +357,14 @@ class InvestmentPortfolioService:
         if not market:
             return {"success": False, "error": f"Unknown asset: {symbol}"}
         
-        price = market["price"]
+        stamp: Dict = {}
+        if quote is not None:
+            price = self._quoted_price(symbol, quote)
+            if price is None:
+                return no_live_price(quote, symbol)
+            stamp = quote_stamp(quote)
+        else:
+            price = market["price"]
         quantity = amount / price
         
         # Check if we already have this asset
@@ -369,7 +397,8 @@ class InvestmentPortfolioService:
             "price": price,
             "amount": amount,
             "timestamp": datetime.now().isoformat(),
-            "balance_after": account.balance
+            "balance_after": account.balance,
+            **stamp,
         }
         account.transactions.append(transaction)
         account.updated_at = datetime.now().isoformat()
@@ -380,11 +409,17 @@ class InvestmentPortfolioService:
             "asset": symbol,
             "quantity": quantity,
             "price": price,
-            "cash_balance": account.balance
+            "cash_balance": account.balance,
+            **stamp,
         }
     
-    def sell_asset(self, account_id: str, symbol: str, quantity: float) -> Dict:
-        """Sell asset from portfolio"""
+    def sell_asset(self, account_id: str, symbol: str, quantity: float, *,
+                   quote: Optional[Dict] = None) -> Dict:
+        """Sell asset from portfolio.
+
+        ``quote`` is the dated live quote a customer's own sale is priced from.
+        A quote that is not one refuses the sale.
+        """
         account = self.accounts.get(account_id)
         if not account:
             return {"success": False, "error": "Account not found"}
@@ -396,8 +431,15 @@ class InvestmentPortfolioService:
         if quantity > asset.quantity:
             return {"success": False, "error": "Insufficient quantity"}
         
-        market = self.MARKET_DATA.get(symbol, {})
-        price = market.get("price", asset.current_price)
+        stamp: Dict = {}
+        if quote is not None:
+            price = self._quoted_price(symbol, quote)
+            if price is None:
+                return no_live_price(quote, symbol)
+            stamp = quote_stamp(quote)
+        else:
+            market = self.MARKET_DATA.get(symbol, {})
+            price = market.get("price", asset.current_price)
         proceeds = quantity * price
         
         # Calculate realized gain
@@ -418,7 +460,8 @@ class InvestmentPortfolioService:
             "proceeds": proceeds,
             "realized_gain": realized_gain,
             "timestamp": datetime.now().isoformat(),
-            "balance_after": account.balance
+            "balance_after": account.balance,
+            **stamp,
         }
         account.transactions.append(transaction)
         account.updated_at = datetime.now().isoformat()
@@ -428,7 +471,9 @@ class InvestmentPortfolioService:
             "transaction": transaction,
             "proceeds": proceeds,
             "realized_gain": realized_gain,
-            "cash_balance": account.balance
+            "price": price,
+            "cash_balance": account.balance,
+            **stamp,
         }
     
     def get_portfolio_summary(self, account_id: str) -> Dict:

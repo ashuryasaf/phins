@@ -371,20 +371,58 @@ class TestAlgoTradingAPI(unittest.TestCase):
         self.assertTrue(cycle_result['body']['success'])
         print(f"✓ Bot cycle run: {len(cycle_result['body']['results'])} actions")
     
+    @staticmethod
+    def _quoted(reason=None):
+        """Stand in for the market data read of a customer's manual trade."""
+        from unittest import mock
+        import web_portal.server as portal
+
+        def quotes(symbols):
+            if reason:
+                return {symbol: {'ok': False, 'symbol': symbol, 'reason': reason} for symbol in symbols}
+            return {symbol: {'ok': True, 'symbol': symbol, 'price': 600.0, 'date': '2026-12-11',
+                             'time': '21:00:00', 'as_of': '2026-12-14T09:00:00+00:00',
+                             'source': 'test-feed', 'asset_class': 'etf'} for symbol in symbols}
+
+        return mock.patch.object(portal._market_data, 'trade_quotes', quotes)
+
     def test_quick_trade(self):
-        """Test POST /api/algo/trade"""
-        result = self._request('POST', '/api/algo/trade', {
-            'account_id': 'TRADE-TEST',
-            'symbol': 'SPY',
-            'side': 'buy',
-            'amount': 100
-        })
-        
+        """Test POST /api/algo/trade: the order is priced from the dated live quote and says so."""
+        with self._quoted():
+            result = self._request('POST', '/api/algo/trade', {
+                'account_id': 'TRADE-TEST',
+                'symbol': 'SPY',
+                'side': 'buy',
+                'amount': 100
+            })
+
         self.assertEqual(result['status'], 200)
         self.assertTrue(result['body']['success'])
         self.assertIn('order', result['body'])
+        order = result['body']['order']
+        self.assertEqual(order['price'], 600.0)
+        self.assertAlmostEqual(order['quantity'], 100 / 600.0)
+        self.assertEqual((order['price_source'], order['price_date']), ('test-feed', '2026-12-11'))
+        from services.algo_trading_service import get_algo_trading_service
+        self.assertIn(order['order_id'], get_algo_trading_service().orders)
         print(f"✓ POST /api/algo/trade: Order {result['body']['order']['order_id']}")
-    
+
+    def test_quick_trade_is_refused_with_no_live_price(self):
+        """With no dated live quote no order is made, whatever the price book holds."""
+        from services.algo_trading_service import get_algo_trading_service
+
+        orders = get_algo_trading_service().orders
+        before = len(orders)
+        for reason in ('no_quote', 'earlier_session', 'held_price', 'undated', 'too_old'):
+            with self._quoted(reason):
+                result = self._request('POST', '/api/algo/trade', {
+                    'account_id': 'TRADE-TEST', 'symbol': 'SPY', 'side': 'buy', 'amount': 100})
+            self.assertEqual(result['status'], 503)
+            self.assertEqual(result['body'], {
+                'success': False, 'code': 'no_live_price', 'symbol': 'SPY', 'reason': reason,
+                'error': 'No live price is available for SPY. The trade was not made.'})
+        self.assertEqual(len(orders), before)
+
     def test_generate_signal(self):
         """Test GET /api/algo/generate-signal"""
         result = self._request('GET', '/api/algo/generate-signal?symbol=BTC&strategy=momentum')

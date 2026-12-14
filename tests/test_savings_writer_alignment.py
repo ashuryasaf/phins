@@ -13,6 +13,8 @@ from services.portfolio_tracker_service import PortfolioTrackerService
 from services.process_pipeline_orchestrator import ProcessPipelineOrchestrator
 import threading
 
+import pytest
+
 from services.savings_pipeline_service import (
     AllocationStrategy,
     SavingsPipelineService,
@@ -24,6 +26,43 @@ from services.savings_pipeline_service import (
     settle_investment_to_algo,
 )
 from services.unified_balance_service import UnifiedBalanceService
+
+
+def _live_quote(symbol, price, **more):
+    """A dated live quote, as ``MarketDataService.trade_quotes`` answers one."""
+    quote = {"ok": True, "symbol": symbol, "price": price, "date": "2026-12-14", "time": "14:30:00",
+             "quoted_at": "2026-12-14T14:30:00+00:00", "as_of": "2026-12-14T14:30:05+00:00",
+             "source": "test-feed", "asset_class": "crypto"}
+    quote.update(more)
+    return quote
+
+
+def _no_quote(reason):
+    return lambda symbols: {symbol: {"ok": False, "symbol": symbol, "reason": reason} for symbol in symbols}
+
+
+@pytest.fixture(autouse=True)
+def _the_live_quote_is_the_price_on_the_book(monkeypatch):
+    """A customer's buy or sell is priced from a dated live quote and refused without one.
+
+    Most tests here are about the cash, so the quote they get is the price
+    already on the book and no market data provider is read. A test about the
+    price sets its own quotes. The book is put back afterwards, because a
+    trade writes the price it was made at.
+    """
+    import web_portal.server as portal
+
+    book = portal.portfolio_service.MARKET_DATA
+    before = {symbol: row.get("price") for symbol, row in book.items()}
+
+    def quotes(symbols):
+        return {symbol: _live_quote(symbol, book[symbol]["price"]) if symbol in book
+                else {"ok": False, "symbol": symbol, "reason": "no_quote"} for symbol in symbols}
+
+    monkeypatch.setattr(portal._market_data, "trade_quotes", quotes)
+    yield
+    for symbol, price in before.items():
+        book[symbol]["price"] = price
 
 
 def test_kernel_savings_excludes_expense_and_profit():
@@ -1870,7 +1909,7 @@ def test_unflagged_invest_blocks_an_algo_transfer_of_the_reserved_cash():
     original = portal.portfolio_service.invest
     seen = {}
 
-    def _spy(account_id, symbol, amount, spend_cash=True):
+    def _spy(account_id, symbol, amount, spend_cash=True, **priced):
         def _transfer():
             seen["transfer"] = _post_json("/api/balance/transfer-to-algo", {
                 "customer_id": customer_id,
@@ -1884,7 +1923,7 @@ def test_unflagged_invest_blocks_an_algo_transfer_of_the_reserved_cash():
         seen["blocked"] = worker.is_alive()
         seen["row_during"] = portal.INVESTMENT_ACCOUNTS[customer_id]["balance"]
         seen["worker"] = worker
-        return original(account_id, symbol, amount, spend_cash=spend_cash)
+        return original(account_id, symbol, amount, spend_cash=spend_cash, **priced)
 
     portal.portfolio_service.invest = _spy
     try:
@@ -2914,3 +2953,450 @@ def test_refused_credit_puts_the_withdrawal_back():
     assert investment_books(account)["position"] == 140.0
     assert account["algo_trading_profits"] == 7.0
     assert account["deposits"][0]["id"] == "DEP-1"
+
+
+# ── A buy or a sell is priced from a dated live quote, or it is not made ──────────────────────────────
+
+NO_LIVE_PRICE = {"success": False, "code": "no_live_price", "symbol": "USDC",
+                 "error": "No live price is available for USDC. The trade was not made."}
+
+
+def _funded_savings_account(customer_id, wallet=100.0, investment=60.0):
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    portal.HEALTH_WALLETS[customer_id] = {"balance": wallet, "transactions": []}
+    portal.INVESTMENT_ACCOUNTS[customer_id] = {"balance": investment, "balance_is_unallocated_cash": True}
+    return portal.portfolio_service.create_savings_account(customer_id, "POL-" + customer_id, 0.0)
+
+
+def _drop_savings_account(customer_id, account):
+    import web_portal.server as portal
+
+    portal.portfolio_service.accounts.pop(account.account_id, None)
+    portal.HEALTH_WALLETS.pop(customer_id, None)
+    portal.INVESTMENT_ACCOUNTS.pop(customer_id, None)
+
+
+@pytest.mark.parametrize("reason", ["no_quote", "earlier_session", "held_price", "undated", "too_old"])
+def test_invest_is_refused_with_no_live_price_and_moves_nothing(monkeypatch, reason):
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-1"
+    account = _funded_savings_account(customer_id)
+    booked = []
+    monkeypatch.setattr(portal._market_data, "trade_quotes", _no_quote(reason))
+    monkeypatch.setattr(portal.portfolio_service, "invest", lambda *args, **kwargs: booked.append(args) or {})
+    book_price = portal.portfolio_service.MARKET_DATA["USDC"]["price"]
+    try:
+        status, body = _post_json("/api/savings/invest", {
+            "account_id": account.account_id, "symbol": "USDC", "amount": 100.0})
+        assert status == 503, body
+        assert body == dict(NO_LIVE_PRICE, reason=reason)
+        assert booked == []
+        assert portal.HEALTH_WALLETS[customer_id] == {"balance": 100.0, "transactions": []}
+        assert portal.INVESTMENT_ACCOUNTS[customer_id]["balance"] == 60.0
+        assert account.assets == [] and account.transactions == [] and account.balance == 0.0
+        assert portal.portfolio_service.MARKET_DATA["USDC"]["price"] == book_price
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
+def test_a_quote_read_that_fails_refuses_the_buy(monkeypatch):
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-2"
+    account = _funded_savings_account(customer_id)
+
+    def _fails(symbols):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(portal._market_data, "trade_quotes", _fails)
+    try:
+        status, body = _post_json("/api/savings/invest", {
+            "account_id": account.account_id, "symbol": "USDC", "amount": 100.0})
+        assert status == 503, body
+        assert body == dict(NO_LIVE_PRICE, reason="quote_read_failed")
+        assert portal.HEALTH_WALLETS[customer_id]["balance"] == 100.0 and account.assets == []
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
+def test_invest_is_priced_from_the_live_quote_and_keeps_what_it_was_priced_from(monkeypatch):
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-3"
+    account = _funded_savings_account(customer_id)
+    asked = []
+
+    def quotes(symbols):
+        asked.append(list(symbols))
+        return {symbol: _live_quote(symbol, 1.25) for symbol in symbols}
+
+    monkeypatch.setattr(portal._market_data, "trade_quotes", quotes)
+    assert portal.portfolio_service.MARKET_DATA["USDC"]["price"] != 1.25
+    try:
+        status, body = _post_json("/api/savings/invest", {
+            "account_id": account.account_id, "symbol": "usdc", "amount": 100.0})
+        assert status == 200, body
+        assert asked == [["USDC"]]
+        stamp = {"price_source": "test-feed", "price_date": "2026-12-14", "price_time": "14:30:00",
+                 "price_read_at": "2026-12-14T14:30:05+00:00"}
+        assert body["price"] == 1.25 and body["quantity"] == 80.0
+        assert {key: body[key] for key in stamp} == stamp
+        [asset] = account.assets
+        assert (asset.symbol, asset.quantity, asset.avg_cost, asset.current_price) == ("USDC", 80.0, 1.25, 1.25)
+        [transaction] = account.transactions
+        assert transaction["price"] == 1.25 and {key: transaction[key] for key in stamp} == stamp
+        # The holding is valued at the price it was bought at.
+        assert portal.portfolio_service.MARKET_DATA["USDC"]["price"] == 1.25
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
+def test_a_buy_of_an_asset_that_is_not_offered_is_refused_before_a_quote_is_read(monkeypatch):
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-4"
+    account = _funded_savings_account(customer_id)
+    asked = []
+    monkeypatch.setattr(portal._market_data, "trade_quotes", lambda symbols: asked.append(symbols) or {})
+    try:
+        status, body = _post_json("/api/savings/invest", {
+            "account_id": account.account_id, "symbol": "ZZZZ", "amount": 100.0})
+        assert status == 400, body
+        assert body.get("code") != "no_live_price" and asked == []
+        assert portal.HEALTH_WALLETS[customer_id]["balance"] == 100.0 and account.assets == []
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
+def _holding(customer_id, quantity=80.0, price=1.0):
+    """A savings account that holds USDC, bought on the price book as a bot buys."""
+    import web_portal.server as portal
+
+    account = _funded_savings_account(customer_id, wallet=0.0, investment=0.0)
+    account.balance = quantity * price
+    portal.portfolio_service.MARKET_DATA["USDC"]["price"] = price
+    assert portal.portfolio_service.invest(account.account_id, "USDC", quantity * price)["success"] is True
+    assert account.balance == 0.0 and account.assets[0].quantity == quantity
+    return account
+
+
+@pytest.mark.parametrize("reason", ["no_quote", "held_price"])
+def test_sell_is_refused_with_no_live_price_and_the_holding_stays(monkeypatch, reason):
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-5"
+    account = _holding(customer_id)
+    sold = []
+    monkeypatch.setattr(portal._market_data, "trade_quotes", _no_quote(reason))
+    monkeypatch.setattr(portal.portfolio_service, "sell_asset", lambda *args, **kwargs: sold.append(args) or {})
+    try:
+        status, body = _post_json("/api/savings/sell", {
+            "account_id": account.account_id, "symbol": "USDC", "quantity": 30.0})
+        assert status == 503, body
+        assert body == dict(NO_LIVE_PRICE, reason=reason)
+        assert sold == []
+        assert account.assets[0].quantity == 80.0 and account.balance == 0.0 and len(account.transactions) == 1
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
+def test_sell_is_priced_from_the_live_quote_and_keeps_what_it_was_priced_from(monkeypatch):
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-6"
+    account = _holding(customer_id)
+    monkeypatch.setattr(portal._market_data, "trade_quotes",
+                        lambda symbols: {symbol: _live_quote(symbol, 1.5) for symbol in symbols})
+    try:
+        status, body = _post_json("/api/savings/sell", {
+            "account_id": account.account_id, "symbol": "USDC", "quantity": 30.0})
+        assert status == 200, body
+        assert body["price"] == 1.5 and body["proceeds"] == 45.0
+        assert (body["price_source"], body["price_date"]) == ("test-feed", "2026-12-14")
+        assert account.assets[0].quantity == 50.0
+        sale = account.transactions[-1]
+        assert sale["price"] == 1.5 and sale["price_source"] == "test-feed" and sale["price_date"] == "2026-12-14"
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
+@pytest.mark.parametrize("payload", [{"symbol": "USDC", "quantity": 80.5}, {"symbol": "BTC", "quantity": 1.0}])
+def test_a_sale_the_holding_cannot_cover_is_refused_before_a_quote_is_read(monkeypatch, payload):
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-7"
+    account = _holding(customer_id)
+    asked = []
+    monkeypatch.setattr(portal._market_data, "trade_quotes", lambda symbols: asked.append(symbols) or {})
+    try:
+        status, body = _post_json("/api/savings/sell", dict(payload, account_id=account.account_id))
+        assert status == 400, body
+        assert body.get("code") != "no_live_price" and asked == []
+        assert account.assets[0].quantity == 80.0 and len(account.transactions) == 1
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
+@pytest.mark.parametrize("quotes, status, left", [
+    (lambda symbols: {symbol: _live_quote(symbol, 1.5) for symbol in symbols}, 200, 20.0),
+    (_no_quote("held_price"), 503, 120.0),
+])
+def test_a_sale_the_holding_comes_to_cover_is_priced_from_a_quote_read_then(monkeypatch, quotes, status, left):
+    """A buy lands between the route's look at the holding and the account lock.
+
+    No quote was read for a sale the holding could not cover. The sale is not
+    refused for that: the quote is read then, and decides.
+    """
+    import web_portal.server as portal
+
+    customer_id = "CUST-QUOTE-10"
+    account = _holding(customer_id)
+    asked = []
+    sell = portal.portfolio_service.sell_asset
+
+    def after_a_buy(account_id, symbol, quantity, **priced):
+        account.assets[0].quantity = 120.0
+        return sell(account_id, symbol, quantity, **priced)
+
+    monkeypatch.setattr(portal.portfolio_service, "sell_asset", after_a_buy)
+    monkeypatch.setattr(portal._market_data, "trade_quotes",
+                        lambda symbols: asked.append(list(symbols)) or quotes(symbols))
+    try:
+        answered, body = _post_json("/api/savings/sell", {
+            "account_id": account.account_id, "symbol": "USDC", "quantity": 100.0})
+        assert answered == status, body
+        assert asked == [["USDC"]]
+        assert account.assets[0].quantity == left
+        if status == 200:
+            assert body["price"] == 1.5 and body["price_source"] == "test-feed"
+            assert account.transactions[-1]["price_source"] == "test-feed"
+        else:
+            assert body == dict(NO_LIVE_PRICE, reason="held_price")
+            assert len(account.transactions) == 1
+    finally:
+        _drop_savings_account(customer_id, account)
+
+
+def test_the_savings_service_refuses_a_quote_that_is_not_a_live_one_and_keeps_the_price_book_for_bots():
+    from services.investment_portfolio_service import InvestmentPortfolioService
+
+    service = InvestmentPortfolioService()
+    book = dict(service.MARKET_DATA["USDC"])
+    try:
+        account = service.create_savings_account("CUST-QUOTE-8", "POL-QUOTE-8", 0.0)
+        account.balance = 300.0
+        for quote in ({"ok": False, "symbol": "USDC", "reason": "too_old"}, {"ok": True, "price": 0},
+                      {"ok": True, "price": "n/a"}, {"ok": True, "price": float("nan")}, {}):
+            refused = service.invest(account.account_id, "USDC", 100.0, quote=quote)
+            assert refused["success"] is False and refused["code"] == "no_live_price"
+        assert account.balance == 300.0 and account.assets == [] and account.transactions == []
+        assert service.MARKET_DATA["USDC"]["price"] == book["price"]
+        # A bot order carries no quote and is priced from the book, as before.
+        bought = service.invest(account.account_id, "USDC", 100.0)
+        assert bought["success"] is True and bought["price"] == book["price"] and "price_source" not in bought
+        refused = service.sell_asset(account.account_id, "USDC", 10.0, quote={"ok": False, "reason": "undated"})
+        assert refused["code"] == "no_live_price" and refused["reason"] == "undated"
+        assert account.assets[0].quantity == 100.0 / book["price"]
+    finally:
+        service.MARKET_DATA["USDC"].update(book)
+
+
+def _tracker(quotes=None, cash=500.0):
+    from services.portfolio_tracker_service import PortfolioTrackerService
+
+    recorded = []
+
+    def record_transaction(**row):
+        recorded.append(row)
+        return {"id": f"TX-{len(recorded)}", "nft_token_id": f"NFT-{len(recorded)}"}
+
+    tracker = PortfolioTrackerService(investment_accounts={"CUST-T": {"balance": cash}},
+                                      record_transaction_func=record_transaction, quote_source=quotes)
+    return tracker, recorded
+
+
+def _raises(symbols):
+    raise RuntimeError("provider down")
+
+
+@pytest.mark.parametrize("quotes, reason", [
+    (None, "no_quote"), (_no_quote("held_price"), "held_price"), (lambda symbols: {}, "no_quote"),
+    (lambda symbols: None, "no_quote"), (_raises, "no_quote"),
+])
+def test_tracker_trade_is_refused_with_no_live_quote_and_writes_nothing(quotes, reason):
+    from services.portfolio_tracker_service import PortfolioType, TradeType
+
+    tracker, recorded = _tracker(quotes)
+    result = tracker.execute_trade("CUST-T", "BTC", TradeType.BUY, 100.0, PortfolioType.INVESTMENT)
+    assert result == {"success": False, "code": "no_live_price", "symbol": "BTC", "reason": reason,
+                      "error": "No live price is available for BTC. The trade was not made."}
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 500.0
+    assert tracker.positions["CUST-T"] == {} and tracker.trades["CUST-T"] == [] and recorded == []
+    market = tracker.get_market_price("btc")
+    assert (market["symbol"], market["price"], market["status"], market["reason"]) == (
+        "BTC", None, "unavailable", reason)
+
+
+def test_tracker_trade_is_priced_from_the_quote_and_the_ledger_row_says_which():
+    from services.portfolio_tracker_service import PortfolioType, TradeType
+
+    prices = {"BTC": 50000.0}
+    tracker, recorded = _tracker(lambda symbols: {
+        symbol: _live_quote(symbol, prices[symbol]) if symbol in prices
+        else {"ok": False, "symbol": symbol, "reason": "no_quote"} for symbol in symbols})
+    stamp = {"price_source": "test-feed", "price_date": "2026-12-14", "price_time": "14:30:00",
+             "price_read_at": "2026-12-14T14:30:05+00:00"}
+
+    bought = tracker.execute_trade("CUST-T", "BTC", TradeType.BUY, 100.0, PortfolioType.INVESTMENT)
+    assert bought["success"] is True and bought["price"] == 50000.0
+    assert {key: bought[key] for key in stamp} == stamp
+    assert {key: bought["trade"][key] for key in stamp} == stamp and bought["trade"]["quantity"] == 0.002
+    assert {key: recorded[0]["metadata"][key] for key in stamp} == stamp and recorded[0]["metadata"]["price"] == 50000.0
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 400.0
+
+    # A position is marked to its live quote, and keeps its last price when there is none.
+    prices["BTC"] = 55000.0
+    [position] = tracker.get_all_positions("CUST-T", PortfolioType.INVESTMENT)
+    assert (position["current_price"], position["price_status"], position["price_date"]) == (
+        55000.0, "live", "2026-12-14")
+    del prices["BTC"]
+    [position] = tracker.get_all_positions("CUST-T", PortfolioType.INVESTMENT)
+    assert (position["current_price"], position["price_status"]) == (55000.0, "held")
+
+    # With no live quote the sale is refused and the position stays; a held price is not sold at.
+    refused = tracker.execute_trade("CUST-T", "BTC", TradeType.SELL, 50.0, PortfolioType.INVESTMENT)
+    assert refused["code"] == "no_live_price" and len(tracker.trades["CUST-T"]) == 1
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 400.0
+
+    prices["BTC"] = 60000.0
+    sold = tracker.execute_trade("CUST-T", "BTC", TradeType.SELL, 60.0, PortfolioType.INVESTMENT)
+    assert sold["success"] is True and sold["price"] == 60000.0 and round(sold["realized_pnl"], 6) == 10.0
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 460.0
+
+
+def test_a_tracker_trade_that_cannot_be_made_is_refused_before_a_quote_is_read():
+    from services.portfolio_tracker_service import PortfolioType, TradeType
+
+    asked = []
+    tracker, recorded = _tracker(lambda symbols: asked.append(symbols) or {})
+    short = tracker.execute_trade("CUST-T", "BTC", TradeType.BUY, 900.0, PortfolioType.INVESTMENT)
+    absent = tracker.execute_trade("CUST-T", "BTC", TradeType.SELL, 10.0, PortfolioType.INVESTMENT)
+    assert short == {"success": False, "error": "Insufficient investment balance"}
+    assert absent == {"success": False, "error": "No position found for BTC"}
+    assert asked == [] and recorded == []
+
+
+def test_a_tracker_trade_checks_its_cover_again_after_the_quote_is_read():
+    """Two trades pass the first check, and the second lands while the first is reading its quote."""
+    from services.portfolio_tracker_service import PortfolioType, TradeType
+
+    tracker, recorded = _tracker(cash=150.0)
+    landed = []
+
+    def while_reading(trade_type):
+        reads = []
+
+        def quotes(symbols):
+            reads.append(symbols)
+            if len(reads) == 1:
+                landed.append(tracker.execute_trade("CUST-T", "BTC", trade_type, 100.0, PortfolioType.INVESTMENT))
+            return {symbol: _live_quote(symbol, 50000.0) for symbol in symbols}
+        return quotes
+
+    tracker.quote_source = while_reading(TradeType.BUY)
+    second = tracker.execute_trade("CUST-T", "BTC", TradeType.BUY, 100.0, PortfolioType.INVESTMENT)
+    assert landed[0]["success"] is True
+    assert second == {"success": False, "error": "Insufficient investment balance"}
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 50.0
+    assert len(recorded) == 1
+
+    # The same for a sale: the position is sold once, not twice.
+    del landed[:]
+    tracker.quote_source = while_reading(TradeType.SELL)
+    second = tracker.execute_trade("CUST-T", "BTC", TradeType.SELL, 100.0, PortfolioType.INVESTMENT)
+    assert landed[0]["success"] is True
+    assert second == {"success": False, "error": "No position found for BTC"}
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 150.0
+    assert tracker.positions["CUST-T"] == {} and len(recorded) == 2
+
+
+def test_tracker_trades_at_the_same_moment_do_not_overdraw_the_cash():
+    import threading
+    from services.portfolio_tracker_service import PortfolioType, TradeType
+
+    reading = threading.Barrier(4, timeout=10)
+
+    def quotes(symbols):
+        try:
+            reading.wait()          # every trade has passed its first check before any is priced
+        except threading.BrokenBarrierError:
+            pass
+        return {symbol: _live_quote(symbol, 50000.0) for symbol in symbols}
+
+    tracker, recorded = _tracker(quotes, cash=250.0)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(
+        tracker.execute_trade("CUST-T", "BTC", TradeType.BUY, 100.0, PortfolioType.INVESTMENT))) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+
+    assert sorted(result["success"] for result in results) == [False, False, True, True]
+    assert tracker.investment_accounts["CUST-T"]["balance"] == 50.0
+    assert len(recorded) == 2
+
+
+def test_the_tracker_price_and_trade_routes_answer_503_with_no_live_price(monkeypatch):
+    import os
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+    import json
+
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    customer_id = "CUST-QUOTE-9"
+    balances = (portal.unified_balance_service.algo_trading_balances if portal.unified_balance_enabled
+                else portal.portfolio_tracker_service.algo_balances)
+    balances[customer_id] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+
+    def price_of(symbol):
+        try:
+            with urlopen(os.environ["TEST_BASE_URL"] + "/api/portfolio/price?symbol=" + symbol) as response:
+                return response.status, json.loads(response.read().decode())
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode())
+
+    try:
+        monkeypatch.setattr(portal._market_data, "trade_quotes", _no_quote("earlier_session"))
+        status, body = price_of("ZZZZ")
+        assert status == 503 and body == {"error": "No live price is available for ZZZZ", "symbol": "ZZZZ",
+                                          "status": "unavailable", "reason": "earlier_session"}
+        for path, payload in (
+            ("/api/portfolio/trade", {"type": "buy", "amount": 100.0}),
+            ("/api/portfolio/buy", {"amount": 100.0}),
+        ):
+            status, body = _post_json(path, dict(payload, customer_id=customer_id, symbol="BTC"))
+            assert status == 503, body
+            assert body["code"] == "no_live_price" and body["reason"] == "earlier_session"
+        assert balances[customer_id] == {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+        assert portal.portfolio_tracker_service.trades.get(customer_id, []) == []
+
+        monkeypatch.setattr(portal._market_data, "trade_quotes",
+                            lambda symbols: {symbol: _live_quote(symbol, 50000.0) for symbol in symbols})
+        status, body = price_of("btc")
+        assert status == 200 and body["price"] == 50000.0 and body["status"] == "live"
+        assert (body["price_source"], body["price_date"]) == ("test-feed", "2026-12-14")
+        status, body = _post_json("/api/portfolio/trade", {
+            "customer_id": customer_id, "symbol": "BTC", "type": "buy", "amount": 100.0})
+        assert status == 200, body
+        assert body["price"] == 50000.0 and body["price_source"] == "test-feed"
+        assert balances[customer_id]["available"] == 400.0
+    finally:
+        balances.pop(customer_id, None)
+        portal.portfolio_tracker_service.positions.pop(customer_id, None)
+        portal.portfolio_tracker_service.trades.pop(customer_id, None)
