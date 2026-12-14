@@ -459,3 +459,325 @@ class TestDocumentProcessingServiceAPI:
         assert "metadata_extraction" in type_values
         assert "table_extraction" in type_values
         assert "identity_verification" in type_values
+
+
+# ── Uploads kept in the database (services.vault.objects) ────────────────────
+
+from services.document_processing_service import DocumentStorageError  # noqa: E402
+from services.vault import objects as vault_objects  # noqa: E402
+
+
+@pytest.fixture
+def durable_documents(monkeypatch, tmp_path):
+    """A database of its own, with the durable document store on."""
+    from database import init_database, reset_connection
+    from security import keyring
+
+    monkeypatch.setenv("USE_DATABASE", "true")
+    monkeypatch.setenv("USE_SQLITE", "true")
+    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "vault-documents.sqlite"))
+    monkeypatch.setenv("PHINS_TEST_MODE", "true")
+    monkeypatch.delenv(vault_objects.MODE_ENV, raising=False)
+    monkeypatch.setattr(vault_objects, "enabled", lambda: True)
+    monkeypatch.setattr(vault_objects, "CHUNK_BYTES", 1024)
+    reset_connection()
+    keyring.reset_cache()
+    init_database(drop_existing=True)
+    yield tmp_path
+    reset_connection()
+    keyring.reset_cache()
+
+
+def _durable_service(root) -> DocumentProcessingService:
+    return DocumentProcessingService(storage_root=str(root), durable=True)
+
+
+def _vault_rows(model):
+    from database import get_db_session
+
+    session = get_db_session()
+    try:
+        return session.query(model).all()
+    finally:
+        session.close()
+
+
+def _sql(statement: str, **params) -> None:
+    from sqlalchemy import text
+
+    from database import get_db_session
+
+    session = get_db_session()
+    try:
+        session.execute(text(statement), params)
+        session.commit()
+    finally:
+        session.close()
+
+
+LONG_FILE = bytes(range(256)) * 20  # five chunks of 1,024 bytes
+
+
+def test_an_upload_is_listed_and_opens_after_the_process_and_its_disk_are_gone(durable_documents):
+    first = _durable_service(durable_documents / "first")
+    note = first.upload_document(file_name="note.txt", file_data_b64=_b64("Blood pressure 120/80"),
+                                 customer_id="CUST-D1", uploaded_by="admin", category="medical")
+    scan = first.upload_document(file_name="scan.dcm", file_data_b64=base64.b64encode(LONG_FILE).decode(),
+                                 customer_id="CUST-D1", skip_processing=True)
+    before = first.list_documents(customer_id="CUST-D1")
+    assert [item["id"] for item in before["items"]] == [note.document_id, scan.document_id]
+    assert before["items"][0]["extracted_text"] == "Blood pressure 120/80"
+
+    # A redeploy with no volume: the process is new and the disk is empty.
+    shutil.rmtree(durable_documents / "first")
+    second = _durable_service(durable_documents / "second")
+    after = second.list_documents(customer_id="CUST-D1")
+    assert after == before
+    for upload, body in ((note, b"Blood pressure 120/80"), (scan, LONG_FILE)):
+        record = second.get_document(upload.document_id, include_data=True)
+        assert base64.b64decode(record["data"]) == body
+        assert record["sha256_checksum"] == upload.sha256 == hashlib.sha256(body).hexdigest()
+        assert "integrity_warning" not in record
+        assert second.verify_integrity(upload.document_id)["valid"] is True
+    # The disk copy is back, under the new process's own directory.
+    restored = durable_documents / "second" / "medical" / scan.file_name
+    assert restored.read_bytes() == LONG_FILE
+
+
+def test_a_new_process_lists_the_same_uploads_with_the_same_checksums(durable_documents):
+    import subprocess
+    import sys
+
+    service = _durable_service(durable_documents / "docs")
+    uploads = [service.upload_document(file_name=name, file_data_b64=base64.b64encode(body).decode(),
+                                       customer_id="CUST-D2", skip_processing=True)
+               for name, body in (("a.txt", b"first file"), ("b.dcm", LONG_FILE))]
+    shutil.rmtree(durable_documents / "docs")
+    from database import reset_connection
+    reset_connection()
+
+    # No init_database in the child: under PHINS_TEST_MODE it would drop the tables.
+    child = (
+        "import base64, hashlib, json\n"
+        "from services.document_processing_service import get_document_service\n"
+        "service = get_document_service()\n"
+        "items = service.list_documents(customer_id='CUST-D2')['items']\n"
+        "out = []\n"
+        "for item in items:\n"
+        "    raw = base64.b64decode(service.get_document(item['id'], include_data=True)['data'])\n"
+        "    out.append([item['id'], item['sha256_checksum'], hashlib.sha256(raw).hexdigest()])\n"
+        "print(json.dumps(out))\n"
+    )
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+               PHINS_DOCUMENT_STORAGE=str(durable_documents / "elsewhere"))
+    done = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, env=env, check=False)
+    assert done.returncode == 0, done.stderr
+    listed = json.loads([line for line in done.stdout.splitlines() if line.startswith("[")][-1])
+    assert listed == [[upload.document_id, upload.sha256, upload.sha256] for upload in uploads]
+
+
+def test_the_same_file_twice_is_one_object_and_two_records(durable_documents):
+    from database.vault_models import CustomerVaultObject
+
+    service = _durable_service(durable_documents / "docs")
+    kwargs = dict(file_name="same.txt", file_data_b64=_b64("the same bytes"), skip_processing=True)
+    first = service.upload_document(customer_id="CUST-D3", **kwargs)
+    second = service.upload_document(customer_id="CUST-D3", **kwargs)
+    other = service.upload_document(customer_id="CUST-D4", **kwargs)
+    assert second.duplicate_of == first.document_id
+    assert service.list_documents(customer_id="CUST-D3")["total"] == 2
+    # One object for the customer who uploaded it twice, and one of their own for the other customer.
+    assert sorted(row.customer_id for row in _vault_rows(CustomerVaultObject)) == ["CUST-D3", "CUST-D4"]
+    assert first.sha256 == second.sha256 == other.sha256
+
+
+def test_stored_bytes_are_encrypted(durable_documents):
+    from database.vault_models import CustomerVaultObjectChunk
+
+    service = _durable_service(durable_documents / "docs")
+    service.upload_document(file_name="private.txt", file_data_b64=_b64("diagnosis: asthma, since 2019"),
+                            customer_id="CUST-D5", skip_processing=True)
+    [chunk] = _vault_rows(CustomerVaultObjectChunk)
+    assert b"asthma" not in bytes(chunk.payload)
+
+
+def test_sealed_bytes_that_fail_their_checksum_are_withheld_and_not_rewritten(durable_documents):
+    from database.vault_models import CustomerVaultObjectChunk
+
+    service = _durable_service(durable_documents / "docs")
+    upload = service.upload_document(file_name="scan.dcm", file_data_b64=base64.b64encode(LONG_FILE).decode(),
+                                     customer_id="CUST-D6", skip_processing=True)
+    chunk = _vault_rows(CustomerVaultObjectChunk)[2]
+    damaged = bytes(chunk.payload)[:-1] + bytes([bytes(chunk.payload)[-1] ^ 1])
+    from database import get_db_session
+    session = get_db_session()
+    try:
+        session.query(CustomerVaultObjectChunk).filter_by(object_id=chunk.object_id, seq=chunk.seq).update(
+            {"payload": damaged})
+        session.commit()
+    finally:
+        session.close()
+    os.remove(upload.storage_path)
+
+    record = service.get_document(upload.document_id, include_data=True)
+    assert "data" not in record and record["integrity_warning"] is True
+    report = service.verify_integrity(upload.document_id)
+    assert report["valid"] is False and report["sealed_copy"] == "mismatch" and report["disk_copy"] == "missing"
+    with pytest.raises(ValueError):
+        service.run_enrichment(upload.document_id)
+    # Reported, not repaired: the damaged row is as it was and no disk copy was written from it.
+    assert bytes(_vault_rows(CustomerVaultObjectChunk)[2].payload) == damaged
+    assert not os.path.exists(upload.storage_path)
+
+
+def test_a_damaged_disk_copy_is_passed_over_for_the_sealed_copy_and_left_in_place(durable_documents):
+    service = _durable_service(durable_documents / "docs")
+    upload = service.upload_document(file_name="note.txt", file_data_b64=_b64("the original text"),
+                                     customer_id="CUST-D7", skip_processing=True)
+    with open(upload.storage_path, "wb") as handle:
+        handle.write(b"somebody else's text")
+    record = service.get_document(upload.document_id, include_data=True)
+    assert base64.b64decode(record["data"]) == b"the original text"
+    assert "integrity_warning" not in record
+    report = service.verify_integrity(upload.document_id)
+    assert report["valid"] is True and report["disk_copy"] == "mismatch"
+    with open(upload.storage_path, "rb") as handle:
+        assert handle.read() == b"somebody else's text"
+
+
+def test_a_record_moved_to_another_customer_does_not_open(durable_documents):
+    service = _durable_service(durable_documents / "docs")
+    upload = service.upload_document(file_name="note.txt", file_data_b64=_b64("customer eight's letter"),
+                                     customer_id="CUST-D8", skip_processing=True)
+    _sql("UPDATE documents SET customer_id = :other WHERE id = :id", other="CUST-D9", id=upload.document_id)
+    # The bytes are sealed under the customer who uploaded them, so the disk copy is not served either.
+    record = service.get_document(upload.document_id, include_data=True)
+    assert record["customer_id"] == "CUST-D9"
+    assert "data" not in record and record["integrity_warning"] is True
+    assert service.verify_integrity(upload.document_id)["valid"] is False
+
+
+def test_a_record_from_before_the_store_still_opens_from_its_disk_file(durable_documents):
+    from database.vault_models import CustomerVaultObject
+
+    service = _durable_service(durable_documents / "docs")
+    upload = service.upload_document(file_name="old.txt", file_data_b64=_b64("filed last year"),
+                                     customer_id="CUST-D13", skip_processing=True)
+    _sql("DELETE FROM customer_vault_object_chunks")
+    _sql("DELETE FROM customer_vault_objects")
+    assert _vault_rows(CustomerVaultObject) == []
+
+    record = service.get_document(upload.document_id, include_data=True)
+    assert base64.b64decode(record["data"]) == b"filed last year" and "integrity_warning" not in record
+    report = service.verify_integrity(upload.document_id)
+    assert report["valid"] is True and report["sealed_copy"] == "none" and report["disk_copy"] == "ok"
+    # Reading it does not seal it: nothing is written on a read.
+    assert _vault_rows(CustomerVaultObject) == []
+
+    with open(upload.storage_path, "wb") as handle:
+        handle.write(b"changed on disk")
+    record = service.get_document(upload.document_id, include_data=True)
+    assert "data" not in record and record["integrity_warning"] is True
+    assert service.verify_integrity(upload.document_id)["valid"] is False
+
+
+def test_an_upload_that_cannot_be_stored_is_refused_and_leaves_nothing_behind(durable_documents, monkeypatch):
+    from database.models import Document
+    from database.vault_models import CustomerVaultObject, CustomerVaultObjectChunk
+
+    service = _durable_service(durable_documents / "docs")
+    import security.vault
+    monkeypatch.setattr(security.vault, "encrypt_bytes", lambda data: None)  # no vault key
+    with pytest.raises(DocumentStorageError):
+        service.upload_document(file_name="note.txt", file_data_b64=_b64("not stored"), customer_id="CUST-D10")
+    assert service.list_documents(customer_id="CUST-D10") == {"items": [], "page": 1, "page_size": 50, "total": 0}
+    assert not _vault_rows(Document) and not _vault_rows(CustomerVaultObject) \
+        and not _vault_rows(CustomerVaultObjectChunk)
+    assert not any(files for _dir, _dirs, files in os.walk(durable_documents / "docs"))
+
+
+def test_a_missing_vault_key_is_an_error_and_not_an_integrity_warning(durable_documents, monkeypatch):
+    service = _durable_service(durable_documents / "docs")
+    upload = service.upload_document(file_name="note.txt", file_data_b64=_b64("sealed and intact"),
+                                     customer_id="CUST-D14", skip_processing=True)
+    os.remove(upload.storage_path)
+    import security.vault
+    monkeypatch.setattr(security.vault, "_get_fernet", lambda: None)
+    with pytest.raises(vault_objects.VaultStoreError):
+        service.get_document(upload.document_id, include_data=True)
+    monkeypatch.undo()
+    assert not os.path.exists(upload.storage_path)
+
+
+def test_hard_delete_removes_the_bytes_only_with_the_last_record_that_holds_them(durable_documents):
+    from database.vault_models import CustomerVaultObject
+
+    service = _durable_service(durable_documents / "docs")
+    kwargs = dict(file_name="same.txt", file_data_b64=_b64("held twice"), customer_id="CUST-D11",
+                  skip_processing=True)
+    first, second = service.upload_document(**kwargs), service.upload_document(**kwargs)
+    assert service.delete_document(first.document_id) is True  # archived, still stored
+    assert service.get_document(first.document_id)["is_deleted"] is True
+    assert service.list_documents(customer_id="CUST-D11")["total"] == 1
+    assert service.delete_document(first.document_id, hard=True) is True
+    assert service.get_document(first.document_id) is None
+    assert len(_vault_rows(CustomerVaultObject)) == 1
+    assert base64.b64decode(service.get_document(second.document_id, include_data=True)["data"]) == b"held twice"
+    assert service.delete_document(second.document_id, hard=True) is True
+    assert _vault_rows(CustomerVaultObject) == []
+
+
+def test_an_update_cannot_change_who_owns_an_upload_or_what_it_holds(durable_documents):
+    service = _durable_service(durable_documents / "docs")
+    upload = service.upload_document(file_name="note.txt", file_data_b64=_b64("fixed"), customer_id="CUST-D12",
+                                     skip_processing=True)
+    for field, value in (("customer_id", "CUST-OTHER"), ("sha256_checksum", "0" * 64), ("file_size", 1)):
+        with pytest.raises(vault_objects.VaultStoreError):
+            service._update_record(upload.document_id, {field: value})
+    assert service.get_document(upload.document_id)["customer_id"] == "CUST-D12"
+
+
+def test_the_durable_register_lists_what_the_in_memory_register_lists(durable_documents, tmp_path):
+    durable = _durable_service(durable_documents / "docs")
+    memory = DocumentProcessingService(storage_root=str(tmp_path / "memory"))
+    assert memory._vault() is None  # a service built for one test keeps its records in memory
+    uploads = [
+        dict(file_name="blood_test.txt", file_data_b64=_b64("one"), customer_id="CUST-L1", category="medical"),
+        dict(file_name="payslip.txt", file_data_b64=_b64("two"), customer_id="CUST-L1", category="financial"),
+        dict(file_name="claim.txt", file_data_b64=_b64("three"), customer_id="CUST-L2", category="claim",
+             entity_type="claim", entity_id="CLM-1", description="Blood work for the claim"),
+        dict(file_name="mislaka.txt", file_data_b64=_b64("four"), customer_id="CUST-L1",
+             document_type="mislaka_report", uploaded_by_role="customer"),
+    ]
+    for kwargs in uploads:
+        durable.upload_document(skip_processing=True, **kwargs)
+        memory.upload_document(skip_processing=True, **kwargs)
+    durable.delete_document(durable.list_documents(customer_id="CUST-L1")["items"][1]["id"])
+    memory.delete_document(memory.list_documents(customer_id="CUST-L1")["items"][1]["id"])
+
+    def view(service, **filters):
+        listing = service.list_documents(**filters)
+        return [item["original_file_name"] for item in listing["items"]], listing["total"]
+
+    for filters in (
+        {}, {"customer_id": "CUST-L1"}, {"customer_id": "CUST-L2", "category": "claim"},
+        {"entity_type": "claim", "entity_id": "CLM-1"}, {"status": "uploaded"}, {"status": "archived"},
+        {"search_query": "BLOOD"}, {"search_query": "100%"}, {"page": 2, "page_size": 1},
+        {"customer_id": "CUST-L1", "exclude_personal_mislaka": True},
+    ):
+        assert view(durable, **filters) == view(memory, **filters), filters
+    assert durable.get_statistics("CUST-L1") == memory.get_statistics("CUST-L1")
+
+
+def test_the_durable_store_follows_the_database_and_its_own_switch(monkeypatch):
+    import web_portal.server as portal
+
+    monkeypatch.setattr(portal, "USE_DATABASE", True, raising=False)
+    monkeypatch.setattr(portal, "database_enabled", True, raising=False)
+    monkeypatch.delenv(vault_objects.MODE_ENV, raising=False)
+    assert vault_objects.enabled() is True
+    monkeypatch.setenv(vault_objects.MODE_ENV, "off")
+    assert vault_objects.enabled() is False
+    monkeypatch.delenv(vault_objects.MODE_ENV)
+    monkeypatch.setattr(portal, "database_enabled", False, raising=False)
+    assert vault_objects.enabled() is False
