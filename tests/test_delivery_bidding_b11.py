@@ -300,15 +300,21 @@ class TestSupplierDistance:
             pickup_location=NYC, delivery_location=NEWARK, package_info=PACKAGE)
         assert result['success']
         assert result['eligible_suppliers_count'] >= 2
-        assert result['notifications']['attempted'] == result['eligible_suppliers_count']
-        assert result['notifications']['sent'] >= 1
+        assert result['notifications_scheduled'] is True
+        assert 'notifications' not in result  # detail stays off the customer response
+        thread = getattr(svc, '_last_notify_thread', None)
+        assert thread is not None
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert len(notices) == result['eligible_suppliers_count']
+        assert any(n['supplier_id'] == 'SUP-NYC' for n in notices)
         opened = [e for e in svc.outbox_events if e['event_type'] == BIDDING_OPENED_EVENT]
         assert len(opened) == 1
         assert opened[0]['aggregate_id'] == result['request_id']
         assert 'SUP-NYC' in opened[0]['payload']['eligible_supplier_ids']
         assert 'SUP-LA' not in opened[0]['payload']['eligible_supplier_ids']
         assert opened[0]['payload']['jobs_board_path'] == '/supplier-portal.html?tab=delivery-jobs'
-        assert any(n['supplier_id'] == 'SUP-NYC' for n in notices)
+        assert opened[0]['payload']['notifications_scheduled'] is True
         assert all('delivery-jobs' in n['board_url'] for n in notices)
         assert 'delivery-jobs' in delivery_jobs_board_url()
 
@@ -340,6 +346,24 @@ class TestSupplierDistance:
         other = svc.jobs_for_supplier('SUP-CLINIC')
         assert other['success'] and other['delivery_supplier'] is False
         assert other['open_jobs'] == [] and other['assigned_jobs'] == []
+
+        # Terminal fulfilment leaves the assigned board (history stays on my_bids).
+        assert svc.update_delivery_status(rid, 'picked_up', 'SUP-NYC')['success']
+        assert svc.update_delivery_status(rid, 'delivered', 'SUP-NYC')['success']
+        after_done = svc.jobs_for_supplier('SUP-NYC')
+        assert rid not in [j['request_id'] for j in after_done['assigned_jobs']]
+        assert rid in [j['request_id'] for j in after_done['my_bids']]
+
+        # A second delivered must not re-credit supplier totals.
+        supplier = svc.suppliers['SUP-NYC']
+        orders_after = supplier.get('total_orders', 0)
+        revenue_after = supplier.get('total_revenue', 0)
+        refused = svc.update_delivery_status(rid, 'delivered', 'SUP-NYC')
+        assert refused['success'] is False
+        assert 'already delivered' in refused['error']
+        assert supplier.get('total_orders', 0) == orders_after
+        assert supplier.get('total_revenue', 0) == revenue_after
+        assert svc.delivery_requests[rid].supplier_payment_posted is True
 
     def test_supplier_coordinates_may_live_under_location(self, svc):
         svc.suppliers['SUP-NESTED'] = _supplier(
@@ -912,7 +936,8 @@ class TestHttpWiring:
         assert _http(f'{base}/api/delivery/nearby?latitude=abc', token=tokens['supplier_nyc'])[0] == 400
 
         # Courier jobs board: session supplier only; NYC sees the open request.
-        assert created.get('notifications') is not None
+        assert created.get('notifications_scheduled') is True
+        assert 'notifications' not in created
         opened_events = [e for e in portal.portal_delivery_bidding_service().outbox_events
                          if e['event_type'] == BIDDING_OPENED_EVENT and e['aggregate_id'] == rid]
         assert len(opened_events) == 1

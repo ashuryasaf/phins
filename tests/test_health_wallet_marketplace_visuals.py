@@ -117,6 +117,9 @@ def test_supplier_portal_exposes_delivery_jobs_board():
     assert "refreshDeliveryJobs" in portal_html
     assert "submitDeliveryBid" in portal_html
     assert "delivery-jobs" in portal_html
+    # Deep-link waits for profile so refresh does not stall on a null type.
+    assert "requestedTab !== 'delivery-jobs'" in portal_html
+    assert "Status is final — no further updates." in portal_html
 
 
 def test_wallet_browse_keeps_sibling_categories_distinct():

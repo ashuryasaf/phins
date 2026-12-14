@@ -1246,19 +1246,23 @@
 
     function renderAssignedDeliveryJob(job) {
       const requestId = esc(job.request_id || '');
-      const status = esc(job.status || '');
-      return `
-        <article class="offer-card" data-request-id="${requestId}">
-          <h4>${esc(job.package_description || 'Assigned delivery')}</h4>
-          <div class="category">Status: ${status}</div>
-          <div style="font-size:12px;color:#666;margin:8px 0;">Pickup: ${deliveryLocationLine(job.pickup_location)}</div>
-          <div style="font-size:12px;color:#666;margin:0 0 8px 0;">Drop-off: ${deliveryLocationLine(job.delivery_location)}</div>
-          <div class="actions" style="display:flex; flex-wrap:wrap; gap:8px;">
+      const status = String(job.status || '').toLowerCase();
+      const terminal = ['delivered', 'confirmed', 'cancelled', 'failed'].includes(status);
+      const actions = terminal
+        ? `<div class="muted-text" style="margin-top:8px;">Status is final — no further updates.</div>`
+        : `<div class="actions" style="display:flex; flex-wrap:wrap; gap:8px;">
             <button type="button" class="btn btn-outline" onclick="updateDeliveryJobStatus('${requestId}', 'picked_up')">Picked up</button>
             <button type="button" class="btn btn-outline" onclick="updateDeliveryJobStatus('${requestId}', 'in_transit')">In transit</button>
             <button type="button" class="btn btn-outline" onclick="updateDeliveryJobStatus('${requestId}', 'out_for_delivery')">Out for delivery</button>
             <button type="button" class="btn btn-primary" onclick="updateDeliveryJobStatus('${requestId}', 'delivered')">Delivered</button>
-          </div>
+          </div>`;
+      return `
+        <article class="offer-card" data-request-id="${requestId}">
+          <h4>${esc(job.package_description || 'Assigned delivery')}</h4>
+          <div class="category">Status: ${esc(status || '')}</div>
+          <div style="font-size:12px;color:#666;margin:8px 0;">Pickup: ${deliveryLocationLine(job.pickup_location)}</div>
+          <div style="font-size:12px;color:#666;margin:0 0 8px 0;">Drop-off: ${deliveryLocationLine(job.delivery_location)}</div>
+          ${actions}
         </article>`;
     }
 
@@ -2320,7 +2324,14 @@
     });
 
     document.addEventListener('DOMContentLoaded', async () => {
-      selectSupplierPortalTab(getSupplierPortalRequestedTab());
+      const requestedTab = getSupplierPortalRequestedTab();
+      // Delivery jobs starts hidden until profile confirms courier type; defer
+      // that deep-link so refreshDeliveryJobs does not stall on a null type.
+      if (requestedTab && requestedTab !== 'delivery-jobs') {
+        selectSupplierPortalTab(requestedTab);
+      } else {
+        selectSupplierPortalTab('offers');
+      }
       const session = await loadSession();
       if (session) {
         let desk = null;
@@ -2339,6 +2350,9 @@
             loadSettlementData(),
             loadAffiliatedJoinLink()
           ]);
+          if (requestedTab === 'delivery-jobs' && isDeliverySupplier(currentSupplier) === true) {
+            selectSupplierPortalTab('delivery-jobs');
+          }
         } else {
           await loadAffiliatedJoinLink();
         }

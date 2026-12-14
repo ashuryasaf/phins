@@ -339,6 +339,8 @@ class DeliveryRequest:
     closed_reason: Optional[str] = None
     pickup_geohash: str = ""
     delivery_geohash: str = ""
+    # Set once when delivered posts supplier totals — never increments twice.
+    supplier_payment_posted: bool = False
 
     def to_dict(self) -> Dict:
         result = asdict(self)
@@ -853,7 +855,7 @@ class DeliveryBiddingService:
                                  "Delivery request created, open for bidding", "system")
 
         eligible_suppliers = self._find_eligible_suppliers(request)
-        notifications = self._notify_eligible_suppliers(request, eligible_suppliers)
+        eligible_ids = [s['supplier_id'] for s in eligible_suppliers]
         self._emit_event(BIDDING_OPENED_EVENT, 'delivery_request', request_id, {
             'request_id': request_id,
             'order_id': order_id,
@@ -863,16 +865,14 @@ class DeliveryBiddingService:
             'bidding_ends_at': request.bidding_ends_at,
             'pickup_city': request.pickup_location.city,
             'delivery_city': request.delivery_location.city,
-            'eligible_supplier_ids': [s['supplier_id'] for s in eligible_suppliers],
+            'eligible_supplier_ids': eligible_ids,
             'eligible_suppliers_count': len(eligible_suppliers),
-            'notifications': {
-                'attempted': notifications['attempted'],
-                'sent': notifications['sent'],
-                'skipped': notifications['skipped'],
-                'failed': notifications['failed'],
-            },
+            'notifications_scheduled': True,
             'jobs_board_path': '/supplier-portal.html?tab=delivery-jobs',
         })
+        # Email is off the request path so a slow provider cannot block or
+        # time out window creation. Results stay off the customer response.
+        self._schedule_notify_eligible_suppliers(request, eligible_suppliers)
 
         return {
             'success': True,
@@ -883,7 +883,7 @@ class DeliveryBiddingService:
             'bidding_ends_at': bidding_ends.isoformat(),
             'latest_delivery': latest_delivery.isoformat(),
             'eligible_suppliers_count': len(eligible_suppliers),
-            'notifications': notifications,
+            'notifications_scheduled': True,
             'pickup_geohash': request.pickup_geohash,
             'request': request.to_dict()
         }
@@ -943,7 +943,7 @@ class DeliveryBiddingService:
 
     def _notify_eligible_suppliers(self, request: DeliveryRequest,
                                    eligible: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Alert eligible couriers; never raises and never blocks request create."""
+        """Alert eligible couriers; never raises. Prefer ``_schedule_notify_…``."""
         board_url = delivery_jobs_board_url()
         summary = {
             'attempted': 0,
@@ -979,6 +979,28 @@ class DeliveryBiddingService:
                 'reason': result.get('reason') or result.get('error'),
             })
         return summary
+
+    def _schedule_notify_eligible_suppliers(self, request: DeliveryRequest,
+                                            eligible: List[Dict[str, Any]]) -> None:
+        """Fire courier alerts on a daemon thread so create stays non-blocking."""
+        if not eligible or not callable(self.notify_func):
+            return
+        snapshot = [dict(row) for row in eligible]
+
+        def _run():
+            try:
+                self._notify_eligible_suppliers(request, snapshot)
+            except Exception as exc:  # pragma: no cover - already fail-open inside
+                logger.warning("background delivery notify failed for %s: %s",
+                               request.request_id, exc)
+
+        thread = threading.Thread(
+            target=_run,
+            name=f"delivery-notify-{request.request_id}",
+            daemon=True,
+        )
+        self._last_notify_thread = thread
+        thread.start()
 
     def _job_card(self, request: DeliveryRequest, *, distance_km: Optional[float] = None,
                   my_bid: Optional[DeliveryBid] = None) -> Dict[str, Any]:
@@ -1042,7 +1064,14 @@ class DeliveryBiddingService:
                 my_bids.append(self._job_card(request, my_bid=my_bid))
 
             if request.assigned_supplier_id == supplier_id:
-                assigned_jobs.append(self._job_card(request, my_bid=my_bid))
+                # Active fulfilment only — terminal jobs stay on my_bids history.
+                if request.status in (
+                    DeliveryStatus.BID_SELECTED,
+                    DeliveryStatus.PICKED_UP,
+                    DeliveryStatus.IN_TRANSIT,
+                    DeliveryStatus.OUT_FOR_DELIVERY,
+                ):
+                    assigned_jobs.append(self._job_card(request, my_bid=my_bid))
                 continue
 
             if request.status != DeliveryStatus.BIDDING_OPEN:
@@ -1385,6 +1414,29 @@ class DeliveryBiddingService:
         )
         self.tracking_events[tracking_id] = event
 
+    _FULFILMENT_FORWARD = {
+        DeliveryStatus.BID_SELECTED: frozenset({
+            DeliveryStatus.PICKED_UP, DeliveryStatus.IN_TRANSIT,
+            DeliveryStatus.OUT_FOR_DELIVERY, DeliveryStatus.DELIVERED,
+            DeliveryStatus.CANCELLED, DeliveryStatus.FAILED,
+        }),
+        DeliveryStatus.PICKED_UP: frozenset({
+            DeliveryStatus.IN_TRANSIT, DeliveryStatus.OUT_FOR_DELIVERY,
+            DeliveryStatus.DELIVERED, DeliveryStatus.CANCELLED, DeliveryStatus.FAILED,
+        }),
+        DeliveryStatus.IN_TRANSIT: frozenset({
+            DeliveryStatus.OUT_FOR_DELIVERY, DeliveryStatus.DELIVERED,
+            DeliveryStatus.CANCELLED, DeliveryStatus.FAILED,
+        }),
+        DeliveryStatus.OUT_FOR_DELIVERY: frozenset({
+            DeliveryStatus.DELIVERED, DeliveryStatus.CANCELLED, DeliveryStatus.FAILED,
+        }),
+    }
+    _FULFILMENT_TERMINAL = frozenset({
+        DeliveryStatus.DELIVERED, DeliveryStatus.CONFIRMED,
+        DeliveryStatus.CANCELLED, DeliveryStatus.FAILED,
+    })
+
     def update_delivery_status(self, request_id: str, new_status: str,
                                supplier_id: str, location: Dict = None,
                                notes: str = "") -> Dict[str, Any]:
@@ -1401,6 +1453,17 @@ class DeliveryBiddingService:
         except ValueError:
             return {'success': False, 'error': f'Invalid status: {new_status}'}
 
+        old_status = request.status
+        if old_status in self._FULFILMENT_TERMINAL:
+            return {'success': False,
+                    'error': f'Delivery is already {old_status.value}',
+                    'status': old_status.value}
+        allowed = self._FULFILMENT_FORWARD.get(old_status)
+        if allowed is not None and status_enum not in allowed:
+            return {'success': False,
+                    'error': f'Cannot move from {old_status.value} to {status_enum.value}',
+                    'status': old_status.value}
+
         geo_location = None
         if location:
             geo_location = GeoLocation(
@@ -1409,7 +1472,6 @@ class DeliveryBiddingService:
                 address=location.get('address', '')
             )
 
-        old_status = request.status
         request.status = status_enum
 
         if status_enum == DeliveryStatus.PICKED_UP:
@@ -1419,7 +1481,7 @@ class DeliveryBiddingService:
 
         self._add_tracking_event(request_id, status_enum, geo_location, notes, supplier_id)
 
-        if status_enum == DeliveryStatus.DELIVERED:
+        if status_enum == DeliveryStatus.DELIVERED and old_status != DeliveryStatus.DELIVERED:
             self._process_supplier_payment(request)
 
         return {
@@ -1433,6 +1495,8 @@ class DeliveryBiddingService:
     def _process_supplier_payment(self, request: DeliveryRequest):
         if not request.selected_bid_id:
             return
+        if getattr(request, 'supplier_payment_posted', False):
+            return
         bid = self.delivery_bids.get(request.selected_bid_id)
         if not bid:
             return
@@ -1440,6 +1504,7 @@ class DeliveryBiddingService:
         if supplier:
             supplier['total_orders'] = supplier.get('total_orders', 0) + 1
             supplier['total_revenue'] = supplier.get('total_revenue', 0) + bid.bid_price
+        request.supplier_payment_posted = True
 
     def get_delivery_tracking(self, request_id: str) -> Dict[str, Any]:
         if request_id not in self.delivery_requests:
