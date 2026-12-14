@@ -359,6 +359,8 @@ def test_the_customers_own_number_of_more_than_nine_digits_is_hidden_in_groups()
     # A figure joined to the number by a hyphen does not keep it shown.
     ("tel 03-{a} {b} {c}", "tel 03-{m5}{last4}"), ("{a} {b} {c}-2026", "{m5}{last4}-2026"),
     ("7-{a} {b} {c} 4500", "7-{m5}{last4} 4500"), ("{a} {b} {c}-1000", "{m5}{last4}-1000"),
+    # Nine digits are a whole number: what a hyphen or a slash joins to its end is not read as part of it.
+    ("{a} {b} {c}-03-26 hearing", "{m5}{last4}-03-26 hearing"), ("{a} {b} {c}/03/2026", "{m5}{last4}/03/2026"),
 ])
 def test_a_grouped_number_joined_to_another_figure_by_a_hyphen_is_hidden(customer, line, expected):
     parts = dict(a=OTHER_ID[:3], b=OTHER_ID[3:6], c=OTHER_ID[6:], c2=OTHER_ID[6:8], d=OTHER_ID[8])
@@ -375,9 +377,25 @@ def test_a_grouped_number_joined_to_another_figure_by_a_hyphen_is_hidden(custome
     "12 345-6", "Pages 12 345-350",
     # A single digit after a hyphen is not the check digit of a date or of an amount in the millions.
     "visit 12 03 2026-5 tablets", "2026 11 01-7 days", "paid 1 200 000-3 instalments", "1 250 000-2 units 45 300",
+    # Fewer than nine digits before a case number, a date or a reading written with a slash.
+    "claim 12 345 45871-03-26", "paid 120 450 12-03-2026", "120 450 12/03/2026", "72 98 120/80",
+    "1234 5678 9-11-2026", "12 345 678-03-26 hearing",
 ])
 def test_a_date_or_an_amount_with_decimals_beside_whole_figures_is_left_as_written(customer, line):
     assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [line]
+
+
+@pytest.mark.parametrize("line", [
+    "room 105 12 03 2026{tail} tablets", "dose 25 1 200 000{tail} instalments", "ward 3 2026 11 01{tail} days",
+    "1500 12 03 2026{tail} tablets", "45 300 1 250 000{tail} units",
+])
+def test_a_digit_after_a_date_or_an_amount_hides_nothing_more_when_a_figure_stands_before_them(customer, line):
+    """A figure before a spaced date is hidden with part of it, as nothing says where a number ends.
+    The digit after the hyphen is still not the date's check digit, so it adds nothing to what is hidden."""
+    [plain] = model_reader.mask_lines(_reading(line.format(tail="") + "\n").lines, customer)
+    [tailed] = model_reader.mask_lines(_reading(line.format(tail="-5") + "\n").lines, customer)
+    cut = line.index("{tail}") - len(line.format(tail="")) + len(plain)
+    assert tailed == plain[:cut] + "-5" + plain[cut:]
 
 
 @pytest.mark.parametrize("written, hidden, rest", [

@@ -416,16 +416,40 @@ def _own_windows(text: str, groups: List[_Group]):
 
 
 def _date_or_amount(groups: List[_Group], last: int) -> bool:
-    """Whether the spaced groups that end here are, taken together, a date or an amount in the millions.
+    """Whether the three spaced groups that end here are a date or an amount in the millions.
 
     12 03 2026-5 is a date and a figure after it, and 1 200 000-3 an amount and a figure: the digit after the
-    hyphen is not their check digit.
+    hyphen is not their check digit. A figure before them on the line (105 12 03 2026-5) does not make it one.
     """
-    first = last
-    while first and groups[first - 1].join == _SPACE and not groups[first - 1].part:
-        first -= 1
-    written = [group.digits for group in groups[first:last + 1]]
+    if last < 2 or any(group.join != _SPACE or group.part for group in groups[last - 2:last]):
+        return False
+    written = [group.digits for group in groups[last - 2:last + 1]]
     return _is_date(written) or [len(digits) for digits in written] == [1, 3, 3]
+
+
+def _joined_figure(text: str, groups: List[_Group], index: int) -> Optional[List[str]]:
+    """The figure the group at ``index`` begins when a hyphen or a slash joins it to what follows, else ``None``.
+
+    789-03-26 and 789/03/2026 are ['789', '03', '26'] and ['789', '03', '2026'].
+    """
+    if groups[index].join == "-":
+        figure = [groups[index].digits]
+        while groups[index + len(figure) - 1].join == "-":
+            figure.append(groups[index + len(figure)].digits)
+        return figure
+    slashed = re.match(r"(?:/\d+)+", text[groups[index].end:])
+    return [groups[index].digits] + slashed.group()[1:].split("/") if slashed else None
+
+
+def _whole_number_before(text: str, groups: List[_Group], last: int, digits: int) -> bool:
+    """Whether nine spaced digits end at a group that a hyphen or a slash joins to something that is not a date.
+
+    Nine digits are a whole identity number, so 123 456 789-03-26 and 123 456 789/03/2026 are the number and
+    what follows it. With fewer digits, or when the last group and what follows make a date (120 450 12-03-2026),
+    the last group is read as part of what follows.
+    """
+    figure = _joined_figure(text, groups, last)
+    return digits == MAX_ID_DIGITS and figure is not None and not _is_date(figure)
 
 
 def _hide_grouped(text: str) -> str:
@@ -441,8 +465,11 @@ def _hide_grouped(text: str) -> str:
     """
     groups = _groups(text)
     hide, linked = [False] * len(groups), [False] * len(groups)
-    for first, last, _digits, separator in _windows(groups):
-        if first == last or any(group.part for group in groups[first:last + 1]):
+    for first, last, digits, separator in _windows(groups):
+        if first == last or any(group.part for group in groups[first:last]):
+            continue
+        whole = separator == _SPACE and _whole_number_before(text, groups, last, digits)
+        if groups[last].part and not (whole and text[groups[last].end: groups[last].end + 1] == "/"):
             continue
         written = [group.digits for group in groups[first:last + 1]]
         reads = _identity_like(written, separator)
@@ -452,7 +479,7 @@ def _hide_grouped(text: str) -> str:
             if _check_digits(groups, last, longest=1) and not _date_or_amount(groups, last):
                 reads = reads or _identity_like(written + [groups[last + 1].digits], separator)
                 last += 1
-            elif groups[last].join in _TIGHT_SET and _other_figure(groups, last):
+            elif groups[last].join in _TIGHT_SET and _other_figure(groups, last) and not whole:
                 continue
         if reads:
             for index in range(first, last + 1):
