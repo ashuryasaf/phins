@@ -265,6 +265,13 @@ def pytest_runtest_setup(item):  # type: ignore[no-redef]
     except Exception:
         pass
 
+    # With the database on, uploads are rows: the register and the stored bytes go with the service.
+    try:
+        from services.vault.objects import clear_for_tests as clear_vault_documents
+        clear_vault_documents()
+    except Exception:
+        pass
+
     # Reset the external-call gateway (response cache, budgets, breakers) so
     # provider-call counts and budget tests stay isolated.
     try:
