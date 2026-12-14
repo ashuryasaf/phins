@@ -1367,8 +1367,13 @@
       return false;
     }
 
+    const _deliveryStatusInFlight = new Set();
     async function updateDeliveryJobStatus(requestId, status) {
       if (!requestId || !status) return;
+      const key = `${requestId}:${status}`;
+      if (_deliveryStatusInFlight.has(key) || _deliveryStatusInFlight.has(requestId)) return;
+      _deliveryStatusInFlight.add(requestId);
+      _deliveryStatusInFlight.add(key);
       try {
         const result = await apiPost('/api/delivery/update-status', {
           request_id: requestId,
@@ -1380,6 +1385,9 @@
         await refreshDeliveryJobs();
       } catch (e) {
         alert(e.message || 'Status update failed');
+      } finally {
+        _deliveryStatusInFlight.delete(key);
+        _deliveryStatusInFlight.delete(requestId);
       }
     }
 

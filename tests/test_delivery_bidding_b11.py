@@ -365,6 +365,36 @@ class TestSupplierDistance:
         assert supplier.get('total_revenue', 0) == revenue_after
         assert svc.delivery_requests[rid].supplier_payment_posted is True
 
+    def test_concurrent_delivered_posts_supplier_totals_once(self, svc):
+        rid = _create(svc, pickup=NYC, delivery=NEWARK)
+        bid = _bid(svc, rid, 'SUP-NYC', price=22.0)
+        assert bid['success']
+        assert svc.select_bid(rid, bid['bid_id'])['success']
+        assert svc.update_delivery_status(rid, 'picked_up', 'SUP-NYC')['success']
+        supplier = svc.suppliers['SUP-NYC']
+        before_orders = supplier.get('total_orders', 0)
+        before_revenue = float(supplier.get('total_revenue', 0) or 0)
+        results = []
+
+        def _deliver():
+            results.append(svc.update_delivery_status(rid, 'delivered', 'SUP-NYC'))
+
+        threads = [threading.Thread(target=_deliver) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        assert all(not t.is_alive() for t in threads)
+        wins = [r for r in results if r.get('success')]
+        losses = [r for r in results if not r.get('success')]
+        assert len(wins) == 1
+        assert len(losses) == 7
+        assert all('already delivered' in r.get('error', '') for r in losses)
+        assert supplier.get('total_orders', 0) == before_orders + 1
+        assert float(supplier.get('total_revenue', 0) or 0) == before_revenue + 22.0
+        assert svc.delivery_requests[rid].status.value == 'delivered'
+        assert svc.delivery_requests[rid].supplier_payment_posted is True
+
     def test_supplier_coordinates_may_live_under_location(self, svc):
         svc.suppliers['SUP-NESTED'] = _supplier(
             'Nested', location={'latitude': 40.71, 'longitude': -74.0}, service_radius_km=10)

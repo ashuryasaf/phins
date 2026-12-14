@@ -1453,17 +1453,6 @@ class DeliveryBiddingService:
         except ValueError:
             return {'success': False, 'error': f'Invalid status: {new_status}'}
 
-        old_status = request.status
-        if old_status in self._FULFILMENT_TERMINAL:
-            return {'success': False,
-                    'error': f'Delivery is already {old_status.value}',
-                    'status': old_status.value}
-        allowed = self._FULFILMENT_FORWARD.get(old_status)
-        if allowed is not None and status_enum not in allowed:
-            return {'success': False,
-                    'error': f'Cannot move from {old_status.value} to {status_enum.value}',
-                    'status': old_status.value}
-
         geo_location = None
         if location:
             geo_location = GeoLocation(
@@ -1472,31 +1461,47 @@ class DeliveryBiddingService:
                 address=location.get('address', '')
             )
 
-        request.status = status_enum
+        # Serialise check → write → payment so overlapping portal posts cannot
+        # both pass the terminal guard or double-increment supplier totals.
+        with self._window_lock:
+            old_status = request.status
+            if old_status in self._FULFILMENT_TERMINAL:
+                return {'success': False,
+                        'error': f'Delivery is already {old_status.value}',
+                        'status': old_status.value}
+            allowed = self._FULFILMENT_FORWARD.get(old_status)
+            if allowed is not None and status_enum not in allowed:
+                return {'success': False,
+                        'error': f'Cannot move from {old_status.value} to {status_enum.value}',
+                        'status': old_status.value}
 
-        if status_enum == DeliveryStatus.PICKED_UP:
-            request.picked_up_at = datetime.now(timezone.utc).isoformat()
-        elif status_enum in [DeliveryStatus.DELIVERED, DeliveryStatus.CONFIRMED]:
-            request.delivered_at = datetime.now(timezone.utc).isoformat()
+            request.status = status_enum
 
-        self._add_tracking_event(request_id, status_enum, geo_location, notes, supplier_id)
+            if status_enum == DeliveryStatus.PICKED_UP:
+                request.picked_up_at = datetime.now(timezone.utc).isoformat()
+            elif status_enum in [DeliveryStatus.DELIVERED, DeliveryStatus.CONFIRMED]:
+                request.delivered_at = datetime.now(timezone.utc).isoformat()
 
-        if status_enum == DeliveryStatus.DELIVERED and old_status != DeliveryStatus.DELIVERED:
-            self._process_supplier_payment(request)
+            self._add_tracking_event(request_id, status_enum, geo_location, notes, supplier_id)
 
-        return {
-            'success': True,
-            'request_id': request_id,
-            'old_status': old_status.value,
-            'new_status': status_enum.value,
-            'timestamp': datetime.now(timezone.utc).isoformat()
-        }
+            if status_enum == DeliveryStatus.DELIVERED and old_status != DeliveryStatus.DELIVERED:
+                self._process_supplier_payment(request)
+
+            return {
+                'success': True,
+                'request_id': request_id,
+                'old_status': old_status.value,
+                'new_status': status_enum.value,
+                'timestamp': datetime.now(timezone.utc).isoformat()
+            }
 
     def _process_supplier_payment(self, request: DeliveryRequest):
+        """Caller must hold ``_window_lock``. Posts supplier totals once per request."""
         if not request.selected_bid_id:
             return
         if getattr(request, 'supplier_payment_posted', False):
             return
+        request.supplier_payment_posted = True  # claim before mutating totals
         bid = self.delivery_bids.get(request.selected_bid_id)
         if not bid:
             return
@@ -1504,7 +1509,6 @@ class DeliveryBiddingService:
         if supplier:
             supplier['total_orders'] = supplier.get('total_orders', 0) + 1
             supplier['total_revenue'] = supplier.get('total_revenue', 0) + bid.bid_price
-        request.supplier_payment_posted = True
 
     def get_delivery_tracking(self, request_id: str) -> Dict[str, Any]:
         if request_id not in self.delivery_requests:
