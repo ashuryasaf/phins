@@ -296,6 +296,13 @@ def test_a_labelled_number_written_in_groups_leaves_the_figures_after_it(custome
     assert masked == f"{label}{MASK * 5}{OTHER_ID[-4:]}{rest}"
 
 
+def test_hiding_twice_changes_nothing_when_a_long_run_stood_after_a_dot():
+    # 98.7654324 keeps its 98 after the run is hidden. Read again, 186 45 98 is not a stretch of its own.
+    once = model_reader.hide_numbers("186 45 98.7654324 300-1000")
+    assert once == f"186 45 98.{MASK * 3}4324 300-1000"
+    assert model_reader.hide_numbers(once) == once
+
+
 def test_a_row_of_whole_figures_that_could_hold_a_number_is_hidden(customer):
     # 186 45 8370 is written the way a nine-digit number in groups is. Nothing on the line says it is not one.
     [masked] = model_reader.mask_lines(_reading("186 45 8370 250\n").lines, customer)
@@ -343,6 +350,62 @@ def test_the_customers_own_number_of_more_than_nine_digits_is_hidden_in_groups()
         [masked] = model_reader.mask_lines(_reading(written + "\n").lines, customers[CUSTOMER])
         assert "2345" not in masked and "6789" not in masked, masked
         assert MASK * 8 + "0123" in masked
+
+
+@pytest.mark.parametrize("line, expected", [
+    # A check digit after a hyphen is hidden with the number.
+    ("{a} {b} {c}-2", "{m6}{c}2"), ("Ref {a} {b} {c}-2 due 4500", "Ref {m6}{c}2 due 4500"),
+    ("{a} {b} {c2}-{d}", "{m5}{last4}"), ("{a} {b}-7", "{m3}{b}7"),
+    # A figure joined to the number by a hyphen does not keep it shown.
+    ("tel 03-{a} {b} {c}", "tel 03-{m5}{last4}"), ("{a} {b} {c}-2026", "{m5}{last4}-2026"),
+    ("7-{a} {b} {c} 4500", "7-{m5}{last4} 4500"), ("{a} {b} {c}-1000", "{m5}{last4}-1000"),
+])
+def test_a_grouped_number_joined_to_another_figure_by_a_hyphen_is_hidden(customer, line, expected):
+    parts = dict(a=OTHER_ID[:3], b=OTHER_ID[3:6], c=OTHER_ID[6:], c2=OTHER_ID[6:8], d=OTHER_ID[8])
+    written = line.format(**parts)
+    [masked] = model_reader.mask_lines(_reading(written + "\n").lines, customer)
+    assert masked == expected.format(m3=MASK * 3, m5=MASK * 5, m6=MASK * 6, last4=OTHER_ID[-4:], **parts)
+    assert model_reader._shown(written, 200) == masked
+    assert model_reader.hide_numbers(masked) == masked
+
+
+@pytest.mark.parametrize("line", [
+    "12 345 678.50", "186 45 8370.00", "186.00 45 8370.00", "182.00 45 8370 12.5",
+    "12 345 2026-11-01", "01-12-2026 12 345", "2026-11-01 12 345 2026-12-01", "45871-03-26 12 345",
+    "12 345-6", "Pages 12 345-350",
+])
+def test_a_date_or_an_amount_with_decimals_beside_whole_figures_is_left_as_written(customer, line):
+    assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [line]
+
+
+@pytest.mark.parametrize("written, hidden, rest", [
+    # A check digit after a hyphen or a dot belongs to the number.
+    ("{a} {b} {c}-2", "{m6}{c}2", ""), ("{a} {b} {c2}-{d}", "{m5}{last4}", " 4500"),
+    ("{a} {b} {c2}.{d}", "{m5}{last4}", " 4500"), ("{a}.{b}.{c}-09", "{m7}{c9}09", " 4500"),
+    ("{a} {b} {c}-09", "{m7}{c9}09", ", 12"),
+    # Under seven digits the number is not complete, so the next group is taken though it passes nine.
+    ("{a} {b} {c}0", "{m6}{c}0", " 12"), ("12 {a}{b}{c}", "{m7}{last4}", " 3 late payments"),
+    ("12 {a} {b}{c}", "{m7}{last4}", ""), ("{a}{b} {c}0", "{m6}{c}0", " 250"),
+    # A figure joined to its last group by a hyphen does not cut the number short.
+    ("{a} {b} {c}", "{m5}{last4}", "-2026"), ("{a} {b[0]}{b[1]} {b[2]}{c}", "{m5}{last4}", "-1000"),
+])
+@pytest.mark.parametrize("label", ["ID: ", "ת.ז. "])
+def test_a_labelled_number_is_hidden_to_its_end(customer, written, hidden, rest, label):
+    parts = dict(a=OTHER_ID[:3], b=OTHER_ID[3:6], c=OTHER_ID[6:], c2=OTHER_ID[6:8], d=OTHER_ID[8], c9=OTHER_ID[7:])
+    line = f"{label}{written.format(**parts)}{rest}"
+    [masked] = model_reader.mask_lines(_reading(line + "\n").lines, customer)
+    shown = hidden.format(m5=MASK * 5, m6=MASK * 6, m7=MASK * 7, last4=OTHER_ID[-4:], **parts)
+    assert masked == f"{label}{shown}{rest}"
+    assert model_reader.hide_numbers(masked) == masked
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("ID: 531 246 12.50", "ID: {m2}1246 12.50"), ("ID: 531 246 01-02-2026", "ID: {m2}1246 01-02-2026"),
+    ("ID: 531 246 01.02.2026", "ID: {m2}1246 01.02.2026"), ("ID: 531 246 45871-03-26", "ID: {m2}1246 45871-03-26"),
+    ("ID: 53124 2026-11-01", "ID: {m1}3124 2026-11-01"), ("ID: 53124 1,200", "ID: {m1}3124 1,200"),
+])
+def test_a_labelled_number_stops_before_a_date_an_amount_or_a_case_number(customer, line, expected):
+    assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [expected.format(m1=MASK, m2=MASK * 2)]
 
 
 @pytest.mark.parametrize("label, line, kept", [
