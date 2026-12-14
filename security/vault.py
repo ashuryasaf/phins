@@ -95,3 +95,30 @@ def decrypt_json(blob_json: str, default: Optional[Any] = None) -> Any:
 
     return default
 
+
+class VaultKeyUnavailable(RuntimeError):
+    """No vault key can be resolved, so stored ciphertext cannot be read."""
+
+
+def encrypt_bytes(data: bytes) -> Optional[bytes]:
+    """Encrypt raw bytes. ``None`` when no vault key can be resolved: the caller decides what that means."""
+    f = _get_fernet()
+    if not f:
+        return None
+    # A Fernet token is base64 text. Stored decoded, it is a quarter smaller.
+    return base64.urlsafe_b64decode(f.encrypt(bytes(data)))
+
+
+def decrypt_bytes(token: bytes) -> Optional[bytes]:
+    """The plaintext, or ``None`` when the token does not decrypt under any known key.
+
+    Raises ``VaultKeyUnavailable`` when there is no key at all, so a caller
+    does not report intact ciphertext as damaged.
+    """
+    f = _get_fernet()
+    if not f:
+        raise VaultKeyUnavailable("no vault key is available")
+    try:
+        return f.decrypt(base64.urlsafe_b64encode(bytes(token)))
+    except Exception:
+        return None
