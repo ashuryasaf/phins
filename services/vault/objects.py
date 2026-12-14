@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 MODE_ENV = "PHINS_VAULT_MODE"
 CHUNK_BYTES = 4 * 1024 * 1024
 CIPHER = "fernet"
+# How long a write waits for a row another transaction holds before it is refused (PostgreSQL).
+LOCK_WAIT_SECONDS = 15
 
 OK, MISSING, MISMATCH = "ok", "missing", "mismatch"
 
@@ -41,6 +43,9 @@ DERIVED_FIELDS = (
     "processing_result", "extracted_metadata", "extracted_text", "ai_summary", "ai_tags", "confidence_score",
     "processed_date",
 )
+# Descriptions of the file, which are kept to the width of their column. Who owns an upload, who uploaded it and
+# what it is filed under are not shortened: a shortened id names somebody else.
+LABEL_FIELDS = ("original_file_name", "mime_type", "document_type")
 # What a later update may change. The identity of an upload (owner, checksum, size, name) is not on the list.
 UPDATABLE_FIELDS = frozenset(DERIVED_FIELDS) | {"status", "processing_status", "is_archived", "is_deleted"}
 
@@ -51,6 +56,10 @@ class VaultStoreError(Exception):
 
 class VaultIntegrityError(VaultStoreError):
     """What is stored does not agree with what was asked to be stored. Nothing was written."""
+
+
+class VaultRecordError(VaultStoreError):
+    """The upload record names an owner or a filing that is longer than the register keeps. Nothing was written."""
 
 
 def enabled() -> bool:
@@ -67,17 +76,42 @@ def object_id(customer_id: str, sha256: str) -> str:
     return "VOB-" + hashlib.sha256(f"{owner}\n{sha256}".encode("utf-8")).hexdigest()[:40]
 
 
+def _own_session() -> Any:
+    """A session that belongs to this store alone.
+
+    ``get_db_session()`` hands every caller on a thread the same session, and a
+    request may hold unfinished work on it. Committing, undoing or closing
+    that session here would commit, undo or detach the caller's work.
+    """
+    from sqlalchemy import text
+    from sqlalchemy.orm import Session
+
+    from database import get_engine
+
+    session = Session(bind=get_engine(), autoflush=False, expire_on_commit=False)
+    try:
+        session.connection()
+        if session.get_bind().dialect.name == "postgresql":
+            # A row this thread's other session has locked would otherwise be waited on for ever.
+            session.execute(text(f"SET LOCAL lock_timeout = '{int(LOCK_WAIT_SECONDS)}s'"))
+    except Exception:
+        session.close()
+        raise
+    return session
+
+
 @contextmanager
 def _session() -> Iterator[Any]:
-    """One transaction. Inside a money unit of work the unit's session is used and the unit commits it."""
-    from database import get_db_session
+    """One transaction of the store's own. Inside a money unit of work the unit's session is used and the unit
+    commits it."""
     from database.ambient import ambient_session
 
+    unit = ambient_session()
+    owned = unit is None
     try:
-        session = get_db_session()
+        session = _own_session() if owned else unit
     except Exception as exc:
         raise VaultStoreError("the document store could not be reached") from exc
-    owned = session is not ambient_session()
     try:
         yield session
         if owned:
@@ -135,6 +169,34 @@ def _filtered(session: Any, *, entity_type=None, entity_id=None, customer_id=Non
 
         found = found.filter(~DocumentRepository._personal_mislaka_clause())
     return found
+
+
+def _shortened(name: str, value: str, width: int) -> str:
+    if name == "original_file_name" and "." in value:
+        extension = "." + value.rsplit(".", 1)[-1]
+        if len(extension) < width:
+            return value[:width - len(extension)] + extension
+    return value[:width]
+
+
+def fitted(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The record as every database keeps it: a label longer than its column is shortened to it.
+
+    PostgreSQL refuses a value longer than its column and SQLite keeps it whole, so the widths are applied here
+    and the record reads the same on both. An owner, an uploader or a filing that does not fit is refused.
+    """
+    from database.models import Document
+
+    fits = dict(record)
+    for column in Document.__table__.columns:
+        width = getattr(column.type, "length", None)
+        value = fits.get(column.name)
+        if not width or not isinstance(value, str) or len(value) <= width:
+            continue
+        if column.name not in LABEL_FIELDS:
+            raise VaultRecordError(f"{column.name} is longer than the {width} characters the register keeps")
+        fits[column.name] = _shortened(column.name, value, width)
+    return fits
 
 
 def load(document_id: str) -> Optional[Dict[str, Any]]:
@@ -208,25 +270,40 @@ def update(document_id: str, updates: Dict[str, Any]) -> bool:
         return True
 
 
+def _held_object(session: Any, key: str) -> Any:
+    """The object row, held until the transaction ends, so an upload and a delete of the same bytes take turns."""
+    from database.vault_models import CustomerVaultObject
+
+    return session.query(CustomerVaultObject).filter(CustomerVaultObject.id == key).with_for_update().first()
+
+
+def _drop_object(session: Any, key: str) -> None:
+    from database.vault_models import CustomerVaultObject, CustomerVaultObjectChunk
+
+    session.query(CustomerVaultObjectChunk).filter(CustomerVaultObjectChunk.object_id == key).delete()
+    session.query(CustomerVaultObject).filter(CustomerVaultObject.id == key).delete()
+
+
 def delete(document_id: str) -> bool:
     """Remove the record, and the bytes when no other record of the same customer holds them."""
     from database.models import Document
-    from database.vault_models import CustomerVaultObject, CustomerVaultObjectChunk
 
     with _session() as session:
         row = session.get(Document, str(document_id or ""))
         if row is None:
             return False
         owner, sha256 = str(row.customer_id or ""), str(row.sha256_checksum or "")
+        key = object_id(owner, sha256)
+        # Held before the record goes. An upload of the same file writes its record first and then waits here,
+        # so either this delete sees that record and keeps the bytes, or the upload finds them gone and writes them.
+        held = _held_object(session, key)
         session.delete(row)
         session.flush()
         others = session.query(Document.id).filter(Document.sha256_checksum == sha256)
         others = others.filter(Document.customer_id == owner) if owner else others.filter(
             (Document.customer_id == "") | (Document.customer_id.is_(None)))
-        if others.first() is None:
-            key = object_id(owner, sha256)
-            session.query(CustomerVaultObjectChunk).filter(CustomerVaultObjectChunk.object_id == key).delete()
-            session.query(CustomerVaultObject).filter(CustomerVaultObject.id == key).delete()
+        if held is not None and others.first() is None:
+            _drop_object(session, key)
         return True
 
 
@@ -244,28 +321,31 @@ def _encrypt(chunk: bytes) -> bytes:
     return token
 
 
-def _put_object(session: Any, customer_id: str, sha256: str, raw: bytes, mime_type: str) -> None:
+def _sealed_chunks(raw: bytes) -> List[bytes]:
+    return [_encrypt(raw[start:start + CHUNK_BYTES]) for start in range(0, len(raw), CHUNK_BYTES)]
+
+
+def _put_object(session: Any, customer_id: str, sha256: str, raw: bytes, mime_type: str,
+                sealed: Optional[List[bytes]] = None) -> None:
     from database.vault_models import CustomerVaultObject, CustomerVaultObjectChunk
 
     key = object_id(customer_id, sha256)
-    existing = session.get(CustomerVaultObject, key)
+    existing = _held_object(session, key)
     if existing is not None:
         # The same file from the same customer is one object. It is not written a second time.
         if str(existing.sha256) != sha256 or int(existing.size_bytes) != len(raw):
             raise VaultIntegrityError("a stored document with this key holds different bytes; it was not replaced")
         return
     digest = hashlib.sha256()
-    chunks = 0
-    for seq, start in enumerate(range(0, len(raw), CHUNK_BYTES)):
-        token = _encrypt(raw[start:start + CHUNK_BYTES])
+    tokens = sealed if sealed is not None else _sealed_chunks(raw)
+    for seq, token in enumerate(tokens):
         digest.update(token)
         session.add(CustomerVaultObjectChunk(object_id=key, seq=seq, payload=token,
                                              chunk_sha256=hashlib.sha256(token).hexdigest()))
-        chunks = seq + 1
     session.add(CustomerVaultObject(
         id=key, customer_id=str(customer_id or ""), sha256=sha256, size_bytes=len(raw),
         mime_type=str(mime_type or "application/octet-stream")[:200], cipher=CIPHER,
-        cipher_sha256=digest.hexdigest(), chunk_count=chunks))
+        cipher_sha256=digest.hexdigest(), chunk_count=len(tokens)))
 
 
 def store_upload(record: Dict[str, Any], raw: bytes) -> None:
@@ -281,11 +361,18 @@ def store_upload(record: Dict[str, Any], raw: bytes) -> None:
     unknown = sorted(set(record) - columns)
     if unknown:
         raise VaultStoreError("the upload record carries " + ", ".join(unknown) + ", which the register cannot keep")
+    owner = str(record.get("customer_id") or "")
+    # Sealed before the transaction opens: the first use of the vault key writes that key on a connection of
+    # its own, which must not wait behind this one. A file the customer already holds is not sealed again.
+    sealed = None if has_object(owner, sha256) else _sealed_chunks(raw)
 
     def write() -> None:
         with _session() as session:
-            _put_object(session, str(record.get("customer_id") or ""), sha256, raw, str(record.get("mime_type") or ""))
+            # The record first: a delete of the last other record of this file then sees this one and keeps the
+            # bytes, or has already removed them and they are written again here.
             session.add(Document(**record))
+            session.flush()
+            _put_object(session, owner, sha256, raw, str(record.get("mime_type") or ""), sealed)
 
     try:
         write()

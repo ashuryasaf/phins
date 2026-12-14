@@ -607,7 +607,7 @@ def test_sealed_bytes_that_fail_their_checksum_are_withheld_and_not_rewritten(du
     service = _durable_service(durable_documents / "docs")
     upload = service.upload_document(file_name="scan.dcm", file_data_b64=base64.b64encode(LONG_FILE).decode(),
                                      customer_id="CUST-D6", skip_processing=True)
-    chunk = _vault_rows(CustomerVaultObjectChunk)[2]
+    chunk = next(row for row in _vault_rows(CustomerVaultObjectChunk) if row.seq == 2)
     damaged = bytes(chunk.payload)[:-1] + bytes([bytes(chunk.payload)[-1] ^ 1])
     from database import get_db_session
     session = get_db_session()
@@ -626,7 +626,7 @@ def test_sealed_bytes_that_fail_their_checksum_are_withheld_and_not_rewritten(du
     with pytest.raises(ValueError):
         service.run_enrichment(upload.document_id)
     # Reported, not repaired: the damaged row is as it was and no disk copy was written from it.
-    assert bytes(_vault_rows(CustomerVaultObjectChunk)[2].payload) == damaged
+    assert [bytes(row.payload) for row in _vault_rows(CustomerVaultObjectChunk) if row.seq == 2] == [damaged]
     assert not os.path.exists(upload.storage_path)
 
 
@@ -725,6 +725,116 @@ def test_hard_delete_removes_the_bytes_only_with_the_last_record_that_holds_them
     assert base64.b64decode(service.get_document(second.document_id, include_data=True)["data"]) == b"held twice"
     assert service.delete_document(second.document_id, hard=True) is True
     assert _vault_rows(CustomerVaultObject) == []
+
+
+def _document_ids():
+    """What is committed in the register, read on a connection of its own."""
+    from sqlalchemy import text
+
+    from database import get_engine
+
+    with get_engine().connect() as connection:
+        return sorted(row[0] for row in connection.execute(text("SELECT id FROM documents")))
+
+
+def _callers_row(row_id: str):
+    from database.models import Document
+
+    return Document(id=row_id, file_name=row_id, original_file_name="callers.txt", mime_type="text/plain",
+                    file_size=1, storage_path="/nowhere", sha256_checksum="0" * 64)
+
+
+def test_the_store_does_not_commit_undo_or_detach_the_work_its_caller_has_open(durable_documents, monkeypatch):
+    import security.vault
+    from database import get_db_session
+
+    service = _durable_service(durable_documents / "docs")
+    session = get_db_session()  # the session every caller on this thread is handed
+    try:
+        undone = _callers_row("DOC-CALLER-UNDONE")
+        session.add(undone)
+        upload = service.upload_document(file_name="note.txt", file_data_b64=_b64("stored"), customer_id="CUST-D13",
+                                         skip_processing=True)
+        assert base64.b64decode(service.get_document(upload.document_id, include_data=True)["data"]) == b"stored"
+        assert service.list_documents(customer_id="CUST-D13")["total"] == 1
+        assert service.verify_integrity(upload.document_id)["valid"] is True
+        assert undone in session
+        session.rollback()
+        assert _document_ids() == [upload.document_id]
+
+        kept = _callers_row("DOC-CALLER-KEPT")
+        session.add(kept)
+        with monkeypatch.context() as patched:
+            patched.setattr(security.vault, "encrypt_bytes", lambda data: None)  # no vault key
+            with pytest.raises(DocumentStorageError):
+                service.upload_document(file_name="other.txt", file_data_b64=_b64("refused"),
+                                        customer_id="CUST-D13", skip_processing=True)
+        assert service.delete_document(upload.document_id, hard=True) is True
+        assert kept in session
+        session.commit()
+        assert _document_ids() == ["DOC-CALLER-KEPT"]
+    finally:
+        session.close()
+
+
+def test_an_upload_that_meets_the_delete_of_the_last_record_of_the_same_file_keeps_its_bytes(
+        durable_documents, monkeypatch):
+    import threading
+
+    service = _durable_service(durable_documents / "docs")
+    content = b"deleted and uploaded at the same moment"
+    kwargs = dict(file_name="same.txt", file_data_b64=base64.b64encode(content).decode(), customer_id="CUST-D14",
+                  skip_processing=True)
+    first = service.upload_document(**kwargs)
+    dropped, proceed = threading.Event(), threading.Event()
+    drop = vault_objects._drop_object
+
+    def drop_and_wait(session, key):
+        drop(session, key)
+        dropped.set()  # the delete has removed the bytes and has not committed
+        proceed.wait(10)
+
+    monkeypatch.setattr(vault_objects, "_drop_object", drop_and_wait)
+    results = {}
+    deleting = threading.Thread(
+        target=lambda: results.update(deleted=service.delete_document(first.document_id, hard=True)))
+    uploading = threading.Thread(target=lambda: results.update(second=service.upload_document(**kwargs)))
+    deleting.start()
+    assert dropped.wait(10)
+    uploading.start()
+    time.sleep(0.5)  # the upload has met the delete
+    proceed.set()
+    deleting.join(30)
+    uploading.join(30)
+
+    assert results["deleted"] is True
+    second = results["second"]
+    assert vault_objects.read_object("CUST-D14", second.sha256) == (vault_objects.OK, content)
+    elsewhere = _durable_service(durable_documents / "elsewhere")  # no disk copy to fall back on
+    assert base64.b64decode(elsewhere.get_document(second.document_id, include_data=True)["data"]) == content
+    assert elsewhere.get_document(first.document_id) is None
+
+
+def test_a_long_label_is_shortened_to_what_the_register_keeps_and_a_long_owner_is_refused(durable_documents):
+    service = _durable_service(durable_documents / "docs")
+    upload = service.upload_document(
+        file_name="scan-" + "x" * 600 + ".txt", file_data_b64=_b64("long labels"),
+        mime_type="text/plain; note=" + "m" * 300, document_type="t" * 150, description="d" * 5000,
+        customer_id="CUST-D15", skip_processing=True)
+    assert upload.mime_type == ("text/plain; note=" + "m" * 300)[:200]
+    shutil.rmtree(durable_documents / "docs")
+    record = _durable_service(durable_documents / "elsewhere").get_document(upload.document_id, include_data=True)
+    assert record["original_file_name"] == "scan-" + "x" * 491 + ".txt"
+    assert record["mime_type"] == ("text/plain; note=" + "m" * 300)[:200]
+    assert record["document_type"] == "t" * 100 and record["description"] == "d" * 5000
+    assert base64.b64decode(record["data"]) == b"long labels" and record["customer_id"] == "CUST-D15"
+
+    for field, value in (("customer_id", "CUST-" + "9" * 46), ("uploaded_by", "u" * 101), ("entity_id", "E" * 121)):
+        with pytest.raises(DocumentStorageError, match=field):
+            service.upload_document(file_name="note.txt", file_data_b64=_b64("refused for " + field),
+                                    skip_processing=True, **{field: value})
+    assert _document_ids() == [upload.document_id]
+    assert not any(files for _dir, _dirs, files in os.walk(durable_documents / "docs"))
 
 
 def test_an_update_cannot_change_who_owns_an_upload_or_what_it_holds(durable_documents):

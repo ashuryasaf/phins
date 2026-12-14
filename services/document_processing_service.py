@@ -358,7 +358,7 @@ class DocumentProcessingService:
             document_id=doc_id,
             file_name=safe_name,
             file_size=len(raw_bytes),
-            mime_type=resolved_mime,
+            mime_type=doc_record['mime_type'],
             sha256=sha256,
             category=resolved_category,
             status='processed' if extracted else status,
@@ -781,6 +781,7 @@ class DocumentProcessingService:
         vault = self._vault()
         if vault is not None:
             try:
+                doc.update(vault.fitted(doc))
                 vault.store_upload(doc, raw_bytes or b'')
             except vault.VaultStoreError as exc:
                 logger.error(f"Durable store refused {doc.get('id')}: {exc}")
