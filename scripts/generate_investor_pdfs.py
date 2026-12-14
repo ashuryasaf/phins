@@ -195,6 +195,12 @@ DOCUMENTS = [
      'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.pdf',
      'PHINS × Swiss Re ישראל — מצגת הפגישה ותסריט הסרט (16 בדצמבר 2026) · '
      'מר הלל דמלין, מנכ"ל אזורי ישראל'),
+    ('investor-docs/phins-platform-one-pager.md',
+     'investor-docs/phins-platform-one-pager.pdf',
+     'PHINS — The Platform in One Page'),
+    ('investor-docs/phins-platform-one-pager.he.md',
+     'investor-docs/phins-platform-one-pager.he.pdf',
+     'PHINS — הפלטפורמה בעמוד אחד'),
 ]
 
 # Meeting briefs that also ship a self-contained HTML edition on the
@@ -263,6 +269,21 @@ DESIGNED_BRIEFS = {
         'footer': 'PHINS · סודי · מצגת הפגישה עם Swiss Re ישראל · 16 בדצמבר 2026 · ברירות המחדל הקנוניות של unified-2026.10-v1 · התרחישים מסומנים',
         'lang': 'he',
     },
+    # The investor one-pager states no figure and no term, so its letterhead
+    # lines carry none either (no date, no plan version).
+    'investor-docs/phins-platform-one-pager.md': {
+        'html': 'investor-docs/phins-platform-one-pager.html',
+        'eyebrow': 'Platform overview · for prospective investors',
+        'subtitle': 'Personal Health Insurance & Savings · the elements of the platform',
+        'footer': 'PHINS · Confidential · Platform overview for prospective investors · no figures and no terms · not an offer of securities or of insurance',
+    },
+    'investor-docs/phins-platform-one-pager.he.md': {
+        'html': 'investor-docs/phins-platform-one-pager.he.html',
+        'eyebrow': 'סקירת הפלטפורמה · למשקיעים פוטנציאליים',
+        'subtitle': 'ביטוח בריאות אישי וחיסכון · מרכיבי הפלטפורמה',
+        'footer': 'PHINS · סודי · סקירת הפלטפורמה למשקיעים פוטנציאליים · ללא נתונים מספריים וללא תנאים · אינו הצעה של ניירות ערך או של ביטוח',
+        'lang': 'he',
+    },
 }
 
 # Sources rendered right-to-left (Hebrew). RTL documents use a Hebrew-capable
@@ -277,6 +298,7 @@ RTL_DOCUMENTS = {
     'investor-docs/aspire-invest-nda-sep2026-he.md',
     'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md',
     'investor-docs/nba-law-legal-services-request-22nov2026.he.md',
+    'investor-docs/phins-platform-one-pager.he.md',
 }
 
 # Candidate Hebrew-capable fonts (first hit wins). DejaVu Sans covers the
