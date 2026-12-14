@@ -65489,6 +65489,15 @@ For claims or questions, please contact:
                 from services.savings_pipeline_service import named_row_lock
                 with named_row_lock(f"savings:{account_id}"):
                     result = portfolio_service.sell_asset(account_id, symbol, quantity, quote=quote)
+                if result.get('code') == 'no_live_price' and quote.get('reason') == 'not_read':
+                    # The holding came to cover the sale after it was looked
+                    # at, so no quote had been read for it. It is read now.
+                    quote = customer_trade_quote(symbol)
+                    if quote.get('ok'):
+                        with named_row_lock(f"savings:{account_id}"):
+                            result = portfolio_service.sell_asset(account_id, symbol, quantity, quote=quote)
+                    else:
+                        result = no_live_price(quote, symbol)
                 
                 if result.get('success') and audit:
                     try:
