@@ -29,6 +29,8 @@ def no_live_price(quote: Optional[Dict[str, Any]], symbol: Any = "") -> Dict[str
         "code": "no_live_price",
         "symbol": wanted,
         "reason": quote.get("reason") or "no_quote",
+        # The date of the last price there is, when the refusal is for its age.
+        **({"last_price_date": quote["date"]} if quote.get("date") else {}),
     }
 
 
@@ -351,10 +353,11 @@ class MarketDataService:
         """The dated live quote a buy or sell of ``symbol`` is priced from, or why there is none.
 
         ``ok`` is true only for a price a provider returned on this read (within
-        the quote cache) that passed the integrity checks and says when the
-        market made it: the market date of a security or a currency, the time
-        of the last update of a crypto price. A held last-good price, a price
-        from an earlier session, and a price with no date are not that.
+        the quote cache) that passed the integrity checks and that the market
+        made now: a security or a currency price dated today (UTC), a crypto
+        price last updated within ``MAX_TRADE_QUOTE_AGE_SECONDS``. A held
+        last-good price, the close of an earlier session, and a price with no
+        date are not that.
         """
         wanted = str(symbol or "").strip().upper()
         return self.trade_quotes([wanted]).get(wanted) or self._no_trade_quote(wanted, "no_symbol")
@@ -386,9 +389,19 @@ class MarketDataService:
         if price is None or price <= 0:
             return self._no_trade_quote(symbol, "no_quote", quote)
         market_date = str(quote.get("date") or "")[:10]
-        if self._age_days(market_date) is None:
+        age_days = self._age_days(market_date)
+        if age_days is None:
             return self._no_trade_quote(symbol, "undated", quote)
-        if quote.get("asset_class") == "crypto":
+        if quote.get("asset_class") != "crypto":
+            # A security or a currency is quoted by market date. The quote is
+            # live only on that date: the close of an earlier session, however
+            # recent, is the last price and not a live one. A market east of
+            # UTC can already be on tomorrow's date.
+            if age_days > 0:
+                return self._no_trade_quote(symbol, "earlier_session", quote)
+            if age_days < -1:
+                return self._no_trade_quote(symbol, "undated", quote)
+        else:
             try:
                 quoted_at = datetime.fromisoformat(str(quote.get("quoted_at") or ""))
             except ValueError:

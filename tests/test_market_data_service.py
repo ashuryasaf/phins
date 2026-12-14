@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services.market_data_service import MarketDataService
+from services.market_data_service import MarketDataService, no_live_price
 
 
 def _day(days_ago: int = 0) -> str:
@@ -464,6 +464,31 @@ def test_a_price_from_an_earlier_session_is_not_a_trade_quote(monkeypatch):
 
     assert quote == {"ok": False, "symbol": "SPY", "reason": "earlier_session",
                      "status": "stale", "date": _day(13), "source": "stooq"}
+
+
+@pytest.mark.parametrize("days_ago", [1, 3])
+def test_the_close_of_a_recent_session_is_shown_but_is_not_a_trade_quote(monkeypatch, days_ago):
+    """Yesterday's close, or Friday's on a Sunday, is still the price on the screen. It does not fill a trade."""
+    service = MarketDataService(cache_ttl_seconds=0)
+    _alpaca_with(monkeypatch, [])
+    monkeypatch.setattr("services.market_data_service.requests.get",
+                        _answer(_stooq("SPY.US", _day(days_ago), 738.40)))
+
+    quote = service.trade_quote("SPY")
+
+    assert quote == {"ok": False, "symbol": "SPY", "reason": "earlier_session",
+                     "status": "ok", "date": _day(days_ago), "source": "stooq"}
+    refused = no_live_price(quote, "SPY")
+    assert refused["code"] == "no_live_price" and refused["reason"] == "earlier_session"
+    assert refused["last_price_date"] == _day(days_ago)
+    assert service.get_multi_asset_quotes(["SPY"])["prices"] == {"SPY": 738.40}
+
+
+def test_a_refusal_with_no_price_at_all_names_no_date():
+    assert no_live_price({"ok": False, "symbol": "SPY", "reason": "no_quote"}) == {
+        "success": False, "error": "No live price is available for SPY. The trade was not made.",
+        "code": "no_live_price", "symbol": "SPY", "reason": "no_quote",
+    }
 
 
 def test_a_held_last_good_price_is_not_a_trade_quote(monkeypatch):
