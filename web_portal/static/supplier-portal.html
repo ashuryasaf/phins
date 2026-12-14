@@ -588,6 +588,7 @@
     <div class="tabs">
       <div class="tab active" data-tab="offers" data-he="ההצעות שלי">My Offers</div>
       <div class="tab" data-tab="orders" data-he="הזמנות">Orders</div>
+      <div class="tab" data-tab="delivery-jobs" id="tab-btn-delivery-jobs" hidden data-he="משרות משלוח">Delivery jobs</div>
       <div class="tab" data-tab="settlements" data-he="תשלומים">Settlements</div>
       <div class="tab" data-tab="profile" data-he="פרופיל">Profile</div>
       <button class="tab" type="button" data-tab="storyboards" data-he="לוחות סיפור">Storyboards</button>
@@ -611,6 +612,23 @@
     <div class="tab-content active" id="tab-offers">
       <div class="offer-grid" id="offers-grid">
         <!-- Populated dynamically -->
+      </div>
+    </div>
+
+    <!-- Tab: Delivery jobs (courier bidding board) -->
+    <div class="tab-content" id="tab-delivery-jobs">
+      <div class="card">
+        <div class="filter-row" style="display:flex; gap:12px; margin-bottom:16px; align-items:center; flex-wrap:wrap;">
+          <p class="muted-text" style="margin:0; flex:1;">Open customer delivery windows near you. Place a bid, then update status once you are assigned.</p>
+          <button class="btn btn-outline" type="button" onclick="refreshDeliveryJobs()">Refresh</button>
+        </div>
+        <div id="delivery-jobs-status" class="muted-text" style="margin-bottom:12px;">Loading delivery jobs…</div>
+        <h3 style="margin:0 0 10px 0;">Open for bidding</h3>
+        <div id="delivery-open-jobs" class="offer-grid"></div>
+        <h3 style="margin:24px 0 10px 0;">Assigned to you</h3>
+        <div id="delivery-assigned-jobs" class="offer-grid"></div>
+        <h3 style="margin:24px 0 10px 0;">Your bids</h3>
+        <div id="delivery-my-bids" class="offer-grid"></div>
       </div>
     </div>
 
@@ -1146,7 +1164,7 @@
 
     function selectSupplierPortalTab(tabId) {
       const normalized = String(tabId || '').trim().toLowerCase();
-      const allowedTabs = new Set(['offers', 'orders', 'settlements', 'profile', 'storyboards']);
+      const allowedTabs = new Set(['offers', 'orders', 'delivery-jobs', 'settlements', 'profile', 'storyboards']);
       const targetTab = allowedTabs.has(normalized) ? normalized : 'offers';
       const targetButton = document.querySelector(`.tab[data-tab="${targetTab}"]`);
       const targetPanel = document.getElementById('tab-' + targetTab);
@@ -1156,6 +1174,209 @@
       targetButton.classList.add('active');
       targetPanel.classList.add('active');
       if (targetTab === 'storyboards') window.SupplierStoryboards.open();
+      if (targetTab === 'delivery-jobs') refreshDeliveryJobs();
+    }
+
+    function isDeliverySupplier(profile) {
+      const type = String((profile && profile.supplier_type) || (currentSupplier && currentSupplier.supplier_type) || '').toLowerCase();
+      if (!type) return null;
+      return type === 'delivery';
+    }
+
+    function setDeliveryJobsTabVisible(visible) {
+      const btn = document.getElementById('tab-btn-delivery-jobs');
+      if (!btn) return;
+      btn.hidden = !visible;
+      if (!visible && btn.classList.contains('active')) {
+        selectSupplierPortalTab('offers');
+      }
+    }
+
+    function deliveryLocationLine(location) {
+      if (!location || typeof location !== 'object') return '—';
+      return [location.address, location.city, location.state, location.country]
+        .filter(Boolean)
+        .map(part => esc(part))
+        .join(', ') || '—';
+    }
+
+    function deliveryJobEmpty(message) {
+      return `<div class="muted-text" style="padding:12px 0;">${esc(message)}</div>`;
+    }
+
+    function renderOpenDeliveryJob(job) {
+      const requestId = esc(job.request_id || '');
+      const maxPrice = job.max_price == null ? '—' : formatCurrency(job.max_price);
+      const distance = job.distance_to_pickup_km == null ? '' : `${Number(job.distance_to_pickup_km).toFixed(1)} km to pickup`;
+      const alreadyBid = !!(job.my_bid && job.my_bid.bid_id);
+      return `
+        <article class="offer-card" data-request-id="${requestId}">
+          <h4>${esc(job.package_description || 'Delivery job')}</h4>
+          <div class="category">${esc(String(job.priority || 'standard').replace(/_/g, ' '))} · max ${maxPrice}${distance ? ` · ${esc(distance)}` : ''}</div>
+          <div style="font-size:12px;color:#666;margin:8px 0;">Pickup: ${deliveryLocationLine(job.pickup_location)}</div>
+          <div style="font-size:12px;color:#666;margin:0 0 8px 0;">Drop-off: ${deliveryLocationLine(job.delivery_location)}</div>
+          <div class="stats">
+            <span>Ends ${esc(job.bidding_ends_at || '—')}</span>
+            <span>${esc(job.request_id || '')}</span>
+          </div>
+          ${alreadyBid ? `<p class="muted-text" style="margin:8px 0 0 0;">You already bid ${formatCurrency(job.my_bid.bid_price)} (${esc(job.my_bid.status || '')}).</p>` : `
+          <form class="delivery-bid-form" onsubmit="return submitDeliveryBid(event, '${requestId}')" style="margin-top:10px; display:grid; gap:8px;">
+            <label style="font-size:12px;">Bid price
+              <input type="number" name="bid_price" min="0" step="0.01" required placeholder="0.00" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;">
+            </label>
+            <label style="font-size:12px;">Estimated pickup (ISO or local)
+              <input type="datetime-local" name="pickup_at" required style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;">
+            </label>
+            <label style="font-size:12px;">Estimated delivery
+              <input type="datetime-local" name="delivery_at" required style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;">
+            </label>
+            <label style="font-size:12px;">Vehicle
+              <select name="vehicle_type" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;">
+                <option value="van">Van</option>
+                <option value="car">Car</option>
+                <option value="bike">Bike</option>
+                <option value="walk">Walk</option>
+                <option value="refrigerated">Refrigerated</option>
+              </select>
+            </label>
+            <button type="submit" class="btn btn-primary">Place bid</button>
+          </form>`}
+        </article>`;
+    }
+
+    function renderAssignedDeliveryJob(job) {
+      const requestId = esc(job.request_id || '');
+      const status = esc(job.status || '');
+      return `
+        <article class="offer-card" data-request-id="${requestId}">
+          <h4>${esc(job.package_description || 'Assigned delivery')}</h4>
+          <div class="category">Status: ${status}</div>
+          <div style="font-size:12px;color:#666;margin:8px 0;">Pickup: ${deliveryLocationLine(job.pickup_location)}</div>
+          <div style="font-size:12px;color:#666;margin:0 0 8px 0;">Drop-off: ${deliveryLocationLine(job.delivery_location)}</div>
+          <div class="actions" style="display:flex; flex-wrap:wrap; gap:8px;">
+            <button type="button" class="btn btn-outline" onclick="updateDeliveryJobStatus('${requestId}', 'picked_up')">Picked up</button>
+            <button type="button" class="btn btn-outline" onclick="updateDeliveryJobStatus('${requestId}', 'in_transit')">In transit</button>
+            <button type="button" class="btn btn-outline" onclick="updateDeliveryJobStatus('${requestId}', 'out_for_delivery')">Out for delivery</button>
+            <button type="button" class="btn btn-primary" onclick="updateDeliveryJobStatus('${requestId}', 'delivered')">Delivered</button>
+          </div>
+        </article>`;
+    }
+
+    function renderMyDeliveryBid(job) {
+      const bid = job.my_bid || {};
+      return `
+        <article class="offer-card">
+          <h4>${esc(job.package_description || job.request_id || 'Bid')}</h4>
+          <div class="category">${formatCurrency(bid.bid_price)} · ${esc(bid.status || '')}</div>
+          <div class="stats">
+            <span>Request ${esc(job.request_id || '')}</span>
+            <span>${esc(job.status || '')}</span>
+          </div>
+        </article>`;
+    }
+
+    async function refreshDeliveryJobs() {
+      const statusEl = document.getElementById('delivery-jobs-status');
+      const openEl = document.getElementById('delivery-open-jobs');
+      const assignedEl = document.getElementById('delivery-assigned-jobs');
+      const bidsEl = document.getElementById('delivery-my-bids');
+      if (!openEl || !assignedEl || !bidsEl) return;
+      const deliverySupplier = isDeliverySupplier(currentSupplier);
+      if (deliverySupplier === null) {
+        if (statusEl) statusEl.textContent = 'Loading delivery jobs…';
+        return;
+      }
+      if (!deliverySupplier) {
+        setDeliveryJobsTabVisible(false);
+        if (statusEl) statusEl.textContent = 'Delivery jobs are for approved delivery suppliers.';
+        openEl.innerHTML = '';
+        assignedEl.innerHTML = '';
+        bidsEl.innerHTML = '';
+        return;
+      }
+      setDeliveryJobsTabVisible(true);
+      if (statusEl) statusEl.textContent = 'Loading delivery jobs…';
+      try {
+        const data = await apiGet('/api/delivery/my-jobs');
+        if (!data || data.success === false) {
+          throw new Error((data && data.error) || 'Could not load delivery jobs');
+        }
+        const openJobs = data.open_jobs || [];
+        const assigned = data.assigned_jobs || [];
+        const myBids = data.my_bids || [];
+        if (statusEl) {
+          statusEl.textContent = `${openJobs.length} open · ${assigned.length} assigned · ${myBids.length} bid(s)`;
+        }
+        openEl.innerHTML = openJobs.length
+          ? openJobs.map(renderOpenDeliveryJob).join('')
+          : deliveryJobEmpty('No open delivery windows in your service area right now.');
+        assignedEl.innerHTML = assigned.length
+          ? assigned.map(renderAssignedDeliveryJob).join('')
+          : deliveryJobEmpty('No assigned deliveries yet.');
+        bidsEl.innerHTML = myBids.length
+          ? myBids.map(renderMyDeliveryBid).join('')
+          : deliveryJobEmpty('You have not placed a bid yet.');
+      } catch (e) {
+        if (statusEl) statusEl.textContent = e.message || 'Failed to load delivery jobs';
+        openEl.innerHTML = deliveryJobEmpty('Could not load open jobs.');
+        assignedEl.innerHTML = '';
+        bidsEl.innerHTML = '';
+      }
+    }
+
+    function localInputToIso(value) {
+      const raw = String(value || '').trim();
+      if (!raw) return '';
+      const parsed = new Date(raw);
+      if (Number.isNaN(parsed.getTime())) return raw;
+      return parsed.toISOString();
+    }
+
+    async function submitDeliveryBid(event, requestId) {
+      event.preventDefault();
+      const form = event.target;
+      if (!form) return false;
+      const bidPrice = parseFloat(form.bid_price && form.bid_price.value);
+      const pickupAt = localInputToIso(form.pickup_at && form.pickup_at.value);
+      const deliveryAt = localInputToIso(form.delivery_at && form.delivery_at.value);
+      const vehicleType = (form.vehicle_type && form.vehicle_type.value) || 'van';
+      if (!requestId || !Number.isFinite(bidPrice) || bidPrice < 0 || !pickupAt || !deliveryAt) {
+        alert('Enter a bid price and pickup / delivery times.');
+        return false;
+      }
+      try {
+        const result = await apiPost('/api/delivery/bid', {
+          request_id: requestId,
+          bid_price: bidPrice,
+          estimated_pickup_time: pickupAt,
+          estimated_delivery_time: deliveryAt,
+          vehicle_type: vehicleType
+        });
+        if (!result || result.error) {
+          throw new Error((result && result.error) || 'Bid was refused');
+        }
+        alert('Bid submitted.');
+        await refreshDeliveryJobs();
+      } catch (e) {
+        alert(e.message || 'Bid failed');
+      }
+      return false;
+    }
+
+    async function updateDeliveryJobStatus(requestId, status) {
+      if (!requestId || !status) return;
+      try {
+        const result = await apiPost('/api/delivery/update-status', {
+          request_id: requestId,
+          status: status
+        });
+        if (!result || result.error) {
+          throw new Error((result && result.error) || 'Status update refused');
+        }
+        await refreshDeliveryJobs();
+      } catch (e) {
+        alert(e.message || 'Status update failed');
+      }
     }
 
     function getSupplierPortalRequestedTab() {
@@ -1190,6 +1411,10 @@
         
         document.getElementById('company-name').textContent = data.company_name || 'Your Company';
         document.getElementById('supplier-type').textContent = formatSupplierType(data.supplier_type);
+        setDeliveryJobsTabVisible(isDeliverySupplier(data) === true);
+        if (isDeliverySupplier(data) === true) {
+          refreshDeliveryJobs();
+        }
         
         // Stats
         document.getElementById('stat-orders').textContent = data.total_orders || 0;
