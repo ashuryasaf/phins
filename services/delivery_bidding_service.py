@@ -101,25 +101,51 @@ def delivery_jobs_board_url() -> str:
     return f"{str(base).rstrip('/')}/supplier-portal.html?tab=delivery-jobs"
 
 
+def location_area_summary(location: 'GeoLocation') -> Dict[str, Any]:
+    """City-level area only — no street, postal code, or exact coordinates.
+
+    Open bidding and courier alerts must not disclose health-wallet drop-off
+    streets; full ``GeoLocation.to_dict()`` is for the assigned courier.
+    """
+    return {
+        'city': location.city or '',
+        'state': location.state or '',
+        'country': location.country or '',
+        'address': '',
+        'postal_code': '',
+        'latitude': None,
+        'longitude': None,
+        'detail': 'area',
+    }
+
+
+def package_public_label(request: 'DeliveryRequest') -> str:
+    """Generic package label for pre-award disclosure (no free-text description)."""
+    if request.medical_item:
+        return 'Health wallet medical delivery'
+    return 'Health wallet delivery'
+
+
 def default_delivery_job_notifier(supplier: Dict[str, Any], request: 'DeliveryRequest',
                                   board_url: str) -> Optional[Dict[str, Any]]:
     """Email an eligible delivery supplier that a bidding window opened (fail-open)."""
     email = str(supplier.get('contact_email') or supplier.get('email') or '').strip()
     if not email or '@' not in email:
         return {'success': False, 'skipped': True, 'reason': 'no_email'}
-    pickup = request.pickup_location
-    delivery = request.delivery_location
+    pickup = location_area_summary(request.pickup_location)
+    delivery = location_area_summary(request.delivery_location)
     subject = f"PHINS delivery job open · {request.request_id}"
     body = (
         f"A customer opened a delivery bidding window.\n\n"
         f"Request: {request.request_id}\n"
         f"Order: {request.order_id}\n"
-        f"Package: {request.package_description or 'Health wallet purchase'}\n"
+        f"Package: {package_public_label(request)}\n"
         f"Priority: {request.priority.value}\n"
         f"Max bid: ${request.max_price if request.max_price is not None else '—'}\n"
-        f"Pickup: {pickup.address or ''} {pickup.city or ''} {pickup.state or ''}\n"
-        f"Drop-off: {delivery.address or ''} {delivery.city or ''} {delivery.state or ''}\n"
+        f"Pickup area: {pickup.get('city') or '—'} {pickup.get('state') or ''}\n"
+        f"Drop-off area: {delivery.get('city') or '—'} {delivery.get('state') or ''}\n"
         f"Bidding ends: {request.bidding_ends_at or '—'}\n\n"
+        f"Street addresses are shown only after your bid is selected.\n"
         f"Open the Delivery jobs board to place a bid:\n{board_url}\n"
     )
     try:
@@ -1003,20 +1029,32 @@ class DeliveryBiddingService:
         thread.start()
 
     def _job_card(self, request: DeliveryRequest, *, distance_km: Optional[float] = None,
-                  my_bid: Optional[DeliveryBid] = None) -> Dict[str, Any]:
+                  my_bid: Optional[DeliveryBid] = None,
+                  reveal_street: bool = False) -> Dict[str, Any]:
+        if reveal_street:
+            pickup = request.pickup_location.to_dict()
+            delivery = request.delivery_location.to_dict()
+            package_description = request.package_description
+            medical_item = request.medical_item
+        else:
+            pickup = location_area_summary(request.pickup_location)
+            delivery = location_area_summary(request.delivery_location)
+            package_description = package_public_label(request)
+            medical_item = None
         card = {
             'request_id': request.request_id,
             'order_id': request.order_id,
             'status': request.status.value,
             'priority': request.priority.value,
-            'package_description': request.package_description,
+            'package_description': package_description,
             'package_weight_kg': request.package_weight_kg,
-            'medical_item': request.medical_item,
+            'medical_item': medical_item,
             'max_price': request.max_price,
             'bidding_ends_at': request.bidding_ends_at,
             'latest_delivery': request.latest_delivery,
-            'pickup_location': request.pickup_location.to_dict(),
-            'delivery_location': request.delivery_location.to_dict(),
+            'pickup_location': pickup,
+            'delivery_location': delivery,
+            'location_detail': 'street' if reveal_street else 'area',
             'assigned_supplier_id': request.assigned_supplier_id,
             'selected_bid_id': request.selected_bid_id,
             'distance_to_pickup_km': distance_km,
@@ -1060,8 +1098,12 @@ class DeliveryBiddingService:
                 self._close_bidding_window(request, now)
 
             my_bid = bids_by_request.get(request.request_id)
+            # Street addresses only for the assigned courier; open bids and
+            # losing bidders see city/area only (matches nearby geohash privacy).
+            reveal_for_me = request.assigned_supplier_id == supplier_id
             if my_bid is not None:
-                my_bids.append(self._job_card(request, my_bid=my_bid))
+                my_bids.append(self._job_card(
+                    request, my_bid=my_bid, reveal_street=reveal_for_me))
 
             if request.assigned_supplier_id == supplier_id:
                 # Active fulfilment only — terminal jobs stay on my_bids history.
@@ -1071,7 +1113,8 @@ class DeliveryBiddingService:
                     DeliveryStatus.IN_TRANSIT,
                     DeliveryStatus.OUT_FOR_DELIVERY,
                 ):
-                    assigned_jobs.append(self._job_card(request, my_bid=my_bid))
+                    assigned_jobs.append(self._job_card(
+                        request, my_bid=my_bid, reveal_street=True))
                 continue
 
             if request.status != DeliveryStatus.BIDDING_OPEN:
@@ -1079,7 +1122,8 @@ class DeliveryBiddingService:
             eligible, distance_km, _radius = self._is_supplier_eligible(supplier, request)
             if not eligible:
                 continue
-            open_jobs.append(self._job_card(request, distance_km=distance_km, my_bid=my_bid))
+            open_jobs.append(self._job_card(
+                request, distance_km=distance_km, my_bid=my_bid, reveal_street=False))
 
         open_jobs.sort(key=lambda row: (
             row.get('distance_to_pickup_km') is None,

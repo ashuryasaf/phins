@@ -284,11 +284,15 @@ class TestSupplierDistance:
         notices = []
 
         def _notify(supplier, request, board_url):
+            # Real notifier path is exercised separately; stub records area-only intent.
+            from services.delivery_bidding_service import location_area_summary, package_public_label
             notices.append({
                 'supplier_id': supplier.get('supplier_id'),
                 'board_url': board_url,
                 'request_id': request.request_id,
                 'has_email': bool(supplier.get('contact_email')),
+                'pickup_area': location_area_summary(request.pickup_location),
+                'package': package_public_label(request),
             })
             if not supplier.get('contact_email'):
                 return {'success': False, 'skipped': True, 'reason': 'no_email'}
@@ -308,6 +312,9 @@ class TestSupplierDistance:
         assert not thread.is_alive()
         assert len(notices) == result['eligible_suppliers_count']
         assert any(n['supplier_id'] == 'SUP-NYC' for n in notices)
+        assert all(n['pickup_area'].get('address') == '' for n in notices)
+        assert all(n['pickup_area'].get('latitude') is None for n in notices)
+        assert all('Main St' not in n['package'] for n in notices)
         opened = [e for e in svc.outbox_events if e['event_type'] == BIDDING_OPENED_EVENT]
         assert len(opened) == 1
         assert opened[0]['aggregate_id'] == result['request_id']
@@ -323,6 +330,13 @@ class TestSupplierDistance:
         board = svc.jobs_for_supplier('SUP-NYC')
         assert board['success'] and board['delivery_supplier'] is True
         assert rid in [j['request_id'] for j in board['open_jobs']]
+        open_row = next(j for j in board['open_jobs'] if j['request_id'] == rid)
+        # Pre-award: city/area only — no street or exact coordinates.
+        assert open_row['location_detail'] == 'area'
+        assert open_row['pickup_location'].get('address') in ('', None)
+        assert open_row['pickup_location'].get('latitude') is None
+        assert open_row['delivery_location'].get('postal_code') in ('', None)
+        assert open_row['medical_item'] is None
         assert 'SUP-LA' not in [  # LA is out of radius; its board stays empty for this NYC job
             j['request_id'] for j in svc.jobs_for_supplier('SUP-LA')['open_jobs']
         ]
@@ -334,12 +348,17 @@ class TestSupplierDistance:
         open_row = next(j for j in after_bid['open_jobs'] if j['request_id'] == rid)
         assert open_row['my_bid']['bid_id'] == bid['bid_id']
         assert after_bid['my_bids'][0]['my_bid']['bid_id'] == bid['bid_id']
+        assert after_bid['my_bids'][0]['location_detail'] == 'area'
 
         selected = svc.select_bid(rid, bid['bid_id'])
         assert selected['success']
         assigned = svc.jobs_for_supplier('SUP-NYC')
         assert rid in [j['request_id'] for j in assigned['assigned_jobs']]
         assert rid not in [j['request_id'] for j in assigned['open_jobs']]
+        assigned_row = next(j for j in assigned['assigned_jobs'] if j['request_id'] == rid)
+        assert assigned_row['location_detail'] == 'street'
+        assert assigned_row['pickup_location'].get('latitude') is not None
+        assert assigned['my_bids'][0]['location_detail'] == 'street'
 
         clinic = _supplier('Clinic', supplier_type='healthcare_provider')
         svc.suppliers['SUP-CLINIC'] = clinic
@@ -364,6 +383,38 @@ class TestSupplierDistance:
         assert supplier.get('total_orders', 0) == orders_after
         assert supplier.get('total_revenue', 0) == revenue_after
         assert svc.delivery_requests[rid].supplier_payment_posted is True
+
+    def test_open_window_email_uses_area_not_street(self, svc, monkeypatch):
+        captured = {}
+
+        class _FakeResult:
+            success = True
+
+            def to_dict(self):
+                return {'success': True}
+
+        class _FakeService:
+            def send(self, request):
+                captured['subject'] = request.subject
+                captured['content'] = request.content
+                return _FakeResult()
+
+        monkeypatch.setattr(
+            'services.notification_service.get_notification_service',
+            lambda: _FakeService(),
+        )
+        rid = _create(svc, pickup=NYC, delivery=NEWARK)
+        request = svc.delivery_requests[rid]
+        result = dbs.default_delivery_job_notifier(
+            {'supplier_id': 'SUP-NYC', 'contact_email': 'courier@example.com'},
+            request,
+            delivery_jobs_board_url(),
+        )
+        assert result['success'] is True
+        body = captured['content']
+        assert '1 Main St' not in body and '3 Broad St' not in body
+        assert 'Pickup area:' in body and 'Drop-off area:' in body
+        assert 'Street addresses are shown only after your bid is selected' in body
 
     def test_concurrent_delivered_posts_supplier_totals_once(self, svc):
         rid = _create(svc, pickup=NYC, delivery=NEWARK)
