@@ -195,6 +195,12 @@ DOCUMENTS = [
      'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.pdf',
      'PHINS × Swiss Re ישראל — מצגת הפגישה ותסריט הסרט (16 בדצמבר 2026) · '
      'מר הלל דמלין, מנכ"ל אזורי ישראל'),
+    ('investor-docs/phins-platform-one-pager.md',
+     'investor-docs/phins-platform-one-pager.pdf',
+     'PHINS — The Platform in One Page'),
+    ('investor-docs/phins-platform-one-pager.he.md',
+     'investor-docs/phins-platform-one-pager.he.pdf',
+     'PHINS — הפלטפורמה בעמוד אחד'),
 ]
 
 # Meeting briefs that also ship a self-contained HTML edition on the
@@ -263,6 +269,21 @@ DESIGNED_BRIEFS = {
         'footer': 'PHINS · סודי · מצגת הפגישה עם Swiss Re ישראל · 16 בדצמבר 2026 · ברירות המחדל הקנוניות של unified-2026.10-v1 · התרחישים מסומנים',
         'lang': 'he',
     },
+    # The investor one-pager states no figure and no term, so its letterhead
+    # lines carry none either (no date, no plan version).
+    'investor-docs/phins-platform-one-pager.md': {
+        'html': 'investor-docs/phins-platform-one-pager.html',
+        'eyebrow': 'Platform overview · for prospective investors',
+        'subtitle': 'Personal Health Insurance & Savings · the elements of the platform',
+        'footer': 'PHINS · Confidential · Platform overview for prospective investors · no figures and no terms · not an offer of securities or of insurance',
+    },
+    'investor-docs/phins-platform-one-pager.he.md': {
+        'html': 'investor-docs/phins-platform-one-pager.he.html',
+        'eyebrow': 'סקירת הפלטפורמה · למשקיעים פוטנציאליים',
+        'subtitle': 'ביטוח בריאות אישי וחיסכון · מרכיבי הפלטפורמה',
+        'footer': 'PHINS · סודי · סקירת הפלטפורמה למשקיעים פוטנציאליים · ללא נתונים מספריים וללא תנאים · אינו הצעה של ניירות ערך או של ביטוח',
+        'lang': 'he',
+    },
 }
 
 # Sources rendered right-to-left (Hebrew). RTL documents use a Hebrew-capable
@@ -277,6 +298,7 @@ RTL_DOCUMENTS = {
     'investor-docs/aspire-invest-nda-sep2026-he.md',
     'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md',
     'investor-docs/nba-law-legal-services-request-22nov2026.he.md',
+    'investor-docs/phins-platform-one-pager.he.md',
 }
 
 # Candidate Hebrew-capable fonts (first hit wins). DejaVu Sans covers the
@@ -443,12 +465,48 @@ def _rtl_break_lines(text: str, font: str, size: float, max_width: float):
     return lines or ['']
 
 
-def _rtl_paragraph(text: str, style, max_width: float) -> Paragraph:
+# A contact link: a web address, a mail address, or a phone number. These stay
+# clickable in the PDF and the HTML. Any other markdown link keeps its older
+# form, the text followed by the address in brackets.
+_CONTACT_LINK = re.compile(r'\[([^\]]+)\]\(((?:https?://|mailto:|tel:)[^)\s]+)\)')
+LINK_COLOR = '#1565c0'
+
+
+def _pdf_link(label: str, url: str) -> str:
+    """reportlab markup for a clickable link. Both arguments arrive escaped."""
+    return f'<a href="{url}" color="{LINK_COLOR}">{label}</a>'
+
+
+def _rtl_link_lines(visual, links):
+    """Make each contact label clickable in bidi-reordered, escaped lines.
+
+    A label is linked where it reads the same after the reorder, which holds
+    for a left-to-right label such as an address or a number. A label the
+    reorder has turned round is left as plain text. Each line is rewritten in
+    one pass, so a label is never matched inside an address already written.
+    """
+    urls = {}
+    for label, url in links:
+        urls.setdefault(html.escape(label), html.escape(url, quote=True))
+    if not urls:
+        return visual
+    pattern = re.compile('|'.join(
+        re.escape(label) for label in sorted(urls, key=len, reverse=True)))
+    pending = dict(urls)
+
+    def repl(match):
+        url = pending.pop(match.group(0), None)
+        return match.group(0) if url is None else _pdf_link(match.group(0), url)
+
+    return [pattern.sub(repl, line) for line in visual]
+
+
+def _rtl_paragraph(text: str, style, max_width: float, links=()) -> Paragraph:
     """Build a right-aligned Paragraph with per-line bidi-reordered text."""
     logical = _rtl_break_lines(text, style.fontName, style.fontSize,
                                max(1.0, max_width))
     visual = [html.escape(_bidi_line(line)) for line in logical]
-    return Paragraph('<br/>'.join(visual), style)
+    return Paragraph('<br/>'.join(_rtl_link_lines(visual, links)), style)
 
 
 # reportlab's Frame keeps 6pt of padding on each side, so a top-level
@@ -499,6 +557,7 @@ def _inline(text: str) -> str:
     text = re.sub(r'\*\*([^*]+)\*\*', r'<b>\1</b>', text)
     text = re.sub(r'__([^_]+)__', r'<b>\1</b>', text)
     text = re.sub(r'(?<!\*)\*([^*]+)\*(?!\*)', r'<i>\1</i>', text)
+    text = _CONTACT_LINK.sub(lambda m: _pdf_link(m.group(1), m.group(2)), text)
     text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'\1 (\2)', text)
     text = _wrap_hebrew_runs(text)
     for i, span in enumerate(code_spans):
@@ -522,6 +581,8 @@ def _rtl_plain(text: str) -> str:
     text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)
     text = re.sub(r'__([^_]+)__', r'\1', text)
     text = re.sub(r'(?<!\*)\*([^*]+)\*(?!\*)', r'\1', text)
+    # A contact link keeps its label only; _rtl_paragraph links it per line.
+    text = _CONTACT_LINK.sub(r'\1', text)
     text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'\1 (\2)', text)
     return text
 
@@ -530,6 +591,9 @@ def _paragraph_for(styles, key: str, text: str, max_width=None) -> Paragraph:
     """Build a Paragraph in the document's direction for a markdown snippet."""
     if styles.get('_rtl'):
         width = _rtl_width_for(styles, key) if max_width is None else max_width
+        links = _CONTACT_LINK.findall(text)
+        if links:
+            return _rtl_paragraph(_rtl_plain(text), styles[key], width, links=links)
         return _rtl_paragraph(_rtl_plain(text), styles[key], width)
     return Paragraph(_inline(text), styles[key])
 
@@ -1005,6 +1069,16 @@ def _inline_html(text: str) -> str:
     text = re.sub(r'`([^`]+)`', _stash, text)
     text = html.escape(text)
     text = re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', text)
+    # A web address opens in a new tab, so a document read inside the
+    # dashboard viewer is not replaced by the site it links to.
+    text = re.sub(
+        r'\[([^\]]+)\]\((https?://[^)\s]+)\)',
+        lambda m: (
+            f'<a href="{html.escape(m.group(2), quote=True)}"'
+            f' target="_blank" rel="noopener">{m.group(1)}</a>'
+        ),
+        text,
+    )
     text = re.sub(
         r'\[([^\]]+)\]\(([^)]+)\)',
         lambda m: (
