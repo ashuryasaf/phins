@@ -8,18 +8,24 @@ override this document.
 
 PHINS is a Python platform built around:
 
-- a large `BaseHTTPRequestHandler` app in `web_portal/server.py` (~69k lines)
+- a large `BaseHTTPRequestHandler` app in `web_portal/server.py` (~72k lines)
 - optional extension routing in `web_portal/api_extensions.py` (~5150 lines)
   and domain-specific API modules (`api_bi_analytics.py`,
   `api_delivery_bidding.py`, `api_agent_ecosystem.py`,
   `api_assessment_center.py`, `api_chat_application.py` (chat-style policy
   intake / "Phin"), `api_claims_chat.py` (public claims chat),
   `api_customer_identity.py` (ID + nationality master),
+  `api_customer_vault.py` (medical portfolio and private model reader),
   `api_admin_ai_bi.py` (Admin AI Mic data desk),
   `api_admin_desk.py` (admin desk / mailboxes / diary),
-  `api_referral_rewards.py` (referral CAC + professional-role requests), and
-  `api_wallet_withdrawal.py` (health-wallet withdrawal chat + retention desk))
-- service-layer logic in `services/` (165 top-level modules plus the `automation/`, `customer_agent/`, `jobs/`, `underwriting_bot/`, `pension/` and `risk_reports/` packages)
+  `api_referral_rewards.py` (referral CAC + professional-role requests),
+  `api_wallet_withdrawal.py` (health-wallet withdrawal chat + retention desk),
+  `api_finance.py`, `api_fiduciary.py`, and `api_mga.py` (cashflow, fiduciary
+  health, remittance, trust, and premium tax), and
+  `api_supplier_storyboards.py` (supplier-desk text storyboards))
+- service-layer logic in `services/` (167 top-level modules plus the
+  `automation/`, `customer_agent/`, `erp/`, `fiduciary/`, `jobs/`, `mga/`,
+  `pension/`, `risk_reports/`, `underwriting_bot/`, and `vault/` packages)
 - database access in `database/`
 - security utilities in `security/`
 - scheduled tasks in `scheduler/`
@@ -597,16 +603,23 @@ Preferred file-by-task:
 |  |- api_customer_identity.py         # ID + nationality master surface
 |  |- api_referral_rewards.py          # referral CAC, accept, professional role, role switch
 |  |- api_wallet_withdrawal.py         # health wallet withdrawal chat + retention desk
+|  |- api_customer_vault.py            # medical portfolio and private model reader
+|  |- api_finance.py                   # cashflow, period close, books-tied, kernel pins
+|  |- api_fiduciary.py                 # fiduciary durability probe and health
+|  |- api_mga.py                       # remittance, trust, cession, premium tax
+|  |- api_supplier_storyboards.py      # supplier-desk text storyboards
 |  |- api_admin_ai_bi.py               # Admin AI Mic data desk (/admin-ai-report.html)
 |  |- api_admin_desk.py                # admin desk / mailboxes / diary / letters / pipeline shares
+|  |- static_delivery.py               # length, validator, and gzip for public static files
 |  |- connectors.py
 |  `- static/                           # HTML/JS/CSS dashboards and assets
 |                                        # (includes `static/locales/he.json` Hebrew i18n)
 |- ai_automation_controller.py          # orchestration only; rules in services/automation/
 |- prompts/                             # versioned LLM prompt templates (sha256 provenance)
-|  `- assessment/                       # narrative v1 (free text) + v2 (structured); onboarding/service/termination v1
+|  |- assessment/                       # narrative v1 (free text) + v2 (structured); onboarding/service/termination v1
+|  `- vault/                            # private model reader v1
 |- schemas/                             # JSON schemas for structured LLM output
-|- services/                            # 165 top-level modules + six packages
+|- services/                            # 167 top-level modules + ten packages
 |  |- agent_eval.py                     # A6 replay / propose_thresholds / golden sets
 |  |- automation/                       # B2 pure rules: quoting, underwriting_gate, fraud, claims_gate, billing_schedule
 |  |- pricing_kernel.py                 # single writer for premium decomposition (PremiumComponents)
@@ -621,6 +634,10 @@ Preferred file-by-task:
 |  |- risk_reports/                     # B9 package: models, parsers, analysis, charts, render, service, pdf_export (Hebrew-ready)
 |  |- ai_risk_reports_service.py        # facade (two-way forwarding of AI_REPORTS_DATA_FILE / singleton)
 |  |- customer_agent/                   # B6 package: communication + service_desk facades, interaction_log, consent, escalation
+|  |- erp/                             # money gate, journal, books-tied, CoA, unit of work
+|  |- fiduciary/                       # table-first wallets, NFT, investments, balance sheet
+|  |- mga/                             # bordereaux, remittance, trust, cession, premium tax, sealed books
+|  |- vault/                           # medical portfolio and private model reader
 |  |- customer_communication_agent.py   # shim -> customer_agent.communication
 |  |- chat_application_service.py       # Phin chat state machine (+ chat_application_i18n.py)
 |  |- claims_chat_service.py            # Phin claims chat (loopback into claims pipeline)
@@ -649,7 +666,7 @@ Preferred file-by-task:
 |  |- seeds.py
 |  |- migrate_data.py
 |  |- migrations/
-|  |- repositories/                     # 21 *_repository.py + base.py
+|  |- repositories/                     # 23 *_repository.py + base.py
 |- security/
 |  |- vault.py
 |  |- auth_tokens.py
@@ -753,6 +770,9 @@ Database patterns:
   `business_inquiries`, `ai_usage`
 - Durable agent state (A4): `agent_artifacts`, `video_jobs`
 - Referral acquisition book: `referral_rewards`
+- Fiduciary books: `health_wallets`, `wallet_withdrawals`, `nft_ledger`,
+  `investment_accounts`, `balance_sheet`
+- Accounting journal: `accounting_journal`
 
 Common ID prefixes:
 
@@ -782,11 +802,15 @@ When changing or adding an API endpoint:
    `web_portal/api_chat_application.py` (Phin policy intake),
    `web_portal/api_claims_chat.py` (public claims chat),
    `web_portal/api_customer_identity.py` (ID + nationality),
+   `web_portal/api_customer_vault.py` (medical portfolio and model reader),
    `web_portal/api_referral_rewards.py` (referral CAC and professional roles),
    `web_portal/api_admin_ai_bi.py` (Admin AI Mic data desk),
-   `web_portal/api_admin_desk.py` (admin desk / mailboxes / diary), or
+   `web_portal/api_admin_desk.py` (admin desk / mailboxes / diary),
    `web_portal/api_wallet_withdrawal.py` (health-wallet withdrawal chat and
-   retention desk).
+   retention desk), `web_portal/api_finance.py`,
+   `web_portal/api_fiduciary.py`, `web_portal/api_mga.py` (cashflow,
+   fiduciary health, remittance, trust, and premium tax), or
+   `web_portal/api_supplier_storyboards.py` (supplier-desk text storyboards).
 3. Verify the extension is actually wired; `server.py` imports extension
    dispatchers conditionally and can run without them.
 4. Reuse service-layer logic from `services/` instead of embedding new business
@@ -825,8 +849,8 @@ When changing persistence or schema behavior:
 Key facts:
 
 - Storage modes include in-memory, SQLite, and PostgreSQL.
-- `DatabaseManager` exposes 44 repository properties (see §4 for the full list).
-- Repository modules (21 `*_repository.py` + `base.py`):
+- `DatabaseManager` exposes 50 repository properties (see §4 for the full list).
+- Repository modules (23 `*_repository.py` + `base.py`):
   `customer_repository.py`, `policy_repository.py`, `claim_repository.py`,
   `underwriting_repository.py`, `billing_repository.py`,
   `user_repository.py`, `session_repository.py`, `audit_repository.py`,
@@ -844,7 +868,10 @@ Key facts:
   and `video_job_repository.py` (video job lifecycle; `mark_terminal` is a
   conditional UPDATE so exactly one racer wins),
   `referral_reward_repository.py` (program config, join edges, reward rows,
-  professional-role requests).
+  professional-role requests),
+  `accounting_journal_repository.py` (sealed GL posts), and
+  `fiduciary_repository.py` (health wallets, withdrawals, NFT ledger,
+  investment accounts, balance-sheet counters).
 - Connection handling includes recovery logic; avoid bypassing existing session
   patterns without a clear reason.
 
@@ -1354,7 +1381,10 @@ Environment variables commonly used:
   not write the ledger. Customers and the regulator stay on the pipeline map
   and do not receive those shares. `/cyber-security.html` reads
   `unauthorized_use` on `GET /api/security/dashboard` (denial ring, login
-  bursts, malicious-attempt count). The desk page is `/admin-desk.html`.
+  bursts, malicious-attempt count) and `books_posture` from
+  `services/cyber_books_posture.py` (Money Gate, books-tied, period close,
+  trust, kernel pins, ledger chain). A stage that cannot be read is `down`.
+  That read writes nothing. The desk page is `/admin-desk.html`.
 - **Vault model reader:** `PHINS_VAULT_MODEL_ENDPOINT` (OpenAI-compatible
   chat-completions address; `http://` only for `127.0.0.1`, `localhost` or
   `::1`, otherwise `https://`), `PHINS_VAULT_MODEL_NAME`. The reader is off
@@ -1433,9 +1463,16 @@ Environment variables commonly used:
   (`integrity.providers_paused`), so a page is not held for one timeout per
   symbol. An account Alpaca does not return (`connected: false` from
   `get_account`) is not an empty account: `reconcile_integrity` answers
-  `not_checked`, and `get_bi_analytics` / `ai_optimize_portfolio` answer
-  `{error}`. Tests in `tests/test_market_data_service.py` and
-  `tests/test_trading_platform_service.py`.
+  `not_checked`, `get_pretax_balance_sheet` answers
+  `{error, connected: false}` with no asset lines, and `get_bi_analytics` /
+  `ai_optimize_portfolio` answer `{error}`. The terminal integrity tab draws
+  the balance-sheet cards only when that response read the account. The
+  scanner footer names the bars those reads used (`Alpaca bars` for
+  `alpaca_live`, `Alpha Vantage bars` when the copilot used that fallback)
+  and counts symbols that returned an analysis. Tests in
+  `tests/test_market_data_service.py`,
+  `tests/test_trading_platform_service.py`, and
+  `tests/test_trading_terminal_static_integrity.py`.
 - **Regulation viewer:** username `regulator`, role `regulator`. Demo
   password `regulator123` works until `PHINS_REGULATOR_PASSWORD` is set or
   the password is changed in the regulation view. `GET /api/regulator/outline`
@@ -1730,4 +1767,4 @@ If you update this file again:
 
 ---
 
-Last updated: December 11, 2026
+Last updated: December 14, 2026
