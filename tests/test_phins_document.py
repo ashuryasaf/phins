@@ -88,8 +88,12 @@ def test_brand_mark_sets_copyright_and_rights_line_on_every_wordmark():
     assert "All rights reserved" in script
     assert "\\u00A9" in script
     for host in (".phins-logo-text", ".logo-text", ".phins-doc-wordmark",
-                 ".lh-name", ".brand-wordmark", ".auth-wordmark", ".brand"):
+                 ".lh-name", ".brand-wordmark", ".auth-wordmark", ".brand",
+                 ".supplier-detail-wordmark", ".hero-logo + h1",
+                 '[class*="wordmark"]', '[class*="logo-text"]'):
         assert f"'{host}'" in script
+    # Fitted in layout px, so a scaled container (deck Present mode) still fits.
+    assert "offsetWidth" in script
     # The reserved line is tracked to the wordmark width, never wider.
     assert "min-width:100%" in script and "width:0" in script
     assert 'data-phins-mark="off"' in script
@@ -119,6 +123,15 @@ def test_dashboards_and_browser_documents_load_the_brand_mark():
     with urllib.request.urlopen(f"{base_url}/phins-brand-mark.js", timeout=10) as resp:
         assert resp.status == 200
         assert "All rights reserved" in resp.read().decode("utf-8")
+
+
+
+def test_home_hero_logo_matches_the_brand_mark_host():
+    import re
+
+    index = (STATIC / "index.html").read_text(encoding="utf-8")
+    # '.hero-logo + h1': the wordmark is the h1 directly after the emblem.
+    assert re.search(r'<div class="hero-logo[^"]*">.*?</div>\s*<h1[^>]*>PHINS</h1>', index, re.S)
 
 
 # ---------------------------------------------------------------------------

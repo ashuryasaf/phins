@@ -20,7 +20,9 @@
         '.phins-doc-wordmark', '.deck-word', '.cover-logo-text', '.bc-brand',
         '.splash-text', '.bp-wordmark', '.wordmark', '.sol-theater-wordmark',
         '.auth-wordmark', '.ld-logo-text', '.brand', '.cyber-logo > span',
-        '.cover-wordmark', '.lp-wordmark', '[data-phins-mark-host]'
+        '.cover-wordmark', '.lp-wordmark', '.supplier-detail-wordmark',
+        '.hero-logo + h1', '[class*="wordmark"]', '[class*="logo-text"]',
+        '[data-phins-mark-host]'
     ].join(',');
     var LEADING = /^(\s*)PHINS(?![A-Za-z0-9_\u00A9])/;
     var TRACKING_EM = 0.08;
@@ -111,14 +113,19 @@
         return isFinite(n) ? n : 0;
     }
 
-    function naturalWidthPer100(rights) {
+    // Widths come back in layout px: a logo inside a scaled container (a deck
+    // in Present mode) reports transformed rects, and the CSS set here is
+    // applied before that transform.
+    function measure(rights) {
         var probe = rights.cloneNode(true);
         probe.className = 'phins-mark-rights phins-mark-measure';
         probe.removeAttribute('style');
         rights.parentNode.appendChild(probe);
-        var w = probe.getBoundingClientRect().width;
+        var rect = probe.getBoundingClientRect().width;
+        var layout = probe.offsetWidth;
         probe.parentNode.removeChild(probe);
-        return w / 100;
+        var scale = rect > 0 && layout > 0 ? rect / layout : 1;
+        return { perPx: rect / scale / 100, scale: scale };
     }
 
     function fit(mark) {
@@ -132,13 +139,15 @@
         if (c && hostTracking > 0) {
             c.style.marginLeft = (0.06 * hostSize * 0.42 - hostTracking * 0.6).toFixed(2) + 'px';
         }
-        var target = word.getBoundingClientRect().width;
-        if (!(target > 0) || !(hostSize > 0)) return;
-        var k = naturalWidthPer100(rights);
+        var rect = word.getBoundingClientRect().width;
+        if (!(rect > 0) || !(hostSize > 0)) return;
+        var m = measure(rights);
+        var k = m.perPx;
         if (!(k > 0)) return;
+        var target = rect / m.scale;
         var gaps = RIGHTS.length - 1;
         var size = target / (k + TRACKING_EM * gaps);
-        size = Math.min(size, hostSize * MAX_SIZE_RATIO);
+        size = Math.min(size, hostSize * MAX_SIZE_RATIO, hostSize * 0.18 + 4);
         var tracking = (target - k * size) / gaps;
         if (tracking < MIN_TRACKING_EM * size) {
             size = target / (k + MIN_TRACKING_EM * gaps);
