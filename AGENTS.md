@@ -1009,7 +1009,14 @@ Environment variables commonly used:
  is one page. The body, title, and letterhead lines carry no digit, no
  currency or percent sign, no round or valuation term, and no counterparty
  or internal name, and the two languages keep the same lines
- (`tests/test_phins_document.py`). Every edition is confidential
+ (`tests/test_phins_document.py`). The page closes with the founder's
+ sign-off and one line of contact links (web, email, WhatsApp on the
+ mobile number, a call on the office number); those two phone numbers are
+ the only digits on the page. A Markdown link to an `https`, `mailto:`, or
+ `tel:` address is clickable in the PDF and the HTML, and any other link
+ still prints as its text followed by the address. In the Hebrew source a
+ left-to-right mark stands before each phone link so the plus sign stays in
+ front of the number. Every edition is confidential
  (`PLATFORM_ONE_PAGER_FILES`): staff download the PDF and Markdown, and a
  share link opens one HTML edition, one language per link, NDA optional.
 - **Legal & Funding Center link (legal advisers):**
