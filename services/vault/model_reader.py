@@ -249,6 +249,9 @@ def on_line(value: str, line: str) -> bool:
 _DIGIT_RUN = re.compile(r"\d+")
 _SPACE, _TIGHT = " ", ".-"
 MAX_ID_DIGITS = 9
+# The customer's own number is looked for in groups however they are spaced: "123  456  782", "123 - 456 - 782".
+MAX_OWN_DIGITS = 20
+OWN_GAP_CHARS = 4
 # After an ID label: every group of digits that follows, joined by single spaces, hyphens or dots. How much of it is
 # the identity number is decided in ``_labelled``.
 _LABELLED_ID = re.compile(medical_extract._ID_LABEL + r"(?P<id>\d+(?:[ .\-]\d+)*)", re.IGNORECASE)
@@ -355,6 +358,27 @@ def _windows(groups: List[_Group], one_separator: bool):
             yield first, last, digits, groups[first].join
 
 
+def _own_windows(text: str, groups: List[_Group]):
+    """Every stretch of groups, up to twenty digits, with nothing between them but a few spaces or marks.
+
+    Wider than ``_windows`` on purpose. What it finds is compared with the
+    identity on record, so a loose gap cannot hide a number that is not the
+    customer's.
+    """
+    for first, group in enumerate(groups):
+        digits = len(group.digits)
+        if digits <= MAX_OWN_DIGITS:
+            yield first, first, digits
+        for last in range(first + 1, len(groups)):
+            gap = text[groups[last - 1].end: groups[last].start]
+            if len(gap) > OWN_GAP_CHARS or any(char.isalnum() or char in (MASK, "_") for char in gap):
+                break
+            digits += len(groups[last].digits)
+            if digits > MAX_OWN_DIGITS:
+                break
+            yield first, last, digits
+
+
 def _hide_grouped(text: str) -> str:
     """Hide every identity-like stretch of groups, whatever number stands beside it.
 
@@ -421,7 +445,7 @@ def _hide_own(text: str, customer: Dict[str, Any]) -> str:
 
     groups = _groups(text)
     hide, linked = [False] * len(groups), [False] * len(groups)
-    for first, last, digits, _separator in _windows(groups, one_separator=False):
+    for first, last, digits in _own_windows(text, groups):
         if digits < 5 or any(group.hidden_tail for group in groups[first:last + 1]):
             continue
         try:
@@ -445,7 +469,8 @@ def mask_lines(lines: List[Line], customer: Dict[str, Any]) -> List[str]:
     of seven or more digits, which is the rule the medical report uses for its
     quotes.
     """
-    return [hide_numbers(_hide_own(_LABELLED_ID.sub(_labelled, line.text), customer)) for line in lines]
+    # The customer's own number first: it is matched against the record, and a rule that hid part of it would undo that.
+    return [hide_numbers(_hide_own(line.text, customer)) for line in lines]
 
 
 # ── What kind of document it is ───────────────────────────────────────────────

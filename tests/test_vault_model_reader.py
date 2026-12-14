@@ -322,6 +322,29 @@ def test_the_customers_own_number_is_hidden_whatever_stands_beside_it(customer, 
         assert NATIONAL_ID[:6] not in shown and NATIONAL_ID[2:8] not in shown, masked
 
 
+@pytest.mark.parametrize("written", [
+    "{a}  {b}  {c}", "{a}..{b}..{c}", "{a}- {b}- {c}", "{a} - {b} - {c}", "{a} / {b} / {c}", "{a}\u200f-{b}\u200f-{c}",
+    "{a} {b}  {c}", "{a}\t{b}\t{c}",
+])
+def test_the_customers_own_number_is_hidden_however_its_groups_are_spaced(customer, written):
+    number = written.format(a=NATIONAL_ID[:3], b=NATIONAL_ID[3:6], c=NATIONAL_ID[6:])
+    for line in ("{n}", "ID {n} born 02/05/1971", "ת.ז. {n}", "5 {n} 4500", "Levi,{n}"):
+        [masked] = model_reader.mask_lines(_reading(line.format(n=number) + "\n").lines, customer)
+        shown = re.sub(r"\D", "", masked)
+        assert NATIONAL_ID[:5] not in shown and NATIONAL_ID[1:6] not in shown and NATIONAL_ID[2:7] not in shown, masked
+        assert MASK * 5 + NATIONAL_ID[-4:] in masked
+
+
+def test_the_customers_own_number_of_more_than_nine_digits_is_hidden_in_groups():
+    aadhaar = "234567890123"
+    customers = {CUSTOMER: {"id": CUSTOMER, "name": "Daniel Levi"}}
+    identity.set_identity(customers, CUSTOMER, aadhaar, "IN", source="admin", actor="test")
+    for written in ("2345 6789 0123", "2345-6789-0123", "2345  6789  0123", "Aadhaar 2345 6789 0123 issued 2019"):
+        [masked] = model_reader.mask_lines(_reading(written + "\n").lines, customers[CUSTOMER])
+        assert "2345" not in masked and "6789" not in masked, masked
+        assert MASK * 8 + "0123" in masked
+
+
 @pytest.mark.parametrize("label, line, kept", [
     ("Loan 1,200.50 balance", "Loan 1,200.50 balance 864300", True),
     ("Rate 3.5", "Rate 3.5 balance 864300", True),
