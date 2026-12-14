@@ -488,15 +488,22 @@ class PortfolioTrackerService:
 
         position_id = f"POS-{customer_id}-{symbol}-{portfolio_type.value}"
 
+        def uncovered() -> Optional[Dict]:
+            """Why the books cannot cover this trade, or ``None`` when they can."""
+            if trade_type == TradeType.BUY:
+                if portfolio_type == PortfolioType.ALGO_TRADING:
+                    if self.algo_balances[customer_id]['available'] < amount:
+                        return {'success': False, 'error': 'Insufficient algo trading balance'}
+                elif self.investment_accounts.get(customer_id, {}).get('balance', 0) < amount:
+                    return {'success': False, 'error': 'Insufficient investment balance'}
+            elif position_id not in self.positions.get(customer_id, {}):
+                return {'success': False, 'error': f'No position found for {symbol}'}
+            return None
+
         # What can be refused without a price is refused before one is read.
-        if trade_type == TradeType.BUY:
-            if portfolio_type == PortfolioType.ALGO_TRADING:
-                if self.algo_balances[customer_id]['available'] < amount:
-                    return {'success': False, 'error': 'Insufficient algo trading balance'}
-            elif self.investment_accounts.get(customer_id, {}).get('balance', 0) < amount:
-                return {'success': False, 'error': 'Insufficient investment balance'}
-        elif position_id not in self.positions.get(customer_id, {}):
-            return {'success': False, 'error': f'No position found for {symbol}'}
+        refusal = uncovered()
+        if refusal:
+            return refusal
 
         quote = self.live_quotes([symbol]).get(str(symbol or '').strip().upper()) or {}
         if not quote.get('ok'):
@@ -504,76 +511,91 @@ class PortfolioTrackerService:
         price = quote['price']
         quantity = amount / price
         market_name = self.ASSET_NAMES.get(str(symbol or '').upper(), symbol)
-        
-        if trade_type == TradeType.BUY:
-            if portfolio_type == PortfolioType.ALGO_TRADING:
-                self.algo_balances[customer_id]['available'] -= amount
-                self.algo_balances[customer_id]['in_positions'] += amount
-            else:
-                self.investment_accounts[customer_id]['balance'] -= amount
+
+        # The quote was read with no lock held, so another trade may have
+        # moved these books meanwhile. The cover is checked again and the
+        # books are changed under the customer's locks, taken in the order a
+        # transfer to the algo balance takes them.
+        from contextlib import ExitStack
+        from services.savings_pipeline_service import account_book_lock, algo_credit_lock
+        with ExitStack() as held:
+            investment_row = self.investment_accounts.get(customer_id)
+            if portfolio_type != PortfolioType.ALGO_TRADING and isinstance(investment_row, dict):
+                held.enter_context(account_book_lock(investment_row))
+            held.enter_context(algo_credit_lock(customer_id))
+            refusal = uncovered()
+            if refusal:
+                return refusal
+
+            if trade_type == TradeType.BUY:
+                if portfolio_type == PortfolioType.ALGO_TRADING:
+                    self.algo_balances[customer_id]['available'] -= amount
+                    self.algo_balances[customer_id]['in_positions'] += amount
+                else:
+                    self.investment_accounts[customer_id]['balance'] -= amount
             
-            # Create or update position
-            if position_id in self.positions[customer_id]:
-                # Average into existing position
+                # Create or update position
+                if position_id in self.positions[customer_id]:
+                    # Average into existing position
+                    pos = self.positions[customer_id][position_id]
+                    total_cost = pos.cost_basis + amount
+                    total_qty = pos.quantity + quantity
+                    pos.avg_cost = total_cost / total_qty
+                    pos.quantity = total_qty
+                    pos.current_price = price
+                    pos.last_update = datetime.now().isoformat()
+                    pos.calculate_pnl()
+                else:
+                    # New position
+                    pos = Position(
+                        position_id=position_id,
+                        customer_id=customer_id,
+                        symbol=symbol,
+                        name=market_name,
+                        quantity=quantity,
+                        avg_cost=price,
+                        current_price=price,
+                        portfolio_type=portfolio_type,
+                        buy_date=datetime.now().isoformat(),
+                        last_update=datetime.now().isoformat(),
+                        bot_id=bot_id,
+                        strategy=strategy
+                    )
+                    self.positions[customer_id][position_id] = pos
+            
+                realized_pnl = 0
+                margin_pct = 0
+            
+            else:
                 pos = self.positions[customer_id][position_id]
-                total_cost = pos.cost_basis + amount
-                total_qty = pos.quantity + quantity
-                pos.avg_cost = total_cost / total_qty
-                pos.quantity = total_qty
+                if pos.quantity < quantity:
+                    return {'success': False, 'error': f'Insufficient quantity. Have {pos.quantity}, need {quantity}'}
+            
+                # Calculate P&L
+                sell_value = quantity * price
+                cost_basis = quantity * pos.avg_cost
+                realized_pnl = sell_value - cost_basis
+                margin_pct = (realized_pnl / cost_basis * 100) if cost_basis > 0 else 0
+            
+                # Update position
+                pos.quantity -= quantity
+                pos.realized_pnl += realized_pnl
                 pos.current_price = price
                 pos.last_update = datetime.now().isoformat()
                 pos.calculate_pnl()
-            else:
-                # New position
-                pos = Position(
-                    position_id=position_id,
-                    customer_id=customer_id,
-                    symbol=symbol,
-                    name=market_name,
-                    quantity=quantity,
-                    avg_cost=price,
-                    current_price=price,
-                    portfolio_type=portfolio_type,
-                    buy_date=datetime.now().isoformat(),
-                    last_update=datetime.now().isoformat(),
-                    bot_id=bot_id,
-                    strategy=strategy
-                )
-                self.positions[customer_id][position_id] = pos
             
-            realized_pnl = 0
-            margin_pct = 0
+                # Update balance
+                if portfolio_type == PortfolioType.ALGO_TRADING:
+                    self.algo_balances[customer_id]['available'] += sell_value
+                    self.algo_balances[customer_id]['in_positions'] -= cost_basis
+                    self.algo_balances[customer_id]['total_pnl'] += realized_pnl
+                else:
+                    self.investment_accounts[customer_id]['balance'] = \
+                        self.investment_accounts.get(customer_id, {}).get('balance', 0) + sell_value
             
-        else:
-            pos = self.positions[customer_id][position_id]
-            if pos.quantity < quantity:
-                return {'success': False, 'error': f'Insufficient quantity. Have {pos.quantity}, need {quantity}'}
-            
-            # Calculate P&L
-            sell_value = quantity * price
-            cost_basis = quantity * pos.avg_cost
-            realized_pnl = sell_value - cost_basis
-            margin_pct = (realized_pnl / cost_basis * 100) if cost_basis > 0 else 0
-            
-            # Update position
-            pos.quantity -= quantity
-            pos.realized_pnl += realized_pnl
-            pos.current_price = price
-            pos.last_update = datetime.now().isoformat()
-            pos.calculate_pnl()
-            
-            # Update balance
-            if portfolio_type == PortfolioType.ALGO_TRADING:
-                self.algo_balances[customer_id]['available'] += sell_value
-                self.algo_balances[customer_id]['in_positions'] -= cost_basis
-                self.algo_balances[customer_id]['total_pnl'] += realized_pnl
-            else:
-                self.investment_accounts[customer_id]['balance'] = \
-                    self.investment_accounts.get(customer_id, {}).get('balance', 0) + sell_value
-            
-            # Remove position if fully sold
-            if pos.quantity <= 0:
-                del self.positions[customer_id][position_id]
+                # Remove position if fully sold
+                if pos.quantity <= 0:
+                    del self.positions[customer_id][position_id]
 
         pos.price_status = 'live'
         pos.price_source = quote.get('source')
