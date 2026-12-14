@@ -1001,6 +1001,17 @@ Environment variables commonly used:
  **Staff · Share links** list (English and Hebrew). NDA stays optional.
  The published rate table stays public. A share of either language opens
  the other through the page's language switch.
+- **Platform one-pager (prospective investors):**
+ `investor-docs/phins-platform-one-pager[.he].{md,html,pdf}`, listed on the
+ pitch dashboard Investor Documents card `#platform-one-pager-card`. The
+ Markdown is the source; `python3 scripts/generate_investor_pdfs.py --only
+ phins-platform-one-pager` writes the letterhead HTML and the PDF. Each PDF
+ is one page. The body, title, and letterhead lines carry no digit, no
+ currency or percent sign, no round or valuation term, and no counterparty
+ or internal name, and the two languages keep the same lines
+ (`tests/test_phins_document.py`). Every edition is confidential
+ (`PLATFORM_ONE_PAGER_FILES`): staff download the PDF and Markdown, and a
+ share link opens one HTML edition, one language per link, NDA optional.
 - **Legal & Funding Center link (legal advisers):**
   `/corporate-legal-dashboard.html` is confidential. A share minted for it
   (pitch-dashboard **Staff · Share links**, label = the adviser or firm,
