@@ -1985,3 +1985,58 @@ def test_http_single_instrument_link_is_not_offered_the_hub(gate_token, share_st
     assert "data-phins-share-home" not in page.text
     for closed in (ca.LEGAL_CENTER_PATH, "/legal/term-sheet.html", "/pitch-dashboard.html"):
         assert reader.get(f"{BASE_URL}{closed}", timeout=10, allow_redirects=False).status_code == 401, closed
+
+
+def test_http_platform_one_pager_opens_only_on_its_own_link(gate_token, share_store, monkeypatch):
+    """The investor one-pager is closed to a visitor; a link opens one HTML edition."""
+    monkeypatch.setenv("PHINS_ENVIRONMENT", "production")
+    monkeypatch.setenv("SESSION_SECRET_KEY", SECRET)
+    monkeypatch.setenv("PHINS_CONFIDENTIAL_ACCESS_TOKEN", TOKEN)
+    en = "/investor-docs/phins-platform-one-pager.html"
+    he = "/investor-docs/phins-platform-one-pager.he.html"
+    assert {en, he} < set(ca.PLATFORM_ONE_PAGER_FILES) and len(ca.PLATFORM_ONE_PAGER_FILES) == 6
+    for path in ca.PLATFORM_ONE_PAGER_FILES:
+        closed = requests.get(f"{BASE_URL}{path}", timeout=10, allow_redirects=False)
+        assert closed.status_code == 401, path
+        assert "The elements of the platform" not in closed.text, path
+        assert "מרכיבי הפלטפורמה" not in closed.text, path
+    unlock = requests.post(
+        f"{BASE_URL}/api/confidential/admin-unlock",
+        json={"username": "admin", "password": "admin123", "next": "/pitch-dashboard.html"},
+        timeout=10,
+    )
+    assert unlock.status_code == 200, unlock.text
+    admin = requests.Session()
+    admin.headers["Authorization"] = f"Bearer {unlock.json()['token']}"
+    admin.cookies.update(unlock.cookies)
+    for path in ca.PLATFORM_ONE_PAGER_FILES:
+        assert admin.get(f"{BASE_URL}{path}", timeout=10, allow_redirects=False).status_code == 200, path
+    refused = admin.post(
+        f"{BASE_URL}/api/confidential/shares",
+        json={"path": "/investor-docs/phins-platform-one-pager.pdf", "password": "one-pager-open", "mode": "single"},
+        timeout=10,
+    )
+    assert refused.status_code == 400, refused.text
+    create = admin.post(
+        f"{BASE_URL}/api/confidential/shares",
+        json={"path": en, "password": "one-pager-open", "mode": "multi", "max_uses": 3,
+              "label": "Prospective investor"},
+        timeout=10,
+    )
+    assert create.status_code == 201, create.text
+    share = create.json()["share"]
+    assert share["path"] == en and share["nda_required"] is False
+    reader = requests.Session()
+    opened = reader.post(
+        f"{BASE_URL}/api/confidential/share-unlock",
+        json={"share_id": share["id"], "password": "one-pager-open", "path": en},
+        timeout=10,
+    )
+    assert opened.status_code == 200, opened.text
+    page = reader.get(f"{BASE_URL}{en}", timeout=10, allow_redirects=False)
+    assert page.status_code == 200
+    assert "The elements of the platform" in page.text and "phins-doc-banner" in page.text
+    for closed in (he, "/investor-docs/phins-platform-one-pager.pdf",
+                   "/investor-docs/phins-platform-one-pager.md", "/pitch-dashboard.html",
+                   "/business-plan.html"):
+        assert reader.get(f"{BASE_URL}{closed}", timeout=10, allow_redirects=False).status_code == 401, closed

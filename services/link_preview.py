@@ -69,6 +69,8 @@ _KNOWN_TITLES = {
     "/corporate-legal-dashboard.html": "PHINS Legal and Funding Document Center",
     "/investor-docs/nba-law-legal-services-request-22nov2026.html": "PHINS Request for Legal Services",
     "/investor-docs/nba-law-legal-services-request-22nov2026.he.html": "PHINS Request for Legal Services (Hebrew)",
+    "/investor-docs/phins-platform-one-pager.html": "PHINS Platform in One Page",
+    "/investor-docs/phins-platform-one-pager.he.html": "PHINS Platform in One Page (Hebrew)",
     "/legal/nda.html": "PHINS Non-Disclosure Agreement",
     "/legal/cap-table.html": "PHINS Cap Table",
     "/legal/term-sheet.html": "PHINS Term Sheet",
