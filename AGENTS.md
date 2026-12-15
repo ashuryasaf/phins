@@ -1794,8 +1794,9 @@ referenced files, commands, paths, and ports still exist.
   before a quote is read: 401 with no session outside test mode, 403 for
   another customer and for staff. `/api/algo/trade` also refuses an
   `account_id` that is neither the caller's customer id nor a savings
-  account they hold. A new route that trades a customer's book does the
-  same. The bot, rebalance, and profit-cycle routes under `/api/algo/` do
+  account they hold; with no `customer_id` in the body the trade is for the
+  holder of that account. A new route that trades a customer's book does
+  the same. The bot, rebalance, and profit-cycle routes under `/api/algo/` do
   not check this yet.
 - A customer's personal ID number has exactly one writer:
   `services/customer_identity_service.py` (`set_identity` /

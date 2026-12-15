@@ -65885,7 +65885,8 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 account_id = data.get('account_id')
-                customer_id = data.get('customer_id') or account_id  # Fall back to account_id for customer
+                # With no customer id, the trade is for whoever holds the account.
+                customer_id = data.get('customer_id') or self._savings_account_owner(account_id) or account_id
                 symbol = data.get('symbol')
                 side = data.get('side')  # buy or sell
                 amount = float(data.get('amount', 100))

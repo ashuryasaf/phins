@@ -3470,13 +3470,15 @@ def test_a_trade_is_refused_on_a_book_the_caller_does_not_own(monkeypatch):
                 {"account_id": account_id, "customer_id": other, "symbol": "BTC", "side": "buy", "amount": 100.0},
                 headers=as_other)
             assert (status, body) == (403, {"error": "Access denied - you can only modify your own algo account"})
-        # No customer id in the body: the account id stands for it and is checked the same way.
+        # No customer id in the body: the trade is for whoever holds the account, and is checked the same way.
         for customer_id in (None, ""):
-            status, body = _post_json(
-                "/api/algo/trade",
-                {"account_id": owner, "customer_id": customer_id, "symbol": "BTC", "side": "buy", "amount": 100.0},
-                headers=as_other)
-            assert status == 403, body
+            for account_id in (owner, account.account_id, "ACC-NOT-THERE"):
+                status, body = _post_json(
+                    "/api/algo/trade",
+                    {"account_id": account_id, "customer_id": customer_id, "symbol": "BTC", "side": "buy",
+                     "amount": 100.0},
+                    headers=as_other)
+                assert status == 403, body
         assert untouched()
 
         # Signed out, outside test mode.
@@ -3527,6 +3529,17 @@ def test_the_owner_still_trades_their_own_book():
             assert status == 200 and body["success"] is True, body
             assert body["order"]["account_id"] == account_id
         assert len(set(orders) - orders_before) == 2
+
+        # With no customer id, their own savings account is enough, and the rows are written to them.
+        history = len(engine.trade_history) if engine else 0
+        for customer_id in (None, ""):
+            status, body = _post_json("/api/algo/trade", {
+                "account_id": account.account_id, "customer_id": customer_id, "symbol": "BTC", "side": "buy",
+                "amount": 100.0}, headers=as_owner)
+            assert status == 200 and body["success"] is True, body
+        if engine:
+            assert {row["customer_id"] for row in engine.trade_history[history:]} == {owner}
+        assert account.account_id not in portal.INVESTMENT_ACCOUNTS
     finally:
         portal.SESSIONS.pop("phins_own_owner", None)
         portal.portfolio_service.accounts.pop(account.account_id, None)
