@@ -1529,6 +1529,18 @@ Environment variables commonly used:
   that window is refused as well. Tests in
   `tests/test_market_data_service.py`, `tests/test_savings_writer_alignment.py`,
   and `tests/test_algo_trading.py`.
+- **Algo order that was not executed:** `POST /api/algo/trade` answers an
+  order the savings account did not take (no such account, not enough
+  cash, nothing held to sell) with 400 `{success: false, error, order}`
+  and writes nothing for it: no profit-history row, investment row,
+  unified ledger row, NFT seal, or algo balance move. The order stays on
+  the order list as `failed` with `failure_reason`, and the algo page shows
+  it as "Not executed". `UnifiedBalanceService.record_algo_trade` refuses
+  an order whose `status` is anything but `executed` (an order with no
+  status is recorded as before), so the bot cycle route and
+  `/api/balance/record-algo-trade` do not record one either. Rows written
+  for failed orders before this rule are on the append-only ledger and are
+  not rewritten.
 - **Regulation viewer:** username `regulator`, role `regulator`. Demo
   password `regulator123` works until `PHINS_REGULATOR_PASSWORD` is set or
   the password is changed in the regulation view. `GET /api/regulator/outline`
