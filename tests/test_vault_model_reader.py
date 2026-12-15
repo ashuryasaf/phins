@@ -479,6 +479,41 @@ def test_a_labelled_number_with_changing_separators_leaves_the_figures_after_it(
     assert model_reader.hide_numbers(shown) == shown
 
 
+@pytest.mark.parametrize("line, expected", [
+    # A dot that reads as a decimal point ends the number before five digits. Nine digits from the label are
+    # still one number, so nothing of it is left as printed.
+    ("ID: 987 65.43 24", "ID: {m5}4324"), ("ID: 98.76 54324", "ID: {m5}4324"),
+    ("ID: 98 76.54 3 24", "ID: {m5}4324"), ("ID: 98.7 654324", "ID: {m5}4324"),
+    ("ת.ז. 987 65.43 24, born 02/05/1971", "ת.ז. {m5}4324, born 02/05/1971"),
+    # Dots that read as an amount in the millions.
+    ("ID 98 7.654.324", "ID {m5}4324"), ("ID: 98 7.654.324 4500", "ID: {m5}4324 4500"),
+    # The figure after the nine digits is left; a check digit is hidden with them.
+    ("ID: 9876 5.43 24 12.50", "ID: {m5}4324 12.50"), ("ID: 987 65.43 24-1000", "ID: {m5}4324-1000"),
+    ("ID: 98.76 54 324/03/2026", "ID: {m5}4324/03/2026"),
+    ("ID: 987 65.43 24-2", "ID: {m6}3242"), ("ID: 98 7.65 43-24-2", "ID: {m6}3242"),
+    # Dotted groups after a number already written with dots are part of it, also when they could be a date.
+    ("ID: 98-7.12.2026", "ID: {m5}2026"), ("ID: 98-7.654.324", "ID: {m5}4324"),
+])
+def test_nine_digits_after_an_id_label_are_hidden_however_they_are_joined(customer, line, expected):
+    shown = expected.format(m5=MASK * 5, m6=MASK * 6)
+    assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [shown]
+    assert model_reader.hide_numbers(shown) == shown
+
+
+@pytest.mark.parametrize("line", [
+    # Fewer than nine digits.
+    "ID: 12.50 300", "ID: 987 65.43 2", "ID: 3 1.200.000",
+    # A date or a court case number is among them, or the ninth digit is inside one.
+    "ID: 5 12-03-2026", "ID: 7 01.02.2026", "ID: 12 345-03-26", "ID: 987 65.43 24-03-2026",
+    "ID: 12.50 7 12-03-2026 2026-11-01", "ID: 0.75 2026-11-01", "ID: 12.50 45871-03-26 5.432",
+    "ID: 98.76 543 24/03/2026", "ID: 987 65.43 24-03-26",
+    # One of them is part of another figure, or a dot follows the ninth digit.
+    "ID: 4 15.50 1,200", "ID: 98 7.65 120/80", "ID: 12 34 56789.50",
+])
+def test_a_short_figure_after_an_id_label_is_left_with_the_figures_beside_it(customer, line):
+    assert model_reader.mask_lines(_reading(line + "\n").lines, customer) == [line]
+
+
 @pytest.mark.parametrize("label, line, kept", [
     ("Loan 1,200.50 balance", "Loan 1,200.50 balance 864300", True),
     ("Rate 3.5", "Rate 3.5 balance 864300", True),
