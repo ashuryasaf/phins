@@ -18,6 +18,32 @@ class CachedValue:
     expires_at: float
 
 
+def no_live_price(quote: Optional[Dict[str, Any]], symbol: Any = "") -> Dict[str, Any]:
+    """What a refused trade answers when ``trade_quote`` found no dated live quote."""
+    quote = quote if isinstance(quote, dict) else {}
+    wanted = str(quote.get("symbol") or symbol or "").strip().upper()
+    named = f" for {wanted}" if wanted else ""
+    return {
+        "success": False,
+        "error": f"No live price is available{named}. The trade was not made.",
+        "code": "no_live_price",
+        "symbol": wanted,
+        "reason": quote.get("reason") or "no_quote",
+        # The date of the last price there is, when the refusal is for its age.
+        **({"last_price_date": quote["date"]} if quote.get("date") else {}),
+    }
+
+
+def quote_stamp(quote: Dict[str, Any]) -> Dict[str, Any]:
+    """What a trade keeps of the quote it was priced from: the source, the market date and time, and the read."""
+    return {
+        "price_source": quote.get("source"),
+        "price_date": quote.get("date"),
+        "price_time": quote.get("time"),
+        "price_read_at": quote.get("as_of"),
+    }
+
+
 class MarketDataService:
     """
     Real-time multi-asset market data service with integrity safeguards.
@@ -147,6 +173,10 @@ class MarketDataService:
     # it is left alone for this long, so a page is not held for one timeout per
     # symbol on every load.
     STOOQ_PAUSE_SECONDS = 600
+
+    # A crypto quote carries the time its provider last updated the price. A
+    # customer trade is priced from it only this long after that time.
+    MAX_TRADE_QUOTE_AGE_SECONDS = 900
 
     def __init__(self, cache_ttl_seconds: int = 30, timeout_seconds: int = 8):
         self._ttl = cache_ttl_seconds
@@ -315,6 +345,82 @@ class MarketDataService:
         }
         self._set_cached(cache_key, result)
         return result
+
+    # ---------------------------------------------------------------------
+    # The quote a customer trade is priced from
+    # ---------------------------------------------------------------------
+    def trade_quote(self, symbol: Any) -> Dict[str, Any]:
+        """The dated live quote a buy or sell of ``symbol`` is priced from, or why there is none.
+
+        ``ok`` is true only for a price a provider returned on this read (within
+        the quote cache) that passed the integrity checks and that the market
+        made now: a security or a currency price dated today (UTC), a crypto
+        price last updated within ``MAX_TRADE_QUOTE_AGE_SECONDS``. A held
+        last-good price, the close of an earlier session, and a price with no
+        date are not that.
+        """
+        wanted = str(symbol or "").strip().upper()
+        return self.trade_quotes([wanted]).get(wanted) or self._no_trade_quote(wanted, "no_symbol")
+
+    def trade_quotes(self, symbols: List[Any]) -> Dict[str, Dict[str, Any]]:
+        """``trade_quote`` for several symbols on one read of the providers."""
+        wanted = self._normalize_symbols([str(symbol or "") for symbol in symbols])
+        if not wanted:
+            return {}
+        result = self.get_multi_asset_quotes(wanted, provider_preference="auto")
+        quotes = result.get("quotes") or {}
+        return {symbol: self._judge_trade_quote(symbol, quotes.get(symbol)) for symbol in wanted}
+
+    def _no_trade_quote(self, symbol: str, reason: str, quote: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        refusal: Dict[str, Any] = {"ok": False, "symbol": symbol, "reason": reason}
+        for key in ("status", "date", "source"):
+            if quote and quote.get(key):
+                refusal[key] = quote[key]
+        return refusal
+
+    def _judge_trade_quote(self, symbol: str, quote: Any) -> Dict[str, Any]:
+        if not isinstance(quote, dict):
+            return self._no_trade_quote(symbol, "no_quote")
+        status = quote.get("status")
+        if status != "ok":
+            reason = {"stale": "earlier_session", "stale_last_good": "held_price"}.get(status, "no_quote")
+            return self._no_trade_quote(symbol, reason, quote)
+        price = self._safe_float(quote.get("price"))
+        if price is None or price <= 0:
+            return self._no_trade_quote(symbol, "no_quote", quote)
+        market_date = str(quote.get("date") or "")[:10]
+        age_days = self._age_days(market_date)
+        if age_days is None:
+            return self._no_trade_quote(symbol, "undated", quote)
+        if quote.get("asset_class") != "crypto":
+            # A security or a currency is quoted by market date. The quote is
+            # live only on that date: the close of an earlier session, however
+            # recent, is the last price and not a live one. A market east of
+            # UTC can already be on tomorrow's date.
+            if age_days > 0:
+                return self._no_trade_quote(symbol, "earlier_session", quote)
+            if age_days < -1:
+                return self._no_trade_quote(symbol, "undated", quote)
+        else:
+            try:
+                quoted_at = datetime.fromisoformat(str(quote.get("quoted_at") or ""))
+            except ValueError:
+                return self._no_trade_quote(symbol, "undated", quote)
+            if quoted_at.tzinfo is None:
+                quoted_at = quoted_at.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - quoted_at).total_seconds() > self.MAX_TRADE_QUOTE_AGE_SECONDS:
+                return self._no_trade_quote(symbol, "too_old", quote)
+        return {
+            "ok": True,
+            "symbol": symbol,
+            "price": price,
+            "date": market_date,
+            "time": quote.get("time"),
+            "quoted_at": quote.get("quoted_at"),
+            "as_of": quote.get("as_of"),
+            "source": quote.get("source"),
+            "asset_class": quote.get("asset_class"),
+        }
 
     # ---------------------------------------------------------------------
     # Enterprise provider hooks (optional)
@@ -532,6 +638,7 @@ class MarketDataService:
                     "ids": ",".join(id_to_symbol.keys()),
                     "vs_currencies": "usd",
                     "include_24hr_change": "true",
+                    "include_last_updated_at": "true",
                 },
                 timeout=self._timeout,
             )
@@ -555,6 +662,17 @@ class MarketDataService:
                 "source": "coingecko",
                 "as_of": self._now_iso(),
             }
+            updated = self._safe_float(coin_data.get("last_updated_at"))
+            if updated is not None and updated > 0:
+                try:
+                    quoted_at = datetime.fromtimestamp(updated, timezone.utc)
+                except (OverflowError, OSError, ValueError):
+                    continue
+                quotes[symbol].update(
+                    date=quoted_at.date().isoformat(),
+                    time=quoted_at.strftime("%H:%M:%S"),
+                    quoted_at=quoted_at.isoformat(),
+                )
         return quotes
 
     def _fetch_public_fx_quotes(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:

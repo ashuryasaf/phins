@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services.market_data_service import MarketDataService
+from services.market_data_service import MarketDataService, no_live_price
 
 
 def _day(days_ago: int = 0) -> str:
@@ -390,3 +390,148 @@ def test_a_symbol_stooq_does_not_carry_does_not_pause_the_source(monkeypatch):
     assert data["prices"] == {"SPY": 741.20}
     assert data["unknown"] == ["XYZ"]
     assert data["integrity"]["providers_paused"] == {}
+
+
+# ---------------------------------------------------------------------
+# The quote a customer's buy or sell is priced from
+# ---------------------------------------------------------------------
+
+
+def _coingecko(price: float, seconds_ago=None) -> StubResponse:
+    coin = {"usd": price}
+    if seconds_ago is not None:
+        coin["last_updated_at"] = int((datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).timestamp())
+    return StubResponse(json_payload={"bitcoin": coin})
+
+
+def _answer(response):
+    return lambda url, params=None, timeout=None, headers=None: response
+
+
+def test_a_trade_quote_is_a_security_price_with_its_market_date(monkeypatch):
+    service = MarketDataService(cache_ttl_seconds=0)
+    _alpaca_with(monkeypatch, [])
+    monkeypatch.setattr("services.market_data_service.requests.get", _answer(_stooq("SPY.US", TODAY, 741.20)))
+
+    quote = service.trade_quote("spy")
+
+    assert quote["ok"] is True
+    assert quote["symbol"] == "SPY" and quote["price"] == 741.20
+    assert quote["date"] == TODAY and quote["source"] == "stooq"
+
+
+def test_a_trade_quote_for_crypto_carries_the_time_the_price_was_made(monkeypatch):
+    service = MarketDataService(cache_ttl_seconds=0)
+    asked = {}
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        asked.update(params or {})
+        return _coingecko(48478.0, seconds_ago=60)
+
+    monkeypatch.setattr("services.market_data_service.requests.get", fake_get)
+
+    quote = service.trade_quote("BTC")
+
+    assert asked["include_last_updated_at"] == "true"
+    assert quote["ok"] is True and quote["price"] == 48478.0
+    assert quote["date"] == TODAY and quote["source"] == "coingecko"
+    made = datetime.fromisoformat(quote["quoted_at"])
+    assert 0 <= (datetime.now(timezone.utc) - made).total_seconds() < 120
+
+
+@pytest.mark.parametrize("seconds_ago,reason", [
+    (None, "undated"),                                               # no time on the price at all
+    (MarketDataService.MAX_TRADE_QUOTE_AGE_SECONDS + 60, "too_old"),
+])
+def test_a_crypto_price_with_no_time_or_an_old_time_is_not_a_trade_quote(monkeypatch, seconds_ago, reason):
+    service = MarketDataService(cache_ttl_seconds=0)
+    monkeypatch.setattr("services.market_data_service.requests.get", _answer(_coingecko(48478.0, seconds_ago)))
+
+    quote = service.trade_quote("BTC")
+
+    assert quote["ok"] is False and quote["reason"] == reason
+    assert "price" not in quote
+    # The display read is unchanged: the same price is still shown.
+    assert service.get_multi_asset_quotes(["BTC"])["prices"] == {"BTC": 48478.0}
+
+
+def test_a_price_from_an_earlier_session_is_not_a_trade_quote(monkeypatch):
+    service = MarketDataService(cache_ttl_seconds=0)
+    _alpaca_with(monkeypatch, [])
+    monkeypatch.setattr("services.market_data_service.requests.get", _answer(_stooq("SPY.US", _day(13), 732.13)))
+
+    quote = service.trade_quote("SPY")
+
+    assert quote == {"ok": False, "symbol": "SPY", "reason": "earlier_session",
+                     "status": "stale", "date": _day(13), "source": "stooq"}
+
+
+@pytest.mark.parametrize("days_ago", [1, 3])
+def test_the_close_of_a_recent_session_is_shown_but_is_not_a_trade_quote(monkeypatch, days_ago):
+    """Yesterday's close, or Friday's on a Sunday, is still the price on the screen. It does not fill a trade."""
+    service = MarketDataService(cache_ttl_seconds=0)
+    _alpaca_with(monkeypatch, [])
+    monkeypatch.setattr("services.market_data_service.requests.get",
+                        _answer(_stooq("SPY.US", _day(days_ago), 738.40)))
+
+    quote = service.trade_quote("SPY")
+
+    assert quote == {"ok": False, "symbol": "SPY", "reason": "earlier_session",
+                     "status": "ok", "date": _day(days_ago), "source": "stooq"}
+    refused = no_live_price(quote, "SPY")
+    assert refused["code"] == "no_live_price" and refused["reason"] == "earlier_session"
+    assert refused["last_price_date"] == _day(days_ago)
+    assert service.get_multi_asset_quotes(["SPY"])["prices"] == {"SPY": 738.40}
+
+
+def test_a_refusal_with_no_price_at_all_names_no_date():
+    assert no_live_price({"ok": False, "symbol": "SPY", "reason": "no_quote"}) == {
+        "success": False, "error": "No live price is available for SPY. The trade was not made.",
+        "code": "no_live_price", "symbol": "SPY", "reason": "no_quote",
+    }
+
+
+def test_a_held_last_good_price_is_not_a_trade_quote(monkeypatch):
+    service = MarketDataService(cache_ttl_seconds=0)
+    answers = iter([_coingecko(50000.0, seconds_ago=30), _coingecko(5000000.0, seconds_ago=30)])
+    monkeypatch.setattr("services.market_data_service.requests.get",
+                        lambda url, params=None, timeout=None, headers=None: next(answers))
+
+    assert service.trade_quote("BTC")["ok"] is True
+    held = service.trade_quote("BTC")
+
+    assert held["ok"] is False and held["reason"] == "held_price"
+    assert held["status"] == "stale_last_good"
+    assert "price" not in held
+
+
+def test_a_symbol_no_source_answers_for_has_no_trade_quote(monkeypatch):
+    service = MarketDataService(cache_ttl_seconds=0)
+    _alpaca_with(monkeypatch, [])
+    monkeypatch.setattr("services.market_data_service.requests.get",
+                        _answer(StubResponse(text_payload="Symbol,Date,Time,Open,High,Low,Close,Volume\nZZZZ.US,N/D,N/D,N/D,N/D,N/D,N/D,N/D\n")))
+
+    assert service.trade_quote("ZZZZ") == {"ok": False, "symbol": "ZZZZ", "reason": "no_quote"}
+    assert service.trade_quote("") == {"ok": False, "symbol": "", "reason": "no_symbol"}
+    assert service.trade_quotes([]) == {}
+
+
+def test_several_trade_quotes_are_one_read_and_each_is_judged_on_its_own(monkeypatch):
+    service = MarketDataService(cache_ttl_seconds=0)
+    _alpaca_with(monkeypatch, [])
+    reads = []
+
+    def fake_get(url, params=None, timeout=None, headers=None):
+        reads.append(url)
+        if "coingecko.com" in url:
+            return _coingecko(48478.0, seconds_ago=30)
+        return _stooq("SPY.US", _day(13), 732.13)
+
+    monkeypatch.setattr("services.market_data_service.requests.get", fake_get)
+
+    quotes = service.trade_quotes(["BTC", "spy", "BTC"])
+
+    assert sorted(quotes) == ["BTC", "SPY"]
+    assert quotes["BTC"]["ok"] is True
+    assert quotes["SPY"]["ok"] is False and quotes["SPY"]["reason"] == "earlier_session"
+    assert len([url for url in reads if "coingecko.com" in url]) == 1

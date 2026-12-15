@@ -30,6 +30,8 @@ from . import marketplace_models  # noqa: F401
 from . import fiduciary_models  # noqa: F401
 # Durable accounting journal (U5).
 from . import accounting_models  # noqa: F401
+# Customer vault bytes: uploaded documents kept in the database.
+from . import vault_models  # noqa: F401
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)

@@ -164,6 +164,10 @@ def async_processing_enabled() -> bool:
 
 # ── Data classes ──────────────────────────────────────────────────────────────
 
+class DocumentStorageError(RuntimeError):
+    """The upload could not be written to the durable store, so it was not accepted."""
+
+
 @dataclass
 class UploadResult:
     document_id: str
@@ -200,15 +204,25 @@ class ProcessingResult:
 class DocumentProcessingService:
     """Unified document storage, integrity, and processing pipeline."""
 
-    def __init__(self, storage_root: Optional[str] = None, db_manager=None):
+    def __init__(self, storage_root: Optional[str] = None, db_manager=None, durable: bool = False):
         self.storage_root = storage_root or DOCUMENT_STORAGE_ROOT
         self.db_manager = db_manager
+        # The platform's own service keeps uploads in the database when it is on (services.vault.objects).
+        # A service built for one test or one tool keeps them in memory, as before.
+        self.durable = bool(durable)
         self._inmemory_store: Dict[str, Dict[str, Any]] = {}
         # Per-thread "document being processed" so deep helpers (e.g. the
         # transcription call) can attribute provider spend to the owning
         # customer without threading ids through every handler signature.
         self._doc_scope = threading.local()
         os.makedirs(self.storage_root, exist_ok=True)
+
+    def _vault(self):
+        """The durable register and byte store, or ``None`` when uploads live in this process."""
+        if not self.durable:
+            return None
+        from services.vault import objects
+        return objects if objects.enabled() else None
 
     # ── Document scope (attribution for provider calls) ───────────────────────
 
@@ -322,7 +336,15 @@ class DocumentProcessingService:
             'parent_document_id': parent_document_id,
         }
 
-        self._persist_record(doc_record)
+        try:
+            self._persist_record(doc_record, raw_bytes)
+        except Exception:
+            # Not accepted, so the cache file does not stay behind as an upload nobody can list.
+            try:
+                os.remove(storage_path)
+            except OSError:
+                pass
+            raise
 
         extracted = {}
         queued = False
@@ -336,7 +358,7 @@ class DocumentProcessingService:
             document_id=doc_id,
             file_name=safe_name,
             file_size=len(raw_bytes),
-            mime_type=resolved_mime,
+            mime_type=doc_record['mime_type'],
             sha256=sha256,
             category=resolved_category,
             status='processed' if extracted else status,
@@ -409,14 +431,13 @@ class DocumentProcessingService:
         record = self._load_record(doc_id)
         if not record:
             raise ValueError(f'Document {doc_id} not found')
-        path = record.get('storage_path') if isinstance(record, dict) else record.storage_path
-        mime = (record.get('mime_type') if isinstance(record, dict) else record.mime_type) or ''
-        ext = (record.get('file_extension') if isinstance(record, dict) else record.file_extension) or ''
-        expected_sha = record.get('sha256_checksum') if isinstance(record, dict) else record.sha256_checksum
-        raw = self._read_from_disk(path)
+        mime = self._field(record, 'mime_type') or ''
+        ext = self._field(record, 'file_extension') or ''
+        expected_sha = self._field(record, 'sha256_checksum')
+        raw, intact = self._stored_bytes(record)
         if raw is None:
             raise ValueError(f'File not found on disk for {doc_id}')
-        if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
+        if expected_sha and not intact:
             raise ValueError(f'Integrity check failed for {doc_id} before enrichment')
         return self._apply_enrichment(doc_id, raw, mime, ext)
 
@@ -437,10 +458,9 @@ class DocumentProcessingService:
         record = self._load_record(document_id)
         if not record:
             raise ValueError(f'Document {document_id} not found')
-        path = record.get('storage_path') if isinstance(record, dict) else record.storage_path
-        mime = (record.get('mime_type') if isinstance(record, dict) else record.mime_type) or ''
-        ext = (record.get('file_extension') if isinstance(record, dict) else record.file_extension) or ''
-        raw = self._read_from_disk(path)
+        mime = self._field(record, 'mime_type') or ''
+        ext = self._field(record, 'file_extension') or ''
+        raw, _intact = self._stored_bytes(record)
         if raw is None:
             raise ValueError(f'File not found on disk for {document_id}')
         handler = self._job_handlers.get(job_type)
@@ -486,20 +506,15 @@ class DocumentProcessingService:
             return None
         if isinstance(record, dict):
             result = dict(record)
-            storage_path = record.get('storage_path', '')
-            expected_sha = record.get('sha256_checksum')
         else:
             result = record.to_dict() if hasattr(record, 'to_dict') else {'id': record.id}
-            storage_path = record.storage_path
-            expected_sha = record.sha256_checksum
         if include_data:
-            raw = self._read_from_disk(storage_path)
+            raw, intact = self._stored_bytes(record)
+            if not intact and (raw is not None or self._mismatched_copy(record)):
+                logger.error(f"Integrity mismatch for {doc_id}: no stored copy matches "
+                             f"{self._field(record, 'sha256_checksum')}")
+                result['integrity_warning'] = True
             if raw is not None:
-                on_disk_sha = hashlib.sha256(raw).hexdigest()
-                if on_disk_sha != expected_sha:
-                    logger.error(f"Integrity mismatch for {doc_id}: expected "
-                                 f"{expected_sha}, got {on_disk_sha}")
-                    result['integrity_warning'] = True
                 result['data'] = base64.b64encode(raw).decode('ascii')
                 result['data_encoding'] = 'base64'
         return result
@@ -548,9 +563,9 @@ class DocumentProcessingService:
         if not record:
             return False
         if hard:
-            path = record.get('storage_path') if isinstance(record, dict) else record.storage_path
-            if path and os.path.exists(path):
-                os.remove(path)
+            for path in self._cache_paths(record):
+                if os.path.exists(path):
+                    os.remove(path)
             self._delete_record(doc_id)
         else:
             self._update_record(doc_id, {'is_deleted': True, 'status': 'archived'})
@@ -561,9 +576,11 @@ class DocumentProcessingService:
         record = self._load_record(doc_id)
         if not record:
             return {'valid': False, 'error': 'Document not found'}
-        path = record.get('storage_path') if isinstance(record, dict) else record.storage_path
-        expected_sha = record.get('sha256_checksum') if isinstance(record, dict) else record.sha256_checksum
-        raw = self._read_from_disk(path)
+        expected_sha = self._field(record, 'sha256_checksum')
+        vault = self._vault()
+        if vault is not None:
+            return self._verify_durable(vault, record)
+        raw = self._read_cache(record)
         if raw is None:
             return {'valid': False, 'error': 'File not found on disk'}
         actual = hashlib.sha256(raw).hexdigest()
@@ -575,7 +592,54 @@ class DocumentProcessingService:
             'file_size': len(raw),
         }
 
+    def _verify_durable(self, vault, record) -> Dict[str, Any]:
+        """Check both copies. The sealed copy decides; the disk file is its cache."""
+        expected_sha = self._field(record, 'sha256_checksum')
+        owner = self._field(record, 'customer_id') or ''
+        sealed, raw = vault.read_object(owner, expected_sha)
+        cached = self._read_cache(record)
+        if cached is None:
+            disk = 'missing'
+        else:
+            disk = 'ok' if hashlib.sha256(cached).hexdigest() == expected_sha else 'mismatch'
+        seal = self._seal(vault, record)
+        if seal == 'moved':
+            return {
+                'valid': False,
+                'expected_sha256': expected_sha,
+                'sealed_copy': 'other_customer',
+                'disk_copy': disk,
+                'error': 'The record names a different customer than the one the file was uploaded for',
+            }
+        if sealed == vault.MISSING:
+            # No sealed copy to read, so the disk file is the only one. A record from before the store
+            # never had another.
+            raw = cached if disk == 'ok' else None
+            if seal == 'none':
+                sealed = 'none'
+        report: Dict[str, Any] = {
+            'valid': raw is not None,
+            'expected_sha256': expected_sha,
+            'sealed_copy': sealed,
+            'disk_copy': disk,
+        }
+        if raw is not None:
+            report['actual_sha256'] = hashlib.sha256(raw).hexdigest()
+            report['file_size'] = len(raw)
+            if sealed == vault.MISSING:
+                report['warning'] = 'The sealed copy of the file is missing; the disk file is the only copy'
+        elif sealed == 'none':
+            report['error'] = ('File not found on disk' if disk == 'missing'
+                               else 'The file on disk does not match its checksum')
+        else:
+            report['error'] = ('The sealed copy of the file is missing' if sealed == vault.MISSING
+                               else 'The sealed copy of the file does not match its checksum')
+        return report
+
     def get_statistics(self, customer_id: Optional[str] = None) -> Dict[str, Any]:
+        vault = self._vault()
+        if vault is not None:
+            return vault.statistics(customer_id)
         if self.db_manager:
             try:
                 return self.db_manager.documents.get_statistics(customer_id)
@@ -592,11 +656,10 @@ class DocumentProcessingService:
         if not record:
             raise ValueError(f'Document {doc_id} not found')
 
-        path = record.get('storage_path') if isinstance(record, dict) else record.storage_path
-        mime = record.get('mime_type') if isinstance(record, dict) else record.mime_type
-        ext = record.get('file_extension') if isinstance(record, dict) else record.file_extension
+        mime = self._field(record, 'mime_type')
+        ext = self._field(record, 'file_extension')
 
-        raw = self._read_from_disk(path)
+        raw, _intact = self._stored_bytes(record)
         if raw is None:
             raise ValueError(f'File not found on disk for {doc_id}')
 
@@ -646,6 +709,94 @@ class DocumentProcessingService:
         with open(path, 'rb') as f:
             return f.read()
 
+    @staticmethod
+    def _field(record, name: str):
+        return record.get(name) if isinstance(record, dict) else getattr(record, name, None)
+
+    def _cache_paths(self, record) -> List[str]:
+        """Where the disk copy of a record can be: where it was written, then under this process's root.
+
+        After a redeploy the storage root can be a different directory, so the
+        recorded path is tried first and the path under the current root second.
+        """
+        paths = []
+        recorded = self._field(record, 'storage_path')
+        if recorded:
+            paths.append(str(recorded))
+        name = str(self._field(record, 'file_name') or '')
+        if name and os.path.basename(name) == name:
+            here = os.path.join(self.storage_root, self._sanitise_category(self._field(record, 'category')), name)
+            if here not in paths:
+                paths.append(here)
+        return paths
+
+    def _read_cache(self, record) -> Optional[bytes]:
+        for path in self._cache_paths(record):
+            raw = self._read_from_disk(path)
+            if raw is not None:
+                return raw
+        return None
+
+    def _mismatched_copy(self, record) -> bool:
+        """Whether a copy of the file is stored that does not match its checksum."""
+        if self._read_cache(record) is not None:
+            return True
+        vault = self._vault()
+        if vault is None:
+            return False
+        status, _raw = vault.read_object(self._field(record, 'customer_id') or '', self._field(record, 'sha256_checksum'))
+        return status == vault.MISMATCH
+
+    def _seal(self, vault, record) -> str:
+        """How a record stands to the object it was uploaded with.
+
+        ``'own'``: sealed under the customer the record names. ``'moved'``:
+        sealed under another customer, so the record was changed afterwards.
+        ``'none'``: written before the durable store, with no sealed copy.
+        It is read from the record's own seal, so what another customer
+        uploads does not change it.
+        """
+        sealed_under = vault.sealed_under(self._field(record, 'id'))
+        if sealed_under is None:
+            return 'none'
+        owner = self._field(record, 'customer_id') or ''
+        return 'own' if sealed_under == vault.object_id(owner, self._field(record, 'sha256_checksum')) else 'moved'
+
+    def _stored_bytes(self, record) -> Tuple[Optional[bytes], bool]:
+        """The file of a record and whether it matches the checksum recorded at upload.
+
+        In memory mode the disk file is the only copy and is returned as it
+        is, with the verdict. With the durable store on, bytes are returned
+        only when a copy matches: the disk file when it does, else the sealed
+        copy, which is then written back to disk when the file is gone. A disk
+        file that does not match is left where it is. A record from before the
+        store has only its disk file, and that is served when it matches. A
+        record that names another customer than the one it was sealed for
+        serves nothing.
+        """
+        expected = self._field(record, 'sha256_checksum')
+        cached = self._read_cache(record)
+        vault = self._vault()
+        if vault is None:
+            if cached is None:
+                return None, False
+            return cached, hashlib.sha256(cached).hexdigest() == expected
+        owner = self._field(record, 'customer_id') or ''
+        if self._seal(vault, record) == 'moved':
+            return None, False
+        if cached is not None and hashlib.sha256(cached).hexdigest() == expected:
+            return cached, True
+        status, raw = vault.read_object(owner, expected)
+        if status != vault.OK:
+            return None, False
+        if cached is None:
+            try:
+                self._write_to_disk(str(self._field(record, 'file_name')), raw,
+                                    str(self._field(record, 'category') or 'general'))
+            except Exception as exc:
+                logger.warning(f"Could not restore the disk copy of {self._field(record, 'id')}: {exc}")
+        return raw, True
+
     def _verify_on_disk(self, path: str, expected_sha256: str) -> bool:
         raw = self._read_from_disk(path)
         if raw is None:
@@ -654,7 +805,16 @@ class DocumentProcessingService:
 
     # ── Internal: record persistence (DB-first, in-memory fallback) ──────────
 
-    def _persist_record(self, doc: Dict[str, Any]) -> None:
+    def _persist_record(self, doc: Dict[str, Any], raw_bytes: Optional[bytes] = None) -> None:
+        vault = self._vault()
+        if vault is not None:
+            try:
+                doc.update(vault.fitted(doc))
+                vault.store_upload(doc, raw_bytes or b'')
+            except vault.VaultStoreError as exc:
+                logger.error(f"Durable store refused {doc.get('id')}: {exc}")
+                raise DocumentStorageError(f'The document was not stored: {exc}') from exc
+            return
         if self.db_manager:
             try:
                 self.db_manager.documents.create(**doc)
@@ -664,6 +824,9 @@ class DocumentProcessingService:
         self._inmemory_store[doc['id']] = doc
 
     def _load_record(self, doc_id: str):
+        vault = self._vault()
+        if vault is not None:
+            return vault.load(doc_id)
         if self.db_manager:
             try:
                 rec = self.db_manager.documents.get_by_id(doc_id)
@@ -674,6 +837,10 @@ class DocumentProcessingService:
         return self._inmemory_store.get(doc_id)
 
     def _update_record(self, doc_id: str, updates: Dict[str, Any]) -> None:
+        vault = self._vault()
+        if vault is not None:
+            vault.update(doc_id, updates)
+            return
         if self.db_manager:
             try:
                 self.db_manager.documents.update(doc_id, **updates)
@@ -685,6 +852,10 @@ class DocumentProcessingService:
             rec.update(updates)
 
     def _delete_record(self, doc_id: str) -> None:
+        vault = self._vault()
+        if vault is not None:
+            vault.delete(doc_id)
+            return
         if self.db_manager:
             try:
                 self.db_manager.documents.delete(doc_id)
@@ -696,6 +867,14 @@ class DocumentProcessingService:
     def _search_records(self, entity_type=None, entity_id=None, customer_id=None,
                         category=None, status=None, query=None,
                         limit=50, offset=0, exclude_personal_mislaka=False):
+        vault = self._vault()
+        if vault is not None:
+            return vault.search(
+                query=query, entity_type=entity_type, entity_id=entity_id,
+                customer_id=customer_id, category=category, status=status,
+                exclude_personal_mislaka=exclude_personal_mislaka,
+                limit=limit, offset=offset,
+            )
         if self.db_manager:
             try:
                 return self.db_manager.documents.search_all(
@@ -720,6 +899,13 @@ class DocumentProcessingService:
     def _count_records(self, entity_type=None, entity_id=None, customer_id=None,
                        category=None, status=None, query=None,
                        exclude_personal_mislaka=False, **_ignored) -> int:
+        vault = self._vault()
+        if vault is not None:
+            return vault.count(
+                query=query, entity_type=entity_type, entity_id=entity_id,
+                customer_id=customer_id, category=category, status=status,
+                exclude_personal_mislaka=exclude_personal_mislaka,
+            )
         if self.db_manager:
             try:
                 return self.db_manager.documents.count_filtered(
@@ -760,6 +946,9 @@ class DocumentProcessingService:
         return docs
 
     def _check_duplicate(self, sha256: str, entity_type: Optional[str], entity_id: Optional[str]) -> Optional[str]:
+        vault = self._vault()
+        if vault is not None:
+            return vault.duplicate_of(sha256)
         if self.db_manager:
             try:
                 existing = self.db_manager.documents.get_by_checksum(sha256)
@@ -809,12 +998,12 @@ class DocumentProcessingService:
             # Prefer original filename for OCR language hint (e.g. *_he.pdf).
             name_hint = ''
             try:
-                rec = self._inmemory_store.get(doc_id) or {}
+                rec = self._load_record(doc_id)
                 name_hint = (
-                    rec.get('original_file_name')
-                    or rec.get('file_name')
+                    self._field(rec, 'original_file_name')
+                    or self._field(rec, 'file_name')
                     or ''
-                )
+                ) if rec else ''
             except Exception:
                 name_hint = ''
             if mime.startswith('text/') or ext in ('.csv', '.txt', '.json', '.xml', '.html', '.htm'):
@@ -2028,7 +2217,7 @@ def get_document_service(db_manager=None) -> DocumentProcessingService:
     """Return or create the module-level service singleton."""
     global _default_service
     if _default_service is None:
-        _default_service = DocumentProcessingService(db_manager=db_manager)
+        _default_service = DocumentProcessingService(db_manager=db_manager, durable=True)
     elif db_manager and _default_service.db_manager is None:
         _default_service.db_manager = db_manager
     return _default_service
@@ -2052,7 +2241,13 @@ def _document_intelligence_health() -> Dict[str, Any]:
         'async_enabled': str(os.environ.get('PHINS_DOC_ASYNC', '')).strip().lower() in ('1', 'true', 'yes', 'on'),
     }
     if instance is not None:
-        payload['db_backed'] = getattr(instance, 'db_manager', None) is not None
+        durable = False
+        try:
+            durable = instance._vault() is not None
+        except Exception:
+            pass
+        payload['db_backed'] = durable or getattr(instance, 'db_manager', None) is not None
+        payload['durable_uploads'] = durable
     payload['ocr_cache'] = DocumentProcessingService.ocr_cache_stats()
     return payload
 
