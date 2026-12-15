@@ -2379,20 +2379,25 @@
                 return;
             }
             
-            container.innerHTML = orders.map(order => `
+            // An order that was not executed is shown as that, with the reason, and with no P&L.
+            container.innerHTML = orders.map(order => {
+                const executed = order.status === 'executed';
+                const reason = executed ? '' : (order.failure_reason || order.status || '');
+                return `
                 <div class="order-item">
                     <div class="order-info">
                         <div class="order-side ${order.side}">${order.side === 'buy' ? 'BUY' : 'SELL'}</div>
                         <div>
                             <div class="order-symbol">${order.symbol}</div>
-                            <div class="order-details">${order.quantity.toFixed(4)} @ $${order.price.toFixed(2)}</div>
+                            <div class="order-details">${order.quantity.toFixed(4)} @ $${order.price.toFixed(2)}${reason ? ' · ' + escapeHtml(reason) : ''}</div>
                         </div>
                     </div>
-                    <div class="order-pnl ${order.pnl >= 0 ? 'positive' : 'negative'}">
+                    ${executed ? `<div class="order-pnl ${order.pnl >= 0 ? 'positive' : 'negative'}">
                         ${order.pnl >= 0 ? '+' : ''}$${order.pnl.toFixed(2)}
-                    </div>
+                    </div>` : `<div class="order-pnl negative" data-order-status="${escapeHtml(order.status || '')}">Not executed</div>`}
                 </div>
-            `).join('');
+            `;
+            }).join('');
         }
         
         // ========== POSITIONS WITH REAL-TIME P&L ==========
@@ -3086,8 +3091,17 @@
                 });
                 
                 const data = await response.json();
-                if (data.results && data.results.length > 0) {
-                    showToast(`Executed ${data.results.length} trade(s)`, 'success');
+                // Only an order the book took counts as a trade.
+                const cycleOrders = (data.results || []).map(result => result.order).filter(Boolean);
+                const executedCount = cycleOrders.filter(order => order.status === 'executed').length;
+                const failedCount = cycleOrders.length - executedCount;
+                if (executedCount > 0) {
+                    showToast(
+                        `Executed ${executedCount} trade(s)` + (failedCount ? `, ${failedCount} not executed` : ''),
+                        failedCount ? 'warning' : 'success'
+                    );
+                } else if (failedCount > 0) {
+                    showToast(`${failedCount} order(s) were not executed`, 'error');
                 } else {
                     showToast('No trades executed this cycle', 'info');
                 }
