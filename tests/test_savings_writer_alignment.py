@@ -3521,14 +3521,13 @@ def test_the_owner_still_trades_their_own_book():
         assert status == 200 and body["success"] is True, body
         assert balances[owner]["available"] == pytest.approx(350.0)
 
-        # The algo order is taken on the customer's own id and on a savings account they hold.
-        for account_id in (owner, account.account_id):
-            status, body = _post_json("/api/algo/trade", {
-                "account_id": account_id, "customer_id": owner, "symbol": "BTC", "side": "buy",
-                "amount": 100.0}, headers=as_owner)
-            assert status == 200 and body["success"] is True, body
-            assert body["order"]["account_id"] == account_id
-        assert len(set(orders) - orders_before) == 2
+        # The algo order is taken on a savings account the customer holds, and it is executed.
+        account.balance = 1000.0
+        status, body = _post_json("/api/algo/trade", {
+            "account_id": account.account_id, "customer_id": owner, "symbol": "BTC", "side": "buy",
+            "amount": 100.0}, headers=as_owner)
+        assert status == 200 and body["success"] is True, body
+        assert (body["order"]["account_id"], body["order"]["status"]) == (account.account_id, "executed")
 
         # With no customer id, their own savings account is enough, and the rows are written to them.
         history = len(engine.trade_history) if engine else 0
@@ -3537,8 +3536,18 @@ def test_the_owner_still_trades_their_own_book():
                 "account_id": account.account_id, "customer_id": customer_id, "symbol": "BTC", "side": "buy",
                 "amount": 100.0}, headers=as_owner)
             assert status == 200 and body["success"] is True, body
+            assert body["order"]["status"] == "executed"
         if engine:
             assert {row["customer_id"] for row in engine.trade_history[history:]} == {owner}
+        assert account.balance == pytest.approx(700.0)
+        assert len(set(orders) - orders_before) == 3
+
+        # Their own id is theirs to name, but it is not a savings account: the owner is let through
+        # and the order is not executed.
+        status, body = _post_json("/api/algo/trade", {
+            "account_id": owner, "customer_id": owner, "symbol": "BTC", "side": "buy", "amount": 100.0},
+            headers=as_owner)
+        assert (status, body["success"], body["error"]) == (400, False, "Account not found"), body
         assert account.account_id not in portal.INVESTMENT_ACCOUNTS
     finally:
         portal.SESSIONS.pop("phins_own_owner", None)
@@ -3552,3 +3561,154 @@ def test_the_owner_still_trades_their_own_book():
         if engine:
             del engine.trade_history[history_before:]
             engine.customer_profits.pop(owner, None)
+
+
+def _algo_book(portal, engine, owner, account, balances):
+    """Everything an algo trade writes for one customer, as plain values."""
+    return {
+        "algo_balance": dict(balances[owner]),
+        "savings_cash": account.balance,
+        "savings_assets": [(asset.symbol, asset.quantity) for asset in account.assets],
+        "savings_transactions": len(account.transactions),
+        "profit_history": len(engine.trade_history) if engine else 0,
+        "profit_total": engine.total_realized_profit if engine else 0,
+        "profit_row": owner in engine.customer_profits if engine else False,
+        "investment_row": owner in portal.INVESTMENT_ACCOUNTS,
+        "ledger_rows": sorted(key for key, row in portal.TRANSACTION_LEDGER.items()
+                              if row.get("customer_id") == owner),
+        "nft_tokens": sorted(key for key, row in portal.NFT_LEDGER.items()
+                             if row.get("customer_id") == owner),
+    }
+
+
+def _drop_algo_test_rows(portal, engine, owner, account, balances, orders, orders_before, history_before):
+    portal.portfolio_service.accounts.pop(account.account_id, None)
+    balances.pop(owner, None)
+    portal.INVESTMENT_ACCOUNTS.pop(owner, None)
+    for order_id in set(orders) - orders_before:
+        orders.pop(order_id, None)
+    if engine:
+        del engine.trade_history[history_before:]
+        engine.customer_profits.pop(owner, None)
+
+
+def test_an_algo_order_that_was_not_executed_is_a_failure_and_writes_nothing():
+    """The order used to be answered ``success: true`` and written to the ledger as a trade."""
+    import json
+    import os
+    from urllib.request import urlopen
+
+    import web_portal.server as portal
+    from services.algo_trading_service import get_algo_trading_service, get_profit_engine
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    owner = "CUST-ALGOFAIL-1"
+    balances = portal.unified_balance_service.algo_trading_balances
+    balances[owner] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+    account = portal.portfolio_service.create_savings_account(owner, "POL-ALGOFAIL-1", 0.0)
+    account.balance = 50.0
+    orders = get_algo_trading_service().orders
+    orders_before = set(orders)
+    engine = get_profit_engine()
+    history_before = len(engine.trade_history) if engine else 0
+    before = _algo_book(portal, engine, owner, account, balances)
+    refused = [
+        # The customer's own id is not a savings account.
+        ({"account_id": owner, "side": "buy", "amount": 100.0}, "Account not found"),
+        # More than the account holds.
+        ({"account_id": account.account_id, "side": "buy", "amount": 100.0}, "Insufficient funds"),
+        # Nothing held to sell.
+        ({"account_id": account.account_id, "side": "sell", "amount": 10.0}, "Asset BTC not in portfolio"),
+    ]
+    try:
+        seen = set(orders_before)
+        for payload, reason in refused:
+            status, body = _post_json("/api/algo/trade", dict(payload, customer_id=owner, symbol="BTC"))
+            assert status == 400, body
+            assert body["success"] is False and body["error"] == reason, body
+            assert "profit_data" not in body and "nft_token_id" not in body["order"]
+            assert "ledger_recorded" not in body["order"]
+            order = body["order"]
+            assert (order["status"], order["failure_reason"]) == ("failed", reason)
+            # The attempt stays on the order list, as failed.
+            (order_id,) = set(orders) - seen
+            seen.add(order_id)
+            assert order_id == order["order_id"] and orders[order_id].status == "failed"
+            assert _algo_book(portal, engine, owner, account, balances) == before, payload
+
+        with urlopen(os.environ["TEST_BASE_URL"] + f"/api/algo/orders?account_id={account.account_id}") as response:
+            listed = json.loads(response.read().decode())
+        assert {(row["status"], row["failure_reason"]) for row in listed["orders"]} == {
+            ("failed", "Insufficient funds"), ("failed", "Asset BTC not in portfolio")}
+
+        # An order the account can pay for is executed and written as before.
+        status, body = _post_json("/api/algo/trade", {
+            "account_id": account.account_id, "customer_id": owner, "symbol": "BTC", "side": "buy",
+            "amount": 40.0})
+        assert status == 200 and body["success"] is True, body
+        assert (body["order"]["status"], body["order"]["failure_reason"]) == ("executed", "")
+        assert body["order"]["ledger_recorded"] is True and body["order"]["nft_token_id"]
+        after = _algo_book(portal, engine, owner, account, balances)
+        assert after["savings_cash"] == pytest.approx(10.0)
+        assert after["algo_balance"]["available"] == pytest.approx(460.0)
+        assert after["algo_balance"]["in_positions"] == pytest.approx(40.0)
+        assert after["profit_history"] == before["profit_history"] + (1 if engine else 0)
+        assert len(after["ledger_rows"]) > len(before["ledger_rows"])
+    finally:
+        _drop_algo_test_rows(portal, engine, owner, account, balances, orders, orders_before, history_before)
+
+
+def test_a_bot_order_that_was_not_executed_is_not_recorded(monkeypatch):
+    import web_portal.server as portal
+    from types import SimpleNamespace
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    owner = "CUST-ALGOFAIL-2"
+    service = portal.unified_balance_service
+    service.algo_trading_balances[owner] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+
+    def order(order_id, status):
+        return {"order_id": order_id, "account_id": owner, "symbol": "BTC", "side": "buy",
+                "quantity": 0.5, "price": 100.0, "status": status}
+
+    def rows():
+        return sorted(key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == owner)
+
+    cycle = [{"action": "buy", "symbol": "BTC", "order": order("ORD-BOT-FAILED", "failed")},
+             {"action": "buy", "symbol": "BTC", "order": order("ORD-BOT-DONE", "executed")},
+             {"status": "limit_reached", "message": "Daily trade limit reached"}]
+    monkeypatch.setitem(portal.algo_trading_service.bots, "BOT-ALGOFAIL", SimpleNamespace(account_id=owner))
+    monkeypatch.setattr(portal.algo_trading_service, "run_bot_cycle", lambda bot_id: [dict(row) for row in cycle])
+    try:
+        before = rows()
+        status, body = _post_json("/api/algo/bots/run-cycle", {"bot_id": "BOT-ALGOFAIL"})
+        assert status == 200 and body["success"] is True, body
+        failed, done, limit = body["results"]
+        assert failed["ledger_recorded"] is False and "nft_token_id" not in failed
+        assert done["ledger_recorded"] is True and done["nft_token_id"]
+        assert "ledger_recorded" not in limit
+        # Only the executed order moved the balance and reached the ledger.
+        assert service.algo_trading_balances[owner] == {"available": 450.0, "in_positions": 50.0, "total_pnl": 0}
+        assert len(rows()) == len(before) + 1
+
+        # The recorder itself refuses an order that says it was not executed.
+        recorded = rows()
+        for status_value in ("failed", "pending", "cancelled", "partially_filled", ""):
+            with pytest.raises(ValueError, match="was not executed"):
+                service.record_algo_trade(owner, order("ORD-BOT-NOT", status_value))
+            status, body = _post_json("/api/balance/record-algo-trade", {
+                "customer_id": owner, "order_data": order("ORD-BOT-NOT", status_value)})
+            assert status == 400 and "was not executed" in body["error"], body
+        assert rows() == recorded
+        assert service.algo_trading_balances[owner] == {"available": 450.0, "in_positions": 50.0, "total_pnl": 0}
+        # An order with no status is recorded, as it was.
+        unmarked = order("ORD-BOT-PLAIN", None)
+        del unmarked["status"]
+        assert service.record_algo_trade(owner, unmarked)["success"] is True
+        assert len(rows()) == len(recorded) + 1
+    finally:
+        service.algo_trading_balances.pop(owner, None)

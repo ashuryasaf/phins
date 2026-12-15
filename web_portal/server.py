@@ -65854,6 +65854,10 @@ For claims or questions, please contact:
                         customer_id = bot.account_id
                         for result in results:
                             if 'order' in result:
+                                # A bot order that was not executed is not recorded.
+                                if result['order'].get('status') != 'executed':
+                                    result['ledger_recorded'] = False
+                                    continue
                                 try:
                                     ledger_result = unified_balance_service.record_algo_trade(
                                         customer_id=customer_id,
@@ -65931,6 +65935,18 @@ For claims or questions, please contact:
                 from dataclasses import asdict
                 order_dict = asdict(order)
                 order_dict.update(quote_stamp(quote))
+
+                # An order that was not executed moved nothing. It is answered
+                # as a failure and nothing is written for it; it stays on the
+                # order list as failed.
+                if order_dict.get('status') != 'executed':
+                    self._set_json_headers(400)
+                    self.wfile.write(json.dumps({
+                        'success': False,
+                        'error': order.failure_reason or 'The order was not executed',
+                        'order': order_dict,
+                    }).encode('utf-8'))
+                    return
                 
                 # Integrate with profit engine for P&L tracking
                 profit_data = {}
