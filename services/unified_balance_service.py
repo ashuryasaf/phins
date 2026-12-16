@@ -507,6 +507,12 @@ class UnifiedBalanceService:
             Transaction and NFT token details
         """
         order_id = order_data.get('order_id', f"ORD-{random.randint(10000, 99999)}")
+        # An order that says it was not executed moved nothing, so nothing is
+        # recorded for it. An order with no status is recorded as before.
+        status = order_data.get('status')
+        status = getattr(status, 'value', status)
+        if status is not None and str(status).strip().lower() != 'executed':
+            raise ValueError(f"Order {order_id} was not executed ({status}). Nothing was recorded.")
         symbol = order_data.get('symbol', 'UNKNOWN')
         side = order_data.get('side', 'buy')
         quantity = order_data.get('quantity', 0)

@@ -388,24 +388,61 @@ class TestAlgoTradingAPI(unittest.TestCase):
 
     def test_quick_trade(self):
         """Test POST /api/algo/trade: the order is priced from the dated live quote and says so."""
-        with self._quoted():
-            result = self._request('POST', '/api/algo/trade', {
-                'account_id': 'TRADE-TEST',
-                'symbol': 'SPY',
-                'side': 'buy',
-                'amount': 100
-            })
-
-        self.assertEqual(result['status'], 200)
-        self.assertTrue(result['body']['success'])
-        self.assertIn('order', result['body'])
-        order = result['body']['order']
-        self.assertEqual(order['price'], 600.0)
-        self.assertAlmostEqual(order['quantity'], 100 / 600.0)
-        self.assertEqual((order['price_source'], order['price_date']), ('test-feed', '2026-12-11'))
+        import web_portal.server as portal
         from services.algo_trading_service import get_algo_trading_service
-        self.assertIn(order['order_id'], get_algo_trading_service().orders)
-        print(f"✓ POST /api/algo/trade: Order {result['body']['order']['order_id']}")
+
+        orders = get_algo_trading_service().orders
+        before = set(orders)
+        # The order is executed on a savings account that can pay for it.
+        account = portal.portfolio_service.create_savings_account('CUST-TRADE-TEST', 'POL-TRADE-TEST', 0.0)
+        account.balance = 250.0
+        # A trade writes the price it was made at onto the price book.
+        book_price = portal.portfolio_service.MARKET_DATA['SPY'].get('price')
+        try:
+            with self._quoted():
+                result = self._request('POST', '/api/algo/trade', {
+                    'account_id': account.account_id,
+                    'customer_id': 'CUST-TRADE-TEST',
+                    'symbol': 'SPY',
+                    'side': 'buy',
+                    'amount': 100
+                })
+
+            self.assertEqual(result['status'], 200)
+            self.assertTrue(result['body']['success'])
+            self.assertIn('order', result['body'])
+            order = result['body']['order']
+            self.assertEqual(order['status'], 'executed')
+            self.assertEqual(order['price'], 600.0)
+            self.assertAlmostEqual(order['quantity'], 100 / 600.0)
+            self.assertEqual((order['price_source'], order['price_date']), ('test-feed', '2026-12-11'))
+            self.assertIn(order['order_id'], orders)
+            self.assertAlmostEqual(account.balance, 150.0)
+            print(f"✓ POST /api/algo/trade: Order {result['body']['order']['order_id']}")
+
+            # An account that does not exist: the order is not executed and is answered as a failure.
+            with self._quoted():
+                result = self._request('POST', '/api/algo/trade', {
+                    'account_id': 'TRADE-TEST', 'symbol': 'SPY', 'side': 'buy', 'amount': 100})
+            self.assertEqual(result['status'], 400)
+            self.assertFalse(result['body']['success'])
+            self.assertEqual(result['body']['error'], 'Account not found')
+            self.assertEqual(result['body']['order']['status'], 'failed')
+            self.assertNotIn('profit_data', result['body'])
+        finally:
+            from services.algo_trading_service import get_profit_engine
+
+            portal.portfolio_service.accounts.pop(account.account_id, None)
+            portal.portfolio_service.MARKET_DATA['SPY']['price'] = book_price
+            portal.INVESTMENT_ACCOUNTS.pop('CUST-TRADE-TEST', None)
+            engine = get_profit_engine()
+            for order_id in set(orders) - before:
+                orders.pop(order_id, None)
+                if engine:
+                    engine.trade_history[:] = [row for row in engine.trade_history
+                                               if row.get('trade_id') != order_id]
+            if engine:
+                engine.customer_profits.pop('CUST-TRADE-TEST', None)
 
     def test_quick_trade_is_refused_with_no_live_price(self):
         """With no dated live quote no order is made, whatever the price book holds."""

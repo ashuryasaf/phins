@@ -188,6 +188,8 @@ class TradeOrder:
     created_at: str = ""
     executed_at: str = ""
     pnl: float = 0.0
+    # Why the order was not executed. Empty on an order that was.
+    failure_reason: str = ""
     
     def __post_init__(self):
         if not self.created_at:
@@ -1573,11 +1575,13 @@ class AlgoTradingService:
                 return {"success": True, "order": asdict(order), "execution_result": result}
             else:
                 order.status = OrderStatus.FAILED
-                return {"success": False, "error": result.get("error", "Execution failed")}
+                order.failure_reason = str(result.get("error") or "Execution failed")
+                return {"success": False, "error": order.failure_reason}
                 
         except Exception as e:
             order.status = OrderStatus.FAILED
-            return {"success": False, "error": str(e)}
+            order.failure_reason = str(e) or "Execution failed"
+            return {"success": False, "error": order.failure_reason}
     
     def get_bot_performance(self, bot_id: str) -> Dict:
         """Get comprehensive bot performance metrics"""
