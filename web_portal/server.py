@@ -65885,7 +65885,8 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 account_id = data.get('account_id')
-                customer_id = data.get('customer_id', account_id)  # Fall back to account_id for customer
+                # With no customer id, the trade is for whoever holds the account.
+                customer_id = data.get('customer_id') or self._savings_account_owner(account_id) or account_id
                 symbol = data.get('symbol')
                 side = data.get('side')  # buy or sell
                 amount = float(data.get('amount', 100))
@@ -65894,7 +65895,18 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'account_id, symbol, and side are required'}).encode('utf-8'))
                     return
-                
+
+                # SECURITY: only the owner may trade, and only on an account
+                # that is theirs. The trade is written to both ids.
+                if not self._enforce_customer_write(customer_id, 'algo account', allow_staff=False):
+                    return
+                if str(account_id) != str(customer_id) and self._savings_account_owner(account_id) != customer_id:
+                    self._set_json_headers(403)
+                    self.wfile.write(json.dumps(
+                        {'error': 'Access denied - you can only modify your own algo account'}
+                    ).encode('utf-8'))
+                    return
+
                 # A manual trade is priced from a dated live quote and from
                 # nothing else. With none, no order is made.
                 quote = customer_trade_quote(symbol)
@@ -67248,6 +67260,10 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id, symbol, and positive amount required'}).encode('utf-8'))
                     return
+
+                # SECURITY: only the owner may trade on their own book.
+                if not self._enforce_customer_write(customer_id, 'portfolio', allow_staff=False):
+                    return
                 
                 from services.portfolio_tracker_service import TradeType, PortfolioType
                 
@@ -67315,6 +67331,10 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id, symbol, and positive amount required'}).encode('utf-8'))
                     return
+
+                # SECURITY: only the owner may trade on their own book.
+                if not self._enforce_customer_write(customer_id, 'portfolio', allow_staff=False):
+                    return
                 
                 from services.portfolio_tracker_service import TradeType, PortfolioType
                 tt = TradeType.BUY
@@ -67367,6 +67387,10 @@ For claims or questions, please contact:
                 if not customer_id or not symbol or amount <= 0:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id, symbol, and positive amount required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: only the owner may trade on their own book.
+                if not self._enforce_customer_write(customer_id, 'portfolio', allow_staff=False):
                     return
                 
                 from services.portfolio_tracker_service import TradeType, PortfolioType

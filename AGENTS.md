@@ -1788,6 +1788,16 @@ referenced files, commands, paths, and ports still exist.
   is `/trading-terminal.html` (`ADMIN_OPEN_CUSTOMER_PAGES`): it trades the
   platform's broker account and its order routes need an admin session, so
   admin opens it too. Other staff roles do not.
+  The algo desk trade routes (`POST /api/portfolio/trade`, `/buy`, `/sell`,
+  and the manual `POST /api/algo/trade`) take the book from the request
+  body, so each one calls `_enforce_customer_write(..., allow_staff=False)`
+  before a quote is read: 401 with no session outside test mode, 403 for
+  another customer and for staff. `/api/algo/trade` also refuses an
+  `account_id` that is neither the caller's customer id nor a savings
+  account they hold; with no `customer_id` in the body the trade is for the
+  holder of that account. A new route that trades a customer's book does
+  the same. The bot, rebalance, and profit-cycle routes under `/api/algo/` do
+  not check this yet.
 - A customer's personal ID number has exactly one writer:
   `services/customer_identity_service.py` (`set_identity` /
   `reconcile_pipeline_identity`). Records, responses, audit rows and ledger

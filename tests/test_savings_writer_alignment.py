@@ -3400,3 +3400,155 @@ def test_the_tracker_price_and_trade_routes_answer_503_with_no_live_price(monkey
         balances.pop(customer_id, None)
         portal.portfolio_tracker_service.positions.pop(customer_id, None)
         portal.portfolio_tracker_service.trades.pop(customer_id, None)
+
+
+_TRADE_ROUTES = (
+    ("/api/portfolio/trade", {"type": "buy", "amount": 100.0}),
+    ("/api/portfolio/buy", {"amount": 100.0}),
+    ("/api/portfolio/sell", {"amount": 100.0}),
+    ("/api/algo/trade", {"side": "buy", "amount": 100.0}),
+)
+
+
+def _trade_body(path, payload, customer_id, account_id=None):
+    body = dict(payload, customer_id=customer_id, symbol="BTC")
+    if path == "/api/algo/trade":
+        body["account_id"] = account_id or customer_id
+    return body
+
+
+def _trade_session(portal, token, role, customer_id=None):
+    from datetime import datetime, timedelta
+
+    portal.SESSIONS[token] = {"username": token, "role": role,
+                              "expires": (datetime.now() + timedelta(hours=2)).isoformat()}
+    if customer_id:
+        portal.SESSIONS[token]["customer_id"] = customer_id
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_a_trade_is_refused_on_a_book_the_caller_does_not_own(monkeypatch):
+    import web_portal.server as portal
+    from services.algo_trading_service import get_algo_trading_service
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-OWN-1", "CUST-OWN-2"
+    balances = (portal.unified_balance_service.algo_trading_balances if portal.unified_balance_enabled
+                else portal.portfolio_tracker_service.algo_balances)
+    balances[owner] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+    account = portal.portfolio_service.create_savings_account(owner, "POL-OWN-1", 0.0)
+    orders = get_algo_trading_service().orders
+    orders_before = set(orders)
+    as_other = _trade_session(portal, "phins_own_other", "customer", other)
+    as_admin = _trade_session(portal, "phins_own_admin", "admin")
+    as_agent = _trade_session(portal, "phins_own_agent", "agent")
+    as_nobody = _trade_session(portal, "phins_own_blank", "customer")
+
+    def untouched():
+        return (balances[owner] == {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+                and portal.portfolio_tracker_service.trades.get(owner, []) == []
+                and set(orders) == orders_before
+                and owner not in portal.INVESTMENT_ACCOUNTS)
+
+    try:
+        for path, payload in _TRADE_ROUTES:
+            # Another customer, and a customer session with no customer id.
+            for headers in (as_other, as_nobody):
+                status, body = _post_json(path, _trade_body(path, payload, owner), headers=headers)
+                assert status == 403, (path, body)
+                assert body["error"].startswith("Access denied - you can only modify your own"), (path, body)
+            # Staff and other roles do not trade a customer's book.
+            for headers in (as_admin, as_agent):
+                status, body = _post_json(path, _trade_body(path, payload, owner), headers=headers)
+                assert (status, body) == (403, {"error": "Access denied"}), (path, body)
+            assert untouched(), path
+
+        # The caller's own id with somebody else's account, or an account nobody holds.
+        for account_id in (account.account_id, owner, "ACC-NOT-THERE"):
+            status, body = _post_json(
+                "/api/algo/trade",
+                {"account_id": account_id, "customer_id": other, "symbol": "BTC", "side": "buy", "amount": 100.0},
+                headers=as_other)
+            assert (status, body) == (403, {"error": "Access denied - you can only modify your own algo account"})
+        # No customer id in the body: the trade is for whoever holds the account, and is checked the same way.
+        for customer_id in (None, ""):
+            for account_id in (owner, account.account_id, "ACC-NOT-THERE"):
+                status, body = _post_json(
+                    "/api/algo/trade",
+                    {"account_id": account_id, "customer_id": customer_id, "symbol": "BTC", "side": "buy",
+                     "amount": 100.0},
+                    headers=as_other)
+                assert status == 403, body
+        assert untouched()
+
+        # Signed out, outside test mode.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for path, payload in _TRADE_ROUTES:
+            status, body = _post_json(path, _trade_body(path, payload, owner))
+            assert (status, body) == (401, {"error": "Unauthorized"}), (path, body)
+        assert untouched()
+    finally:
+        for token in ("phins_own_other", "phins_own_admin", "phins_own_agent", "phins_own_blank"):
+            portal.SESSIONS.pop(token, None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        balances.pop(owner, None)
+
+
+def test_the_owner_still_trades_their_own_book():
+    import web_portal.server as portal
+    from services.algo_trading_service import get_algo_trading_service, get_profit_engine
+
+    _keep_injected_portal_state()
+    owner = "CUST-OWN-3"
+    balances = (portal.unified_balance_service.algo_trading_balances if portal.unified_balance_enabled
+                else portal.portfolio_tracker_service.algo_balances)
+    balances[owner] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+    account = portal.portfolio_service.create_savings_account(owner, "POL-OWN-3", 0.0)
+    orders = get_algo_trading_service().orders
+    orders_before = set(orders)
+    engine = get_profit_engine()
+    history_before = len(engine.trade_history) if engine else 0
+    as_owner = _trade_session(portal, "phins_own_owner", "customer", owner)
+    try:
+        status, body = _post_json("/api/portfolio/trade", {
+            "customer_id": owner, "symbol": "BTC", "type": "buy", "amount": 100.0}, headers=as_owner)
+        assert status == 200 and body["success"] is True, body
+        status, body = _post_json("/api/portfolio/buy", {
+            "customer_id": owner, "symbol": "BTC", "amount": 100.0}, headers=as_owner)
+        assert status == 200 and body["success"] is True, body
+        status, body = _post_json("/api/portfolio/sell", {
+            "customer_id": owner, "symbol": "BTC", "amount": 50.0}, headers=as_owner)
+        assert status == 200 and body["success"] is True, body
+        assert balances[owner]["available"] == pytest.approx(350.0)
+
+        # The algo order is taken on the customer's own id and on a savings account they hold.
+        for account_id in (owner, account.account_id):
+            status, body = _post_json("/api/algo/trade", {
+                "account_id": account_id, "customer_id": owner, "symbol": "BTC", "side": "buy",
+                "amount": 100.0}, headers=as_owner)
+            assert status == 200 and body["success"] is True, body
+            assert body["order"]["account_id"] == account_id
+        assert len(set(orders) - orders_before) == 2
+
+        # With no customer id, their own savings account is enough, and the rows are written to them.
+        history = len(engine.trade_history) if engine else 0
+        for customer_id in (None, ""):
+            status, body = _post_json("/api/algo/trade", {
+                "account_id": account.account_id, "customer_id": customer_id, "symbol": "BTC", "side": "buy",
+                "amount": 100.0}, headers=as_owner)
+            assert status == 200 and body["success"] is True, body
+        if engine:
+            assert {row["customer_id"] for row in engine.trade_history[history:]} == {owner}
+        assert account.account_id not in portal.INVESTMENT_ACCOUNTS
+    finally:
+        portal.SESSIONS.pop("phins_own_owner", None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        balances.pop(owner, None)
+        portal.portfolio_tracker_service.positions.pop(owner, None)
+        portal.portfolio_tracker_service.trades.pop(owner, None)
+        portal.INVESTMENT_ACCOUNTS.pop(owner, None)
+        for order_id in set(orders) - orders_before:
+            orders.pop(order_id, None)
+        if engine:
+            del engine.trade_history[history_before:]
+            engine.customer_profits.pop(owner, None)
