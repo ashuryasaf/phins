@@ -3420,8 +3420,9 @@ def _trade_body(path, payload, customer_id, account_id=None):
 def _trade_session(portal, token, role, customer_id=None):
     from datetime import datetime, timedelta
 
-    portal.SESSIONS[token] = {"username": token, "role": role,
-                              "expires": (datetime.now() + timedelta(hours=2)).isoformat()}
+    # Stamped like a login, so a crisis drop an earlier test left in effect does not close it.
+    portal.SESSIONS[token] = portal._stamp_session_payload({
+        "username": token, "role": role, "expires": (datetime.now() + timedelta(hours=2)).isoformat()})
     if customer_id:
         portal.SESSIONS[token]["customer_id"] = customer_id
     return {"Authorization": f"Bearer {token}"}
@@ -3814,6 +3815,7 @@ def test_the_algo_order_trail_classes_an_order_only_from_the_order_list_on_hand(
     assert customer["without_failed_orders"] == {"available": 465.0, "in_positions": 130.0, "total_pnl": 0.0}
     assert balances[owner]["available"] == -500.0
     assert trail["evidence"]["orders_on_hand"] == 6 and trail["evidence"]["order_list_available"] is True
+    assert trail["evidence"]["orders_on_hand_by_status"] == {"executed": 1, "failed": 5}
 
     # Every customer, one class, one page.
     everyone = algo_order_trail(*books, row_class="failed_order", page=2, page_size=3)

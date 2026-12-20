@@ -174,9 +174,9 @@
       });
       var order = el('td', null, 'who');
       order.appendChild(el('strong', item.order_id || 'No order id'));
-      order.appendChild(document.createTextNode(
-        String(item.recorded_at || '').replace('T', ' ').slice(0, 19) + ' · ' + (item.customer_id || '')
-      ));
+      order.appendChild(document.createTextNode(String(item.recorded_at || '').replace('T', ' ').slice(0, 19)));
+      order.appendChild(document.createElement('br'));
+      order.appendChild(document.createTextNode(item.customer_id || ''));
       return [
         order,
         el('td', String(item.side || '').toUpperCase() + ' ' + (item.symbol || '')),
@@ -187,6 +187,12 @@
       ];
     });
     ordersEl.appendChild(table(head, rows));
+  }
+
+  function held(evidence) {
+    var by = evidence.orders_on_hand_by_status || {};
+    var parts = Object.keys(by).map(function (status) { return by[status] + ' ' + status; });
+    return parts.length ? ' (' + parts.join(', ') + '; an order that was not executed has no ledger row)' : '';
   }
 
   function paint(trail) {
@@ -217,7 +223,7 @@
         'Unconfirmed: ' + (unconfirmed.orders || 0) + ' (' + money(unconfirmed.value) + '). ' +
         'Filled: ' + (filled.orders || 0) + ' (' + money(filled.value) + '). ' +
         'Seals that do not verify: ' + (summary.broken_seals || 0) + '. ' +
-        'Orders on the list this server holds: ' + (evidence.orders_on_hand || 0) + '.';
+        'Orders on the list this server holds: ' + (evidence.orders_on_hand || 0) + held(evidence) + '.';
     }
     paintCustomers(trail.customers || []);
     paintOrders(trail.items || []);

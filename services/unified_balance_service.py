@@ -1068,6 +1068,11 @@ def algo_order_trail(
         str(_trail_order_field(order, 'created_at') or '') for order in orders_on_hand.values()
     )
     created = [stamp for stamp in created if stamp]
+    # An order that was not executed is on the list and has no row here.
+    held_by_status: Dict[str, int] = {}
+    for order in orders_on_hand.values():
+        status = str(_trail_order_field(order, 'status') or 'unknown').strip().lower()
+        held_by_status[status] = held_by_status.get(status, 0) + 1
     return {
         'read_only': True,
         'generated_at': datetime.now().isoformat(),
@@ -1075,6 +1080,7 @@ def algo_order_trail(
         'evidence': {
             'order_list_available': orders is not None,
             'orders_on_hand': len(orders_on_hand),
+            'orders_on_hand_by_status': dict(sorted(held_by_status.items())),
             'earliest_order_on_hand': created[0] if created else None,
             'basis': ALGO_ORDER_TRAIL_BASIS,
         },
