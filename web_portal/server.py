@@ -39548,8 +39548,32 @@ For claims or questions, please contact:
             
             account_id = qs.get('account_id', [''])[0]
             limit = int(qs.get('limit', ['50'])[0])
-            
-            orders = algo_trading_service.get_order_history(account_id if account_id else None, limit)
+
+            # SECURITY: orders are read by the holder of the account they are
+            # on, and by the staff roles that read a customer's book.
+            if not session and not PHINS_TEST_MODE:
+                self._set_json_headers(401)
+                self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+                return
+            own_accounts = None
+            if session:
+                holder = (self._savings_account_owner(account_id) or account_id) if account_id else None
+                authorized, reader_id, error = authorize_customer_data(session, holder, 'algo orders')
+                if not authorized:
+                    self._set_json_headers(403)
+                    self.wfile.write(json.dumps({'error': error}).encode('utf-8'))
+                    return
+                if not account_id and get_effective_role(session) not in CUSTOMER_BOOK_READ_ROLES:
+                    # No account named: the reader's own accounts, not the whole list.
+                    own_accounts = {str(reader_id)}
+                    if portfolio_enabled and portfolio_service is not None:
+                        own_accounts.update(
+                            str(held.account_id) for held in portfolio_service.get_customer_accounts(reader_id)
+                        )
+
+            orders = algo_trading_service.get_order_history(
+                account_id if account_id else None, limit, account_ids=own_accounts,
+            )
             self._set_json_headers()
             self.wfile.write(json.dumps({'orders': orders}).encode('utf-8'))
             return
@@ -65737,6 +65761,12 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'account_id required'}).encode('utf-8'))
                     return
+
+                # SECURITY: only the account's owner changes its risk profile.
+                # Asked before the lookup, so the answer does not say whether
+                # an account exists.
+                if not self._enforce_customer_write(self._savings_account_owner(account_id), 'savings account', allow_staff=False):
+                    return
                 
                 account = portfolio_service.get_account(account_id)
                 if not account:
@@ -65803,6 +65833,10 @@ For claims or questions, please contact:
                 if not account_id or monthly_contribution < 0:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'account_id and non-negative monthly_contribution required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: only the account's owner sets its contribution.
+                if not self._enforce_customer_write(self._savings_account_owner(account_id), 'savings account', allow_staff=False):
                     return
                 
                 account = portfolio_service.get_account(account_id)
@@ -66053,6 +66087,14 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 bot_id = data.get('bot_id')
+                # SECURITY: a cycle places orders on the bot's account, so
+                # only the holder of that account runs it. The holder is read
+                # from the account, not from what the bot was created with.
+                bot_account = getattr(algo_trading_service.bots.get(bot_id), 'account_id', None)
+                if not self._enforce_customer_write(
+                    self._savings_account_owner(bot_account) or bot_account, 'trading bot', allow_staff=False,
+                ):
+                    return
                 results = algo_trading_service.run_bot_cycle(bot_id)
                 
                 # Record each trade on unified balance ledgers

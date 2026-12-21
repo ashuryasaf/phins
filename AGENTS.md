@@ -1929,8 +1929,22 @@ referenced files, commands, paths, and ports still exist.
   `account_id` that is neither the caller's customer id nor a savings
   account they hold; with no `customer_id` in the body the trade is for the
   holder of that account. A new route that trades a customer's book does
-  the same. The bot, rebalance, and profit-cycle routes under `/api/algo/` do
-  not check this yet.
+  the same. `POST /api/savings/update-risk-profile` and
+  `POST /api/savings/update-contribution` make the same call for the
+  holder of the savings account, before the account is looked up, so the
+  answer does not say whether an account exists.
+  `POST /api/algo/bots/run-cycle` makes it for the holder of the bot's
+  account (the savings account's customer, else the account id itself),
+  never for the `customer_id` the bot was created with.
+  `GET /api/algo/orders` is a read: 401 with no session outside test mode,
+  a customer (or a role-switched agent or supplier) reads the orders on
+  their own customer id and their own savings accounts, and
+  `CUSTOMER_BOOK_READ_ROLES` read any account
+  (`authorize_customer_data`). With no `account_id` a customer gets their
+  own accounts' orders, not the whole list. The other bot routes (create,
+  start, stop, delete, update, list, performance), rebalance, the
+  profit-cycle routes, and the account-id reads under `/api/savings/`
+  (transactions, projections, recommendations) do not check this yet.
 - A customer's personal ID number has exactly one writer:
   `services/customer_identity_service.py` (`set_identity` /
   `reconcile_pipeline_identity`). Records, responses, audit rows and ledger

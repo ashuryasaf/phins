@@ -5619,3 +5619,189 @@ def test_non_string_signal_id_is_rejected_before_creating_an_order(monkeypatch):
         for key in [key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == customer_id]:
             portal.TRANSACTION_LEDGER.pop(key, None)
 
+
+def _owned_savings_books(portal, monkeypatch, owner, other):
+    """Two customers with a savings account each, one order on each account and one on the owner's customer id."""
+    from services.algo_trading_service import OrderStatus, OrderType, TradeOrder
+
+    algo = portal.algo_trading_service
+    account = portal.portfolio_service.create_savings_account(owner, "POL-GATE-1", 500.0)
+    theirs = portal.portfolio_service.create_savings_account(other, "POL-GATE-2", 500.0)
+    placed = {}
+    for order_id, account_id, created_at in (
+            ("ORD-GATE-OWNER", account.account_id, "2026-12-21T10:00:00"),
+            ("ORD-GATE-OWNER-ID", owner, "2026-12-21T11:00:00"),
+            ("ORD-GATE-OTHER", theirs.account_id, "2026-12-21T12:00:00")):
+        placed[order_id] = TradeOrder(order_id, account_id, "BTC", OrderType.MARKET, "buy", 1.0, 100.0,
+                                      status=OrderStatus.EXECUTED, created_at=created_at)
+        monkeypatch.setitem(algo.orders, order_id, placed[order_id])
+    return account, theirs, placed
+
+
+def test_a_savings_setting_is_changed_only_by_the_holder_of_the_account(monkeypatch):
+    import copy
+
+    import web_portal.server as portal
+    from services.investment_portfolio_service import RiskProfile, book_record
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-GATE-1", "CUST-GATE-2"
+    account, theirs, _orders = _owned_savings_books(portal, monkeypatch, owner, other)
+    as_owner = _trade_session(portal, "phins_gate_owner", "customer", owner)
+    as_other = _trade_session(portal, "phins_gate_other", "customer", other)
+    as_blank = _trade_session(portal, "phins_gate_blank", "customer")
+    as_admin = _trade_session(portal, "phins_gate_admin", "admin")
+    as_agent = _trade_session(portal, "phins_gate_agent", "agent")
+    as_accountant = _trade_session(portal, "phins_gate_accountant", "accountant")
+    routes = (("/api/savings/update-risk-profile", {"risk_profile": "aggressive"}),
+              ("/api/savings/update-contribution", {"monthly_contribution": 77.0}))
+    as_stored = copy.deepcopy(book_record(account))
+    saves = []
+    monkeypatch.setattr(portal, "_store_trading_records", lambda: saves.append(1))
+    try:
+        for path, change in routes:
+            body_for = dict(change, account_id=account.account_id)
+            for headers in (as_other, as_blank):
+                status, body = _post_json(path, body_for, headers=headers)
+                assert (status, body) == (
+                    403, {"error": "Access denied - you can only modify your own savings account"}), path
+            # The staff gate answers the risk profile and the route answers the contribution: both refuse.
+            for headers in (as_admin, as_accountant, as_agent):
+                status, body = _post_json(path, body_for, headers=headers)
+                assert status == 403 and body["error"].startswith("Access denied"), (path, body)
+            # An account nobody holds is refused the same way, so the answer does not say which ids exist.
+            status, body = _post_json(path, dict(change, account_id="SAV-NOT-THERE"), headers=as_other)
+            assert (status, body) == (
+                403, {"error": "Access denied - you can only modify your own savings account"}), path
+        assert book_record(account) == as_stored and saves == []
+
+        # Signed out, outside test mode: nobody is told whether the account exists.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for path, change in routes:
+            for account_id in (account.account_id, "SAV-NOT-THERE"):
+                status, body = _post_json(path, dict(change, account_id=account_id))
+                assert (status, body) == (401, {"error": "Unauthorized"}), path
+        assert book_record(account) == as_stored and saves == []
+
+        # The holder changes both, and the account is stored each time.
+        status, body = _post_json(routes[0][0], dict(routes[0][1], account_id=account.account_id), headers=as_owner)
+        assert status == 200 and (body["old_risk_profile"], body["new_risk_profile"]) == ("moderate", "aggressive")
+        status, body = _post_json(routes[1][0], dict(routes[1][1], account_id=account.account_id), headers=as_owner)
+        assert status == 200 and (body["old_monthly_contribution"], body["new_monthly_contribution"]) == (500.0, 77.0)
+        assert (account.risk_profile, account.monthly_contribution) == (RiskProfile.AGGRESSIVE, 77.0)
+        assert account.target_allocation == portal.portfolio_service.RISK_ALLOCATIONS[RiskProfile.AGGRESSIVE]
+        assert saves == [1, 1]
+        # A request that names no account is still answered as before.
+        status, body = _post_json(routes[1][0], {"account_id": "", "monthly_contribution": 5.0}, headers=as_owner)
+        assert status == 400, body
+        # The other customer's account was never touched.
+        assert (theirs.risk_profile, theirs.monthly_contribution) == (RiskProfile.MODERATE, 500.0)
+    finally:
+        for token in ("owner", "other", "blank", "admin", "agent", "accountant"):
+            portal.SESSIONS.pop(f"phins_gate_{token}", None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        portal.portfolio_service.accounts.pop(theirs.account_id, None)
+
+
+def test_the_order_list_is_read_by_the_holder_of_the_account_and_by_staff_who_read_the_book(monkeypatch):
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-GATE-3", "CUST-GATE-4"
+    account, theirs, placed = _owned_savings_books(portal, monkeypatch, owner, other)
+    as_owner = _trade_session(portal, "phins_gate_owner", "customer", owner)
+    as_other = _trade_session(portal, "phins_gate_other", "customer", other)
+    as_blank = _trade_session(portal, "phins_gate_blank", "customer")
+    as_admin = _trade_session(portal, "phins_gate_admin", "admin")
+    as_actuary = _trade_session(portal, "phins_gate_actuary", "actuary")
+    as_nobody = {"Authorization": "Bearer phins_gate_no_such_session"}
+
+    def listed(query, headers):
+        status, body = _get_json("/api/algo/orders" + query, headers)
+        assert status == 200, (query, body)
+        return [order["order_id"] for order in body["orders"] if order["order_id"] in placed]
+
+    try:
+        # The holder: one account, their customer id, and with no account named all of theirs and no others.
+        assert listed(f"?account_id={account.account_id}", as_owner) == ["ORD-GATE-OWNER"]
+        assert listed(f"?account_id={owner}", as_owner) == ["ORD-GATE-OWNER-ID"]
+        assert listed("", as_owner) == ["ORD-GATE-OWNER-ID", "ORD-GATE-OWNER"]
+        assert listed("?limit=1", as_owner) == ["ORD-GATE-OWNER-ID"]
+        status, body = _get_json("/api/algo/orders?limit=500", as_owner)
+        assert {order["account_id"] for order in body["orders"]} == {account.account_id, owner}
+        assert listed("", as_other) == ["ORD-GATE-OTHER"]
+        # A reader with no account of their own is given none, not the whole list.
+        assert portal.algo_trading_service.get_order_history(account_ids=set()) == []
+
+        # Another customer's account, their customer id, and an account nobody holds.
+        for account_id in (theirs.account_id, other, "SAV-NOT-THERE"):
+            status, body = _get_json(f"/api/algo/orders?account_id={account_id}", as_owner)
+            assert (status, body) == (403, {"error": "Access denied - you can only access your own algo orders"})
+        # A customer session with no customer id, and a role that does not read a customer's book.
+        for query in ("", f"?account_id={account.account_id}"):
+            status, body = _get_json("/api/algo/orders" + query, as_blank)
+            assert (status, body) == (403, {"error": "Customer session invalid - no customer_id"})
+            status, body = _get_json("/api/algo/orders" + query, as_actuary)
+            assert (status, body) == (403, {"error": "Access denied - invalid role"})
+
+        # Staff who read the book read any account, and the whole list when none is named.
+        assert listed(f"?account_id={theirs.account_id}", as_admin) == ["ORD-GATE-OTHER"]
+        assert listed("", as_admin) == ["ORD-GATE-OTHER", "ORD-GATE-OWNER-ID", "ORD-GATE-OWNER"]
+
+        # Signed out, or with a token that is no session, outside test mode.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for query in ("", f"?account_id={account.account_id}", "?account_id=SAV-NOT-THERE"):
+            for headers in (None, as_nobody):
+                status, body = _get_json("/api/algo/orders" + query, headers)
+                assert (status, body) == (401, {"error": "Unauthorized"}), query
+        assert listed(f"?account_id={account.account_id}", as_owner) == ["ORD-GATE-OWNER"]
+    finally:
+        for token in ("owner", "other", "blank", "admin", "actuary"):
+            portal.SESSIONS.pop(f"phins_gate_{token}", None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        portal.portfolio_service.accounts.pop(theirs.account_id, None)
+
+
+def test_a_bot_cycle_is_run_only_by_the_holder_of_the_account_the_bot_trades(monkeypatch):
+    import web_portal.server as portal
+    from types import SimpleNamespace
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-GATE-5", "CUST-GATE-6"
+    account, theirs, _orders = _owned_savings_books(portal, monkeypatch, owner, other)
+    algo = portal.algo_trading_service
+    as_owner = _trade_session(portal, "phins_gate_owner", "customer", owner)
+    as_other = _trade_session(portal, "phins_gate_other", "customer", other)
+    as_admin = _trade_session(portal, "phins_gate_admin", "admin")
+    # One bot on the savings account, one on the customer id. Each says it belongs to the other customer:
+    # what the bot was created with does not decide who runs it.
+    monkeypatch.setitem(algo.bots, "BOT-GATE-ACCOUNT", SimpleNamespace(account_id=account.account_id, customer_id=other))
+    monkeypatch.setitem(algo.bots, "BOT-GATE-CUSTOMER", SimpleNamespace(account_id=owner, customer_id=other))
+    ran = []
+    monkeypatch.setattr(algo, "run_bot_cycle", lambda bot_id: ran.append(bot_id) or [])
+    try:
+        for bot_id in ("BOT-GATE-ACCOUNT", "BOT-GATE-CUSTOMER", "BOT-NOT-THERE"):
+            status, body = _post_json("/api/algo/bots/run-cycle", {"bot_id": bot_id}, headers=as_other)
+            assert (status, body) == (403, {"error": "Access denied - you can only modify your own trading bot"})
+            status, body = _post_json("/api/algo/bots/run-cycle", {"bot_id": bot_id}, headers=as_admin)
+            assert (status, body) == (403, {"error": "Access denied"})
+        assert ran == []
+
+        for bot_id in ("BOT-GATE-ACCOUNT", "BOT-GATE-CUSTOMER"):
+            status, body = _post_json("/api/algo/bots/run-cycle", {"bot_id": bot_id}, headers=as_owner)
+            assert (status, body) == (200, {"success": True, "bot_id": bot_id, "results": []})
+        assert ran == ["BOT-GATE-ACCOUNT", "BOT-GATE-CUSTOMER"]
+        # The holder's own session does not run a bot that is not there.
+        status, body = _post_json("/api/algo/bots/run-cycle", {"bot_id": "BOT-NOT-THERE"}, headers=as_owner)
+        assert status == 403, body
+
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for bot_id in ("BOT-GATE-ACCOUNT", "BOT-NOT-THERE"):
+            status, body = _post_json("/api/algo/bots/run-cycle", {"bot_id": bot_id})
+            assert (status, body) == (401, {"error": "Unauthorized"})
+        assert ran == ["BOT-GATE-ACCOUNT", "BOT-GATE-CUSTOMER"]
+    finally:
+        for token in ("owner", "other", "admin"):
+            portal.SESSIONS.pop(f"phins_gate_{token}", None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        portal.portfolio_service.accounts.pop(theirs.account_id, None)
