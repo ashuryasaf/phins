@@ -19,9 +19,10 @@ This service provides:
 """
 
 from datetime import datetime
-from typing import Dict, List, Any, Mapping, Optional, Tuple
+from typing import Callable, Dict, List, Any, Mapping, Optional, Tuple
 import random
 import hashlib
+import threading
 
 
 class UnifiedBalanceService:
@@ -538,51 +539,143 @@ class UnifiedBalanceService:
                     f"Order {order_id} on the order list is a different order. Nothing was recorded."
                 )
         stamp = algo_order_stamp(orders, order_id, side, symbol, quantity)
-        
-        # Update algo trading balance
-        balance_updated = customer_id in self.algo_trading_balances
-        if balance_updated:
-            if side == 'buy':
-                # Move from available to positions
-                self.algo_trading_balances[customer_id]['available'] -= total_value
-                self.algo_trading_balances[customer_id]['in_positions'] += total_value
-            else:  # sell
-                # Move from positions back to available (with P&L)
-                pnl = order_data.get('pnl', 0)
-                self.algo_trading_balances[customer_id]['in_positions'] -= total_value
-                self.algo_trading_balances[customer_id]['available'] += total_value + pnl
-                self.algo_trading_balances[customer_id]['total_pnl'] += pnl
-        
-        # Record transaction
-        tx = self.record_transaction(
-            customer_id=customer_id,
-            tx_type=f'algo_trade_{side}',
-            amount=total_value,
-            description=f'{side.upper()} {quantity:.6f} {symbol} @ ${price:.2f}',
-            metadata={
-                'order_id': order_id,
-                'symbol': symbol,
-                'side': side,
-                'quantity': quantity,
-                'price': price,
-                'total_value': total_value,
-                'strategy': order_data.get('strategy'),
-                'bot_id': order_data.get('bot_id'),
-                'signal_id': order_data.get('signal_id'),
-                'stop_loss': order_data.get('stop_loss'),
-                'take_profit': order_data.get('take_profit'),
-                'pnl': order_data.get('pnl', 0),
-                'balance_updated': balance_updated,
-                **stamp,
-            }
-        )
-        
+
+        # One order, one balance row: the check and the write are one step, so
+        # a second request for the same order finds the first one's row. The
+        # customer's algo lock is the one a transfer to this balance holds, so
+        # a deposit waits for the row and the move and does not read between them.
+        from services.savings_pipeline_service import algo_credit_lock
+        with algo_credit_lock(customer_id), _ALGO_RECORD_LOCK:
+            if self.algo_trade_rows(order_id):
+                raise AlgoOrderAlreadyRecorded(
+                    f"Order {order_id} already has its balance row. Nothing was recorded."
+                )
+
+            balance_updated = customer_id in self.algo_trading_balances
+            balance = self.algo_trading_balances[customer_id] if balance_updated else {}
+            moves: List[Tuple[str, Any]] = []
+            if balance_updated:
+                if side == 'buy':
+                    # Move from available to positions
+                    moves = [('available', -total_value), ('in_positions', total_value)]
+                else:  # sell
+                    # Move from positions back to available (with P&L)
+                    pnl = order_data.get('pnl', 0)
+                    moves = [('in_positions', -total_value), ('available', total_value + pnl),
+                             ('total_pnl', pnl)]
+            # A balance record this order cannot move is refused here, while
+            # nothing has been written.
+            for field, _amount in moves:
+                held = balance[field]
+                if isinstance(held, bool) or not isinstance(held, (int, float)):
+                    raise TypeError(
+                        f"The algo balance field {field} is not a number. Nothing was recorded."
+                    )
+
+            # The row is written first and the balance moves after it, so a
+            # row that could not be written leaves nothing to take back.
+            try:
+                tx = self.record_transaction(
+                    customer_id=customer_id,
+                    tx_type=f'algo_trade_{side}',
+                    amount=total_value,
+                    description=f'{side.upper()} {quantity:.6f} {symbol} @ ${price:.2f}',
+                    metadata={
+                        'order_id': order_id,
+                        'symbol': symbol,
+                        'side': side,
+                        'quantity': quantity,
+                        'price': price,
+                        'total_value': total_value,
+                        'strategy': order_data.get('strategy'),
+                        'bot_id': order_data.get('bot_id'),
+                        'signal_id': order_data.get('signal_id'),
+                        'stop_loss': order_data.get('stop_loss'),
+                        'take_profit': order_data.get('take_profit'),
+                        'pnl': order_data.get('pnl', 0),
+                        'balance_updated': balance_updated,
+                        **stamp,
+                    }
+                )
+            except Exception:
+                # A row that reached the ledger before the writer failed says
+                # the balance moved, so it is moved. With no row it is not.
+                if self.algo_trade_rows(order_id):
+                    self._move_algo_balance(customer_id, balance, moves)
+                raise
+            self._move_algo_balance(customer_id, balance, moves)
+
         return {
             'success': True,
             'order_id': order_id,
             'transaction': tx,
             'nft_token_id': tx.get('nft_token_id')
         }
+
+    def _move_algo_balance(self, customer_id: str, balance: Dict[str, Any],
+                           moves: List[Tuple[str, Any]]) -> None:
+        """Add an order's moves to the customer's algo balance as it is now.
+
+        Writing the row can replace the customer's record in the map, so the
+        moves go onto the record the map holds, not the one read before.
+        """
+        if not moves:
+            return
+        live = self.algo_trading_balances.get(customer_id)
+        if not isinstance(live, dict):
+            live = balance
+            self.algo_trading_balances[customer_id] = live
+        for field, amount in moves:
+            held = live.get(field)
+            if isinstance(held, bool) or not isinstance(held, (int, float)):
+                held = 0
+            live[field] = held + amount
+
+    def algo_trade_rows(self, order_id: Any) -> List[str]:
+        """Ids of the balance rows (``algo_trade_buy`` / ``algo_trade_sell``)
+        the ledger holds for this order id."""
+        wanted = str(order_id or '')
+        if not wanted:
+            return []
+        found = []
+        for tx_id, row in list(self.transaction_ledger.items()):
+            if not isinstance(row, dict) or _trail_row_type(row) not in ALGO_TRADE_ROW_TYPES:
+                continue
+            metadata = row.get('metadata')
+            if isinstance(metadata, dict) and str(metadata.get('order_id') or '') == wanted:
+                found.append(str(row.get('id') or tx_id))
+        return found
+
+    def record_listed_algo_order(self, customer_id: str, order_id: Any,
+                                 account_owner: Optional[Callable[[Any], Any]] = None) -> Dict[str, Any]:
+        """Write the balance row for an executed order that does not have one.
+
+        The caller names the order; every figure is read from the order list
+        this process holds. An order that is not on the list, or that was
+        placed on an account the customer does not hold, is answered the same
+        way, so the reply does not say whether another customer's order exists.
+        """
+        service = self.algo_trading_service
+        orders = getattr(service, 'orders', None) if service is not None else None
+        if not isinstance(orders, Mapping):
+            raise AlgoOrderListUnavailable("The order list is unavailable. Nothing was recorded.")
+        order = orders.get(order_id) if isinstance(order_id, str) and order_id else None
+        if order is not None:
+            account_id = _trail_order_field(order, 'account_id')
+            owned = bool(account_id) and str(account_id) == str(customer_id)
+            if not owned and account_id and account_owner is not None:
+                holder = account_owner(account_id)
+                owned = bool(holder) and str(holder) == str(customer_id)
+            if not owned:
+                order = None
+        if order is None:
+            raise AlgoOrderNotListed(
+                f"Order {order_id} is not on the order list for this customer. Nothing was recorded."
+            )
+        return self.record_algo_trade(
+            customer_id,
+            {name: _trail_order_field(order, name) for name in _ALGO_LISTED_ORDER_FIELDS},
+        )
     
     def get_algo_trading_balance(self, customer_id: str) -> Dict[str, Any]:
         """Get algo trading balance for a customer."""
@@ -863,6 +956,26 @@ class UnifiedBalanceService:
 
 
 ALGO_TRADE_ROW_TYPES = ('algo_trade_buy', 'algo_trade_sell')
+# What the recorder reads of an order when the figures come from the order list.
+_ALGO_LISTED_ORDER_FIELDS = (
+    'order_id', 'status', 'symbol', 'side', 'quantity', 'price', 'strategy',
+    'bot_id', 'signal_id', 'stop_loss', 'take_profit', 'pnl',
+)
+_ALGO_RECORD_LOCK = threading.RLock()
+
+
+class AlgoOrderAlreadyRecorded(ValueError):
+    """The ledger already holds the balance row for this order."""
+
+
+class AlgoOrderNotListed(ValueError):
+    """The order list does not hold this order for this customer."""
+
+
+class AlgoOrderListUnavailable(RuntimeError):
+    """There is no order list to read the order from."""
+
+
 ALGO_ORDER_ROW_TYPES = ALGO_TRADE_ROW_TYPES + ('algo_manual_trade',)
 # ``failed_order``: the order list, or the status a sealed row kept from it,
 # says the order was not executed. ``filled``: one of the two says it was.

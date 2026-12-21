@@ -558,6 +558,8 @@ Preferred file-by-task:
 | Premium tax (U11) | `services/mga/premium_tax.py`; jurisdiction rates; additive accrual on bordereau premium cash; never rewrites billed premium; remittance schedule; `GET /api/admin/cashflow/premium-tax`; tests in `tests/test_premium_tax.py` |
 | MGA book storage (U9–U11 records) | `services/mga/book_store.py` (`SealedBook`), `AgentArtifactRepository.{iter_checked,put_checked,delete_checked}`; payable runs, bordereaux, trust movements, the bank import, treaties, cession entries and premium-tax accruals are one checksummed `agent_artifacts` row each (`agent_id` `mga_books`) when the database is on, and a plain dict otherwise. The table is read on every access, so there is no process copy to go stale. A write that cannot be stored raises and the operation stops. A row whose checksum fails is named in `BookIntegrityError`, is not returned, overwritten or deleted, and closes every listing of that book (409 `mga_book_seal_broken`; 503 `mga_book_unavailable` when the table cannot be reached). A record must be whole-record assigned (`book[key] = record`) and survive a JSON round trip unchanged; editing a fetched record in place stores nothing. `clear()` removes stored rows only under `PHINS_TEST_MODE`. Every change runs under `book_store.BOOK_LOCK` (the five modules' `_LOCK`): `with _LOCK:` for a section that writes, `with _LOCK.reading:` for one that only reads. With the database on, a writing section holds the lease row `mga:#lock` (kind `book_lock`), taken by compare-and-swap and shared by every instance, and each book write tests and renews it in the transaction that makes the write (`guard=` on `put_checked` / `delete_checked`). An operation that writes more than one record runs in `book_unit(label)` (the lock, then one transaction), so its records and its ledger seal are stored together. A holder that lost the lease has every later write in that section refused; a caller that cannot get it in time gets 503 `mga_book_busy` and nothing is written. Call `_LOCK.confirm()` before a step under the lock that is not a book write (the ledger mirror). A new `except Exception` around a book call must let `BOOK_ERRORS` through first. U10 stays `partial` on the scorecard until the first-class trust tables land; tests in `tests/test_mga_books_durable.py` |
 | Algo order trail (read-only) | `services/unified_balance_service.py` (`algo_order_trail`, `algo_order_stamp`), `web_portal/api_finance.py`, `web_portal/static/algo-order-trail.js`; tests in `tests/test_savings_writer_alignment.py` |
+| Savings accounts and algo orders that survive a restart | `services/investment_portfolio_service.py` (`seal_book_record`, `restore_book_records`, `writes_book`, `export_account_records`), `services/algo_trading_service.py` (`export_order_records`, `restore_order_records`), `web_portal/server.py` (`_export_trading_records`, `_apply_loaded_trading_records`, `_store_trading_records`); tests in `tests/test_savings_writer_alignment.py` |
+| Algo balance row for an order (recorder) | `services/unified_balance_service.py` (`record_algo_trade`, `record_listed_algo_order`, `algo_trade_rows`), `POST /api/balance/record-algo-trade` in `web_portal/server.py`; tests in `tests/test_savings_writer_alignment.py` |
 | Money APIs + UoW (U12) | `web_portal/api_finance.py`, `api_fiduciary.py`, `api_mga.py`; `services/erp/unit_of_work.py`, `database/ambient.py`; thin strangler dispatch from `server.py`. `with money_uow(label=...):` is one database transaction: with the database on, every `DatabaseManager()` / `get_db_session()` on that thread gets the unit's session (their commits become savepoints), so the rows the block writes are all stored or none is; with it off the block runs as before and yields `None`. Inside a unit `append_event` raises `LedgerPersistError` when the platform-ledger row cannot be written. The event is kept with the unit and joins `transaction_ledger` when the unit commits, so code on another thread never reads an event that may still be rolled back; read a unit's own event from the value `append_event` returned. `DatabaseDict` rows listed inside a unit (`keys()`, `values()`, `items()`, iteration) are read in the unit's transaction and kept with the unit; the shared cache is dropped again when the unit ends, and write listeners hear of a unit's write when it commits and not at all when it does not. Unit-only state goes in `unit.scratch`. A unit holds the ledger chain lock (`CHAIN_LOCK`) from start to end, so no other thread appends between its events and its commit. An exception, a repository write that failed and returned `None`, a base-repository read that failed and answered "not there", a failed inner unit, or a connection reset stops the commit (`UnitOfWorkError`, 503 `money_unit_failed`). Inside a unit `get()`, `in` and `len()` on a `DatabaseDict` raise when the read fails; they answer from the shared cache only outside a unit. A batch read that raises (`get_many_by_id`) does not stop the commit, because its caller reads again. A bulk refresh that was reading while a write was stored, or a unit ended, answers its own read and is not put in the shared cache (`_cache_epoch`, checked and stored under `_cache_guard`). It still moves `content_version()`, so a BI digest is read again. Register in-memory state with `unit.restore_on_rollback(mapping, key)` or `unit.on_rollback(hook)`; `unit.after_commit(hook)` runs once the rows are stored. Lock order: every other process lock first, the unit innermost. `BookLock` raises when it is entered inside a unit by a thread that does not already hold it; use `book_store.book_unit(label)` for the MGA books. Open the unit after the Money Gate, so a break-glass event is kept when the operation is not. In a unit today: remittance build, create, refresh and settle (bordereau, run, trust movement, cession entry and the ledger seal together), the period-close seal with the period state, and the books-tied certificate (`ledger_not_durable` when its row is not stored). The four payout operations are each one unit: a claim payment (`/api/claims/pay`, `/api/claim/{id}/pay`, `claim_payout`), a bill paid from the health wallet (`/api/billing/pay`, `billing.pay`), a withdrawal release (`wallet_withdrawal.release`) and a commission settle (`agent_commission.settle`). Inside a unit the five fiduciary books (`HEALTH_WALLETS`, `WALLET_WITHDRAWALS`, `NFT_LEDGER`, `INVESTMENT_ACCOUNTS`, `PHINS_BALANCE_SHEET`) are table-first (`services/fiduciary/unit_books.py`): the thread works on its own copy of each record it reads by key, the changed records are written to their sealed rows in the unit's transaction (compare-and-swap on the row checksum), and the process books take the change only after the commit. A record another process stored since this one last did is read from its sealed row (`_row_stored_elsewhere`), so a claim that process paid is marked paid and not posted again, and a withdrawal it released is refused as `not_held`; the process's own record changes only when the unit writes to it. A closed Money Gate does not stop that claim from being marked paid (`_claim_posted_on_stored_books`), and a refusal found inside a unit is answered after the unit is closed (`_MoneyUnitAnswer`). A payout that is not stored answers 503 `{error: 'money_unit_failed', reason, operation}`, moves no book, and can be sent again; `reason` is `busy` or `conflict` under contention. A commission settle that cannot store its run takes its `AGPAY-` anchor back with it. A claim whose cash was already posted is marked paid and is not paid again. Read a fiduciary record by key inside the unit before changing it: a reference taken before the unit opened, or from `values()` / `items()`, is the process's record and not the unit's copy. Numeric fields merge as counters and lists as appended rows when another thread moved the same record or another process moved the balance sheet; a number both sides moved to the same value is two movements. A field both sides set differently, or a balance that would go below zero, refuses the unit. A wallet, withdrawal, token or investment row another process stored after the unit read it also refuses the unit (`conflict`), so the same claim, bill or request sent to two processes at once is posted once. `save_ledger_data` inside a unit is put off to one save after the unit has committed and released its locks (none after a rollback); outside a unit it waits for the save gate and returns `False`, leaving the state dirty, when a unit holds it for longer than `PHINS_MONEY_UOW_WAIT_SECONDS`. Not in a unit: the JSON ledger file, the savings pipeline deposit and the premium accounting-book post that follow a bill payment, documents, audit rows, notifications, the kernel-pin restore (journal first), the durability guard, external calls, and writes made by another thread. With the database off the four operations run as before. Under `PHINS_TEST_MODE` the root `conftest.py` empties the fiduciary tables between tests (`clear_fiduciary_tables_for_tests`, after `wait_for_ledger_saves` for a save the previous test left running on its own thread), because a unit reads a record the process does not hold from its sealed row. Tests in `tests/test_money_unit_of_work.py`, `tests/test_money_api_uow.py`, `tests/test_fiduciary_unit_books.py`, `tests/test_payout_units.py` |
 | Binder / entity tenancy (U13) | `services/mga/tenancy.py`; `binder_id` / `entity_id` on `database/models.py` Policy (default `PHINS-DEFAULT` / `PHINS-PLATFORM`); single ledger chain; tests in `tests/test_tenant_isolation.py` |
 | Snapshot SLOs + Durability Guard (U14) | incremental shards in `services/ledger_snapshot_store.py`; `AgentJobQueue.slo_report` (pending age + DLQ); `services/jobs/durability_guard_job.py`; tests in `tests/test_ledger_snapshot_slos.py` |
@@ -952,7 +954,8 @@ Environment variables commonly used:
   (`fiduciary.tables_migrated`) and inserts only missing record ids
   (plus an empty balance-sheet row) so a half-finished boot can resume.
   The image creates `/data`, so `phins_ledger_data.json` (algo balances,
-  policy documents, and fiduciary keys while dual) is lost on redeploy
+  savings accounts, the algo order list, policy documents, and fiduciary
+  keys while dual) is lost on redeploy
   unless a volume is mounted there; HTTP serve **refuses to start** in
   real production when the resolved path is under the process tempdir
   (checked in `run_server`, not at import, so cron/worker/bi-snapshot
@@ -1557,6 +1560,69 @@ Environment variables commonly used:
   list is recorded as before. Rows written
   for failed orders before this rule are on the append-only ledger and are
   not rewritten.
+- **Algo balance row, one per order:** `record_algo_trade` refuses an order
+  id that already has an `algo_trade_{side}` row on the ledger
+  (`AlgoOrderAlreadyRecorded`); the check and the write are one locked
+  step, under the customer's algo lock (`algo_credit_lock`, the one a
+  transfer to the algo balance holds). The row is written first and the
+  balance moves after it, onto the record the balances hold at that
+  moment, so a row that cannot be written leaves nothing to take back and
+  a balance moves only when the row that records the move exists. A
+  balance record with a missing or non-numeric field is refused before the
+  row. `create_order` does not give out an id the order list already
+  holds: a second order with the same second and draw gets `-2`, `-3`.
+  `POST /api/balance/record-algo-trade` writes that row for an executed
+  order that does not have one (for example after `ledger_recorded: false`
+  on a trade). It needs the owning customer's session
+  (`_enforce_customer_write`, no staff; 401 signed out). The body names
+  `customer_id` and `order_id` (or `order_data.order_id`); the symbol,
+  side, quantity, price, status, and P&L are read from the order list
+  (`record_listed_algo_order`) and never from the body. The session is
+  checked before the order is looked at. 400 with no order
+  id or for an order that was not executed, 404 when the order is not on
+  the list or was placed on an account the caller does not hold (one
+  answer for both), 409 when the order already has its row, 503 with no
+  order list. The order list is stored with the ledger snapshot (see
+  "Savings accounts and the algo order list are stored"), so the route
+  still finds the order after a restart.
+- **Savings accounts and the algo order list are stored:** the ledger
+  snapshot (`phins_ledger_data.json` and its database copy) carries
+  `savings_accounts` and `algo_orders`, one sealed record each:
+  `{format, record, sha256}`, where `record` is the dataclass as JSON
+  (`seal_book_record` in `services/investment_portfolio_service.py`,
+  formats `phins-savings-account/1` and `phins-algo-order/1`). Boot puts
+  them back into `portfolio_service.accounts` and
+  `algo_trading_service.orders` (`_apply_loaded_trading_records` in
+  `load_ledger_data` and again in `sync_loaded_algo_data`). A record
+  already in the service is kept. A record that is not a sealed record,
+  has another format, fails its checksum, sits under another id, or does
+  not decode to the same values (a field this version would drop counts)
+  is not applied: it is kept as read in `withheld_accounts` /
+  `withheld_orders` and every save writes it back unchanged. A withheld
+  account id is not opened again (`SavingsAccountWithheld`, 409 on
+  `POST /api/savings/create-account`) and a new order never takes a
+  listed or withheld id. A section read while its service is missing
+  stays in `_unapplied_trading_records` and is written back as read.
+  `/api/health` `persistence.trading_records` gives counts only
+  (`state` `intact` / `withheld` / `unapplied`). Writers
+  (`create_savings_account`, `deposit`, `withdraw`, `invest`,
+  `sell_asset`, `create_order`, `execute_order`) run under one
+  `book_lock` (`@writes_book`); the export takes the same lock, so an
+  order is stored with the position it moved. The savings and algo trade
+  routes save before they answer (`_store_trading_records`). The
+  periodic save and the shutdown flush compare the records with the
+  snapshot last loaded or saved (`_trading_records_changed`, a digest of
+  the two sections), so a change no request saved is stored whoever made
+  it: a bot, or a route that sets an account field directly. The price
+  mark a portfolio read refreshes on a held asset (`current_price`) is
+  left out of that comparison (`savings_account_mark`), so a read alone
+  does not make an idle process save; it is stored with the record the
+  next time anything else changes. Mark a new
+  writer `@writes_book`, and take `book_lock` around a change of more
+  than one field. Trading bots and the
+  profit engine's history are still memory only. The sections are this
+  process's books: two server instances do not share them. Tests in
+  `tests/test_savings_writer_alignment.py`.
 - **Algo order side:** an order is a `buy` or a `sell`. `create_order`,
   `POST /api/algo/trade` (400 `side must be buy or sell`), and
   `record_algo_trade` settle the side to lowercase and refuse anything
@@ -1579,8 +1645,9 @@ Environment variables commonly used:
   nothing: a row, a seal that does not verify, and the stored balance are
   reported as they are. `class` is `failed_order`, `filled`, or
   `unconfirmed`. The order list on this process decides when it holds the
-  order (`evidence.reason` `order_on_hand`). The list is held in memory, so
-  after a restart the status the row kept decides (`row_status`), and only
+  order (`evidence.reason` `order_on_hand`). For an order the list does not
+  hold (one placed before the list was stored, or a stored record that was
+  withheld) the status the row kept decides (`row_status`), and only
   when it came from the order list, the seal is the current kind and
   verifies, and the seal's metadata equals the row's; otherwise the order
   is `unconfirmed` (`status_not_sealed`, `status_not_from_order_list`,

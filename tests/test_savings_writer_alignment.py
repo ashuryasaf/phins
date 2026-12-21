@@ -3701,9 +3701,10 @@ def test_a_bot_order_that_was_not_executed_is_not_recorded(monkeypatch):
         for status_value in ("failed", "pending", "cancelled", "partially_filled", ""):
             with pytest.raises(ValueError, match="was not executed"):
                 service.record_algo_trade(owner, order("ORD-BOT-NOT", status_value))
+            # The route reads an order from the order list only, and this one is not on it.
             status, body = _post_json("/api/balance/record-algo-trade", {
                 "customer_id": owner, "order_data": order("ORD-BOT-NOT", status_value)})
-            assert status == 400 and "was not executed" in body["error"], body
+            assert status == 404 and "is not on the order list for this customer" in body["error"], body
         assert rows() == recorded
         assert service.algo_trading_balances[owner] == {"available": 450.0, "in_positions": 50.0, "total_pnl": 0}
         # An order with no status is recorded, as it was.
@@ -4218,7 +4219,7 @@ def test_the_algo_order_trail_counts_a_balance_move_only_when_the_row_records_it
 
 
 def test_a_trade_row_keeps_the_order_status_so_the_order_stays_confirmed_after_a_restart():
-    """The order list is in memory only. The rows a filled order leaves now say that it was filled."""
+    """An order that is no longer on the order list is still confirmed by the rows it left."""
     import web_portal.server as portal
     from services.algo_trading_service import get_algo_trading_service, get_profit_engine
 
@@ -4274,7 +4275,7 @@ def test_a_trade_row_keeps_the_order_status_so_the_order_stays_confirmed_after_a
         (item,) = body["items"]
         assert (item["class"], item["evidence"]["reason"], item["flags"]) == ("filled", "order_on_hand", [])
 
-        # A restart empties the order list. The rows still say what the order did.
+        # The order is gone from the order list. The rows still say what it did.
         held = orders.pop(order["order_id"])
         status, body = _get_json(path, as_admin)
         assert status == 200, body
@@ -4319,3 +4320,1302 @@ def test_an_algo_order_is_a_buy_or_a_sell_and_nothing_else():
     finally:
         for order_id in set(algo.orders) - orders_before:
             algo.orders.pop(order_id, None)
+
+
+def test_the_algo_recorder_writes_one_balance_row_for_an_order_and_moves_the_balance_only_with_its_row():
+    import copy
+    from services.algo_trading_service import OrderStatus
+    from services.unified_balance_service import (
+        AlgoOrderAlreadyRecorded, AlgoOrderListUnavailable, AlgoOrderNotListed,
+    )
+
+    owner, start = "CUST-ONCE-1", {"available": 500.0, "in_positions": 200.0, "total_pnl": 0.0}
+    sale = {"order_id": "ORD-ONCE-1", "account_id": "SAV-ONCE", "symbol": "BTC", "side": "sell",
+            "quantity": 0.5, "price": 100.0, "pnl": 7.0, "status": OrderStatus.EXECUTED}
+    orders = {"ORD-ONCE-1": dict(sale), "ORD-ONCE-2": dict(sale, order_id="ORD-ONCE-2", account_id=owner),
+              "ORD-ONCE-3": dict(sale, order_id="ORD-ONCE-3", account_id="SAV-ELSE"),
+              "ORD-ONCE-4": dict(sale, order_id="ORD-ONCE-4", status=OrderStatus.FAILED)}
+    balances = {owner: dict(start)}
+    service, transactions, nft = _recorder(orders, balances)
+    holders = {"SAV-ONCE": owner, "SAV-ELSE": "CUST-ONCE-2"}
+
+    # The row could not be written: the balance was not moved, so there is nothing to take back.
+    write = service.record_transaction
+
+    def no_row(**kwargs):
+        raise RuntimeError("the ledger is not answering")
+
+    service.record_transaction = no_row
+    with pytest.raises(RuntimeError, match="not answering"):
+        service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+    assert (balances[owner], transactions, nft) == (start, {}, {})
+
+    # Another writer changed the balance while the row was being written. Whatever it read before it
+    # wrote, its figure stays as it left it: this order adds nothing and takes nothing away.
+    def other_writer_then_no_row(**kwargs):
+        balances[owner]["available"] = 800.0
+        balances[owner]["in_positions"] += 25.0
+        raise RuntimeError("the ledger is not answering")
+
+    service.record_transaction = other_writer_then_no_row
+    with pytest.raises(RuntimeError, match="not answering"):
+        service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+    assert (balances[owner], transactions, nft) == (dict(start, available=800.0, in_positions=225.0), {}, {})
+    balances[owner] = dict(start)
+
+    # The customer's algo balance is held for the row and the move, so a transfer to it waits.
+    # Another customer's balance is not held.
+    import threading
+    from services.savings_pipeline_service import algo_credit_lock
+
+    def lock_is_free(customer):
+        found = []
+
+        def attempt():
+            lock = algo_credit_lock(customer)
+            free = lock.acquire(timeout=0.2)
+            if free:
+                lock.release()
+            found.append(free)
+
+        asker = threading.Thread(target=attempt)
+        asker.start()
+        asker.join()
+        return found[0]
+
+    held = []
+
+    def look_then_no_row(**kwargs):
+        held.extend([lock_is_free(owner), lock_is_free("CUST-ONCE-2")])
+        raise RuntimeError("the ledger is not answering")
+
+    service.record_transaction = look_then_no_row
+    with pytest.raises(RuntimeError, match="not answering"):
+        service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+    assert held == [False, True] and lock_is_free(owner) is True
+    assert (balances[owner], transactions, nft) == (start, {}, {})
+
+    # A balance record this order cannot move is refused before anything is written.
+    service.record_transaction = write
+    for broken, error, said in (({"available": 500.0, "in_positions": 200.0}, KeyError, "total_pnl"),
+                                (dict(start, available="500"), TypeError, "available is not a number"),
+                                (dict(start, in_positions=None), TypeError, "in_positions is not a number"),
+                                (dict(start, total_pnl=True), TypeError, "total_pnl is not a number")):
+        balances[owner] = dict(broken)
+        with pytest.raises(error, match=said):
+            service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+        assert (balances[owner], transactions, nft) == (broken, {}, {})
+    balances[owner] = dict(start)
+
+    # The row was written and the writer failed after it: the row says the balance moved, and it did.
+    def row_then_error(**kwargs):
+        write(**kwargs)
+        raise RuntimeError("the save after the row failed")
+
+    service.record_transaction = row_then_error
+    with pytest.raises(RuntimeError, match="after the row failed"):
+        service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+    service.record_transaction = write
+    moved = {"available": 557.0, "in_positions": 150.0, "total_pnl": 7.0}
+    (row,) = transactions.values()
+    assert balances[owner] == moved and row["metadata"]["balance_updated"] is True
+    assert service.algo_trade_rows("ORD-ONCE-1") == [row["id"]]
+
+    # One order, one balance row, by either door.
+    before = copy.deepcopy((transactions, nft, balances))
+    with pytest.raises(AlgoOrderAlreadyRecorded, match="ORD-ONCE-1 already has its balance row"):
+        service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+    with pytest.raises(AlgoOrderAlreadyRecorded):
+        service.record_algo_trade(owner, dict(sale, status="executed"))
+    # Not on the list, on it for an account somebody else holds, or no owner lookup for a savings account.
+    for order_id, lookup in (("ORD-NOT-THERE", holders.get), ("ORD-ONCE-3", holders.get), ("ORD-ONCE-1", None),
+                             ("", holders.get), (None, holders.get), (["ORD-ONCE-2"], holders.get)):
+        with pytest.raises(AlgoOrderNotListed, match="is not on the order list for this customer"):
+            service.record_listed_algo_order(owner, order_id, lookup)
+    with pytest.raises(AlgoOrderNotListed):
+        service.record_listed_algo_order("CUST-ONCE-2", "ORD-ONCE-1", holders.get)
+    with pytest.raises(ValueError, match=r"ORD-ONCE-4 was not executed \(failed\)"):
+        service.record_listed_algo_order(owner, "ORD-ONCE-4", holders.get)
+    assert copy.deepcopy((transactions, nft, balances)) == before
+
+    # An order placed on the customer id itself needs no account lookup. Its figures are the list's.
+    assert service.record_listed_algo_order(owner, "ORD-ONCE-2")["success"] is True
+    second = list(transactions.values())[1]
+    assert (second["type"], second["amount"], second["metadata"]["pnl"]) == ("algo_trade_sell", 50.0, 7.0)
+    assert second["metadata"]["order_status"] == "executed" and second["metadata"]["account_id"] == owner
+    assert balances[owner] == {"available": 614.0, "in_positions": 100.0, "total_pnl": 14.0}
+
+    # Requests for one order that arrive together: the first writes the row, the rest find it.
+    import threading
+    import time
+
+    orders["ORD-ONCE-5"] = dict(sale, order_id="ORD-ONCE-5", account_id=owner)
+
+    def slow_row(**kwargs):
+        time.sleep(0.05)
+        return write(**kwargs)
+
+    service.record_transaction = slow_row
+    outcomes = []
+
+    def ask():
+        try:
+            outcomes.append(service.record_listed_algo_order(owner, "ORD-ONCE-5")["success"])
+        except AlgoOrderAlreadyRecorded:
+            outcomes.append("already recorded")
+
+    callers = [threading.Thread(target=ask) for _ in range(6)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join()
+    service.record_transaction = write
+    assert sorted(outcomes, key=str) == [True] + ["already recorded"] * 5
+    assert len(service.algo_trade_rows("ORD-ONCE-5")) == 1 and len(transactions) == 3
+    assert balances[owner] == {"available": 671.0, "in_positions": 50.0, "total_pnl": 21.0}
+
+    # No order list at all is not the same answer as an order that is not on it.
+    service.algo_trading_service = None
+    with pytest.raises(AlgoOrderListUnavailable):
+        service.record_listed_algo_order(owner, "ORD-ONCE-2")
+
+
+def test_the_algo_recorder_moves_the_balance_record_the_books_hold_after_the_row_is_written():
+    """Writing the row can replace the customer's balance record. The move goes onto the one now held."""
+    from services.algo_trading_service import OrderStatus
+
+    owner, start = "CUST-LIVE-1", {"available": 500.0, "in_positions": 200.0, "total_pnl": 0.0}
+    sale = {"order_id": "ORD-LIVE-1", "account_id": owner, "symbol": "BTC", "side": "sell",
+            "quantity": 0.5, "price": 100.0, "pnl": 7.0, "status": OrderStatus.EXECUTED}
+    buy = dict(sale, order_id="ORD-LIVE-2", side="buy", pnl=0.0)
+    balances = {owner: dict(start)}
+    service, transactions, _nft = _recorder({"ORD-LIVE-1": dict(sale), "ORD-LIVE-2": dict(buy)}, balances)
+    write, read_before = service.record_transaction, balances[owner]
+
+    def row_and_a_new_record(**kwargs):
+        balances[owner] = {"available": 900.0, "in_positions": 300.0, "total_pnl": 1.0}
+        return write(**kwargs)
+
+    service.record_transaction = row_and_a_new_record
+    assert service.record_listed_algo_order(owner, "ORD-LIVE-1")["success"] is True
+    assert read_before == start and balances[owner] is not read_before
+    assert balances[owner] == {"available": 957.0, "in_positions": 250.0, "total_pnl": 8.0}
+
+    # The record is gone when the row comes back: the one that was read takes the move and is put back.
+    def row_and_no_record(**kwargs):
+        balances.pop(owner)
+        return write(**kwargs)
+
+    read_before = balances[owner]
+    service.record_transaction = row_and_no_record
+    assert service.record_listed_algo_order(owner, "ORD-LIVE-2")["success"] is True
+    assert balances[owner] is read_before
+    assert balances[owner] == {"available": 907.0, "in_positions": 300.0, "total_pnl": 8.0}
+    assert [row["metadata"]["balance_updated"] for row in transactions.values()] == [True, True]
+
+    # A customer with no algo balance gets the row and no balance record.
+    service.record_transaction = write
+    assert service.record_algo_trade("CUST-LIVE-2", dict(sale, order_id="ORD-LIVE-3", status="executed"))["success"]
+    assert set(balances) == {owner} and list(transactions.values())[-1]["metadata"]["balance_updated"] is False
+
+
+def test_an_account_reset_waits_for_a_trade_that_has_its_row_and_not_yet_its_balance_move(monkeypatch):
+    """The reset reads and replaces the algo balance under the customer's algo lock, the one a trade holds."""
+    import threading
+    import web_portal.server as portal
+    from services.algo_trading_service import OrderStatus, OrderType, TradeOrder
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    owner, order_id = "CUST-RESET-TRADE-1", "ORD-RESET-TRADE-1"
+    service = portal.unified_balance_service
+    start = {"available": 500.0, "in_positions": 200.0, "total_pnl": 0.0}
+    portal.CUSTOMERS[owner] = {"id": owner, "name": "Reset Trade"}
+    monkeypatch.setitem(service.algo_trading_balances, owner, dict(start))
+    monkeypatch.setitem(service.algo_trading_service.orders, order_id, TradeOrder(
+        order_id=order_id, account_id=owner, symbol="BTC", order_type=OrderType.MARKET, side="sell",
+        quantity=0.5, price=100.0, status=OrderStatus.EXECUTED, pnl=7.0, executed_at="2026-12-21T09:00:00"))
+    as_admin = _trade_session(portal, "phins_reset_trade_admin", "admin")
+
+    write, in_row, release, outcome = service.record_transaction, threading.Event(), threading.Event(), {}
+
+    def row_that_waits(**kwargs):
+        in_row.set()
+        release.wait(15)
+        return write(**kwargs)
+
+    monkeypatch.setattr(service, "record_transaction", row_that_waits)
+    trade = threading.Thread(target=lambda: outcome.update(trade=service.record_listed_algo_order(owner, order_id)))
+    reset = threading.Thread(target=lambda: outcome.update(
+        reset=_post_json("/api/admin/reset-customer-account", {"customer_id": owner}, as_admin)))
+    try:
+        trade.start()
+        assert in_row.wait(10)
+        reset.start()
+        reset.join(1.5)
+        # The trade's row is being written and its move has not landed. The reset has not read the balance.
+        assert reset.is_alive() and service.algo_trading_balances[owner] == start
+    finally:
+        release.set()
+        trade.join(20)
+        if reset.ident:
+            reset.join(20)
+    assert not trade.is_alive() and not reset.is_alive()
+
+    assert outcome["trade"]["success"] is True
+    status, body = outcome["reset"]
+    assert status == 200 and body["algo_reset"] is True
+    assert service.algo_trading_balances[owner] == {"available": 0, "in_positions": 0, "total_pnl": 0}
+    rows = [row for row in portal.TRANSACTION_LEDGER.values() if row.get("customer_id") == owner]
+    resets = [row for row in rows if row["type"] == "algo_reset"]
+    # The sale put 57.00 into available and took 50.00 out of positions before the reset counted them.
+    assert [(row["amount"], row["metadata"]["old_available"], row["metadata"]["old_positions"]) for row in resets] \
+        == [(-707.0, 557.0, 150.0)]
+    trades = [row for row in rows if (row.get("metadata") or {}).get("order_id") == order_id]
+    assert [row["metadata"]["balance_updated"] for row in trades] == [True]
+
+
+def test_two_orders_made_in_the_same_second_do_not_share_an_id_and_each_gets_its_balance_row(monkeypatch):
+    """An order id is a second and a four-digit draw. The same draw in the same second is not given out twice."""
+    import datetime as real_datetime
+    import services.algo_trading_service as algo_module
+    from services.algo_trading_service import AlgoTradingService
+    from services.investment_portfolio_service import InvestmentPortfolioService
+
+    class OneSecond(real_datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 21, 9, 30, 0)
+
+    monkeypatch.setattr(algo_module, "datetime", OneSecond)
+    monkeypatch.setattr(algo_module.random, "randint", lambda low, high: 4321)
+    savings = InvestmentPortfolioService()
+    algo = AlgoTradingService(savings)
+    owner = "CUST-SAMEID-1"
+    account = savings.create_savings_account(owner, "POL-SAMEID-1", 0.0)
+    account.balance = 1000.0
+    quote = {"ok": True, "symbol": "BTC", "price": 50.0, "date": "2026-12-21", "time": "09:30:00",
+             "quoted_at": "2026-12-21T09:30:00+00:00", "as_of": "2026-12-21T09:30:01+00:00",
+             "source": "test", "asset_class": "crypto"}
+    placed = [algo.create_order(account.account_id, "BTC", "buy", amount, quote=quote) for amount in (100.0, 50.0, 25.0)]
+    base = "ORD-20261221093000-4321"
+    assert [order.order_id for order in placed] == [base, base + "-2", base + "-3"]
+    assert list(algo.orders) == [base, base + "-2", base + "-3"]
+    assert [algo.orders[order.order_id] is order for order in placed] == [True, True, True]
+    assert [order.status.value for order in placed] == ["executed"] * 3
+
+    # Each order gets its own balance row, so each one's move is on the algo balance.
+    from services.unified_balance_service import UnifiedBalanceService
+    transactions, nft = {}, {}
+
+    def record(customer_id, tx_type, amount, description, metadata=None):
+        tx_id = f"TX-{len(transactions) + 1}"
+        _trail_row(transactions, nft, tx_id, customer_id, tx_type, amount, metadata or {},
+                   f"2026-12-21T09:30:{len(transactions):02d}")
+        return transactions[tx_id]
+
+    service = UnifiedBalanceService({}, {}, transactions, nft, record, None, algo_trading_service=algo)
+    service.algo_trading_balances = {owner: {"available": 500.0, "in_positions": 0.0, "total_pnl": 0.0}}
+    for order in placed:
+        assert service.record_listed_algo_order(owner, order.order_id, {account.account_id: owner}.get)["success"] is True
+    assert [row["metadata"]["order_id"] for row in transactions.values()] == [base, base + "-2", base + "-3"]
+    assert service.algo_trading_balances[owner] == {"available": 325.0, "in_positions": 175.0, "total_pnl": 0.0}
+
+    # Orders made at the same moment on several threads still get an id each: the id is chosen and
+    # the order is listed in one step, however long the order takes to make.
+    import threading
+    import time
+    make_order = algo_module.TradeOrder
+
+    def slow_order(**fields):
+        time.sleep(0.01)
+        return make_order(**fields)
+
+    monkeypatch.setattr(algo_module, "TradeOrder", slow_order)
+    made = []
+
+    def place():
+        made.append(algo.create_order(account.account_id, "BTC", "buy", 1.0, quote=quote).order_id)
+
+    callers = [threading.Thread(target=place) for _ in range(12)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join()
+    assert len(set(made)) == 12 and len(algo.orders) == 15 and set(made) <= set(algo.orders)
+
+
+def test_the_algo_recorder_route_is_the_owners_and_reads_the_figures_from_the_order_list(monkeypatch):
+    import copy
+    import web_portal.server as portal
+    from services.algo_trading_service import OrderStatus, OrderType, TradeOrder
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    path = "/api/balance/record-algo-trade"
+    owner, other = "CUST-RECORD-1", "CUST-RECORD-2"
+    service = portal.unified_balance_service
+    orders = service.algo_trading_service.orders
+    start = {"available": 500.0, "in_positions": 200.0, "total_pnl": 0.0}
+    service.algo_trading_balances[owner] = dict(start)
+    service.algo_trading_balances[other] = dict(start)
+    account = portal.portfolio_service.create_savings_account(owner, "POL-RECORD-1", 0.0)
+
+    def listed(order_id, account_id, status=OrderStatus.EXECUTED, side="sell", pnl=7.0):
+        monkeypatch.setitem(orders, order_id, TradeOrder(
+            order_id=order_id, account_id=account_id, symbol="BTC", order_type=OrderType.MARKET, side=side,
+            quantity=0.5, price=100.0, status=status, pnl=pnl, executed_at="2026-12-21T09:00:00"))
+
+    listed("ORD-RECORD-SALE", owner)
+    listed("ORD-RECORD-SAVINGS", account.account_id, side="buy", pnl=0.0)
+    listed("ORD-RECORD-FAILED", owner, status=OrderStatus.FAILED)
+    listed("ORD-RECORD-OTHER", other)
+    # What a caller used to be able to dictate. None of it is read.
+    lie = {"order_id": "ORD-RECORD-SALE", "symbol": "ETH", "side": "buy", "quantity": 5000.0, "price": 1000000.0,
+           "pnl": 1000000.0, "status": "executed", "account_id": other}
+
+    as_owner = _trade_session(portal, "phins_record_owner", "customer", owner)
+    as_other = _trade_session(portal, "phins_record_other", "customer", other)
+    as_blank = _trade_session(portal, "phins_record_blank", "customer")
+    as_admin = _trade_session(portal, "phins_record_admin", "admin")
+    as_agent = _trade_session(portal, "phins_record_agent", "agent")
+
+    def books():
+        return copy.deepcopy((
+            sorted((key, row) for key, row in portal.TRANSACTION_LEDGER.items()
+                   if row.get("customer_id") in (owner, other)),
+            sorted(key for key, token in portal.NFT_LEDGER.items() if token.get("owner_id") in (owner, other)),
+            service.algo_trading_balances[owner], service.algo_trading_balances[other]))
+
+    try:
+        before = books()
+        assert before[0] == []
+
+        # Signed out, outside test mode: the route used to answer this caller.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        # No order named. An empty order used to be written as a sealed zero-value row.
+        unnamed = ({"customer_id": owner}, {"customer_id": owner, "order_data": {}},
+                   {"customer_id": owner, "order": lie}, {"customer_id": owner, "order_data": "ORD-RECORD-SALE"},
+                   {"customer_id": owner, "order_id": ["ORD-RECORD-SALE"]})
+        named = ({"customer_id": owner, "order_id": "ORD-RECORD-SALE"}, {"customer_id": owner, "order_data": lie})
+        # Who is asking is settled before the order is looked at.
+        for payload in named + unnamed:
+            assert _post_json(path, payload) == (401, {"error": "Unauthorized"}), payload
+            # Another customer, a customer session with no customer id, staff, and another role.
+            for headers in (as_other, as_blank):
+                assert _post_json(path, payload, headers=headers) == (
+                    403, {"error": "Access denied - you can only modify your own algo balance"}), payload
+            for headers in (as_admin, as_agent):
+                assert _post_json(path, payload, headers=headers) == (403, {"error": "Access denied"}), payload
+
+        for payload in unnamed:
+            assert _post_json(path, payload, headers=as_owner) == (400, {"error": "order_id required"}), payload
+        for payload in ({"order_id": "ORD-RECORD-SALE"}, {"customer_id": ["CUST"], "order_id": "ORD-RECORD-SALE"},
+                        ["ORD-RECORD-SALE"]):
+            assert _post_json(path, payload, headers=as_owner) == (400, {"error": "customer_id required"}), payload
+
+        # Not on the list, and on the list for somebody else, are one answer.
+        answers = set()
+        for headers, customer_id, order_id in ((as_owner, owner, "ORD-RECORD-NOT-THERE"),
+                                               (as_owner, owner, "ORD-RECORD-OTHER"),
+                                               (as_other, other, "ORD-RECORD-SALE"),
+                                               (as_other, other, "ORD-RECORD-SAVINGS")):
+            status, body = _post_json(path, {"customer_id": customer_id, "order_id": order_id}, headers=headers)
+            assert status == 404, body
+            answers.add(body["error"].replace(order_id, "ORD"))
+        assert answers == {"Order ORD is not on the order list for this customer. Nothing was recorded."}
+
+        # The list says it failed. The caller saying otherwise changes nothing.
+        status, body = _post_json(path, {"customer_id": owner, "order_data": dict(lie, order_id="ORD-RECORD-FAILED")},
+                                  headers=as_owner)
+        assert status == 400 and "ORD-RECORD-FAILED was not executed (failed)" in body["error"], body
+        assert books() == before
+
+        # The owner's executed order: the row and the move are the list's figures, not the body's.
+        status, body = _post_json(path, {"customer_id": owner, "order_data": lie}, headers=as_owner)
+        assert status == 200 and body["success"] is True and body["order_id"] == "ORD-RECORD-SALE", body
+        row = portal.TRANSACTION_LEDGER[body["transaction"]["id"]]
+        assert (row["customer_id"], row["type"], row["amount"]) == (owner, "algo_trade_sell", 50.0)
+        kept = {name: row["metadata"][name] for name in (
+            "symbol", "side", "quantity", "price", "pnl", "balance_updated", "order_status", "account_id",
+            "order_status_source", "order_executed_at")}
+        assert kept == {"symbol": "BTC", "side": "sell", "quantity": 0.5, "price": 100.0, "pnl": 7.0,
+                        "balance_updated": True, "order_status": "executed", "account_id": owner,
+                        "order_status_source": "order_list", "order_executed_at": "2026-12-21T09:00:00"}
+        assert portal.NFT_LEDGER[row["nft_token_id"]]["metadata"] == row["metadata"]
+        assert service.algo_trading_balances[owner] == {"available": 557.0, "in_positions": 150.0, "total_pnl": 7.0}
+
+        # The same order again: refused, and the balance is not moved a second time.
+        recorded = books()
+        for payload in ({"customer_id": owner, "order_id": "ORD-RECORD-SALE"}, {"customer_id": owner, "order_data": lie}):
+            status, body = _post_json(path, payload, headers=as_owner)
+            assert status == 409 and "ORD-RECORD-SALE already has its balance row" in body["error"], body
+        assert books() == recorded
+
+        # An order placed on a savings account the owner holds.
+        status, body = _post_json(path, {"customer_id": owner, "order_id": "ORD-RECORD-SAVINGS"}, headers=as_owner)
+        assert status == 200 and body["transaction"]["type"] == "algo_trade_buy", body
+        assert body["transaction"]["metadata"]["account_id"] == account.account_id
+        assert service.algo_trading_balances[owner] == {"available": 507.0, "in_positions": 200.0, "total_pnl": 7.0}
+        assert service.algo_trading_balances[other] == start
+        assert len(books()[0]) == 2
+    finally:
+        for token in ("phins_record_owner", "phins_record_other", "phins_record_blank", "phins_record_admin",
+                      "phins_record_agent"):
+            portal.SESSIONS.pop(token, None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        service.algo_trading_balances.pop(owner, None)
+        service.algo_trading_balances.pop(other, None)
+
+
+# ---------------------------------------------------------------------------
+# The order list and the savings accounts are stored, sealed one record each
+# ---------------------------------------------------------------------------
+
+
+def _trading_books():
+    from services.algo_trading_service import AlgoTradingService
+    from services.investment_portfolio_service import InvestmentPortfolioService
+
+    savings = InvestmentPortfolioService()
+    return savings, AlgoTradingService(savings)
+
+
+def _traded_books():
+    """A savings account with a position, and an executed and a failed order on it."""
+    import json
+
+    savings, algo = _trading_books()
+    account = savings.create_savings_account("CUST-KEPT-1", "POL-KEPT-1", 120.0)
+    savings.deposit(account.account_id, 500.0)
+    quote = _live_quote("BTC", 50.0)
+    bought = algo.create_order(account.account_id, "BTC", "buy", 100.0, quote=quote, signal_id="SIG-1")
+    failed = algo.create_order(account.account_id, "BTC", "buy", 5000.0, quote=quote)
+    assert (bought.status.value, failed.status.value) == ("executed", "failed")
+    # What a restart reads is what a JSON file gave back.
+    stored = json.loads(json.dumps({"savings_accounts": savings.export_account_records(),
+                                    "algo_orders": algo.export_order_records()}))
+    return savings, algo, account, stored
+
+
+def test_a_savings_account_and_an_algo_order_are_stored_sealed_and_come_back_as_they_were():
+    from services.algo_trading_service import ALGO_ORDER_FORMAT, OrderStatus, OrderType
+    from services.investment_portfolio_service import SAVINGS_ACCOUNT_FORMAT, RiskProfile
+
+    savings, algo, account, stored = _traded_books()
+    assert set(stored["savings_accounts"]) == {account.account_id} and set(stored["algo_orders"]) == set(algo.orders)
+    for section, record_format in (("savings_accounts", SAVINGS_ACCOUNT_FORMAT), ("algo_orders", ALGO_ORDER_FORMAT)):
+        for entry in stored[section].values():
+            assert set(entry) == {"format", "record", "sha256"} and entry["format"] == record_format
+            assert len(entry["sha256"]) == 64
+
+    restarted_savings, restarted_algo = _trading_books()
+    assert restarted_savings.restore_account_records(stored["savings_accounts"]) == {
+        "restored": 1, "kept_live": 0, "withheld": {}}
+    assert restarted_algo.restore_order_records(stored["algo_orders"]) == {
+        "restored": 2, "kept_live": 0, "withheld": {}}
+
+    # The same account: cash, position, history, and the time it was last written.
+    restored = restarted_savings.accounts[account.account_id]
+    assert restored == account and restored is not account
+    assert restored.updated_at == account.updated_at
+    assert (restored.balance, restored.risk_profile) == (400.0, RiskProfile.MODERATE)
+    assert [(asset.symbol, asset.quantity, asset.avg_cost) for asset in restored.assets] == [("BTC", 2.0, 50.0)]
+    assert restored.assets[0].asset_class is account.assets[0].asset_class
+    # The same orders, in the order they were placed, with their status as a status.
+    assert list(restarted_algo.orders) == list(algo.orders)
+    for order_id, order in algo.orders.items():
+        assert restarted_algo.orders[order_id] == order
+        assert isinstance(restarted_algo.orders[order_id].status, OrderStatus)
+        assert restarted_algo.orders[order_id].order_type is OrderType.MARKET
+    assert sorted((order.status.value, order.failure_reason) for order in restarted_algo.orders.values()) == [
+        ("executed", ""), ("failed", "Insufficient funds")]
+
+    # Stored again it is the same snapshot, so a restart changes no record.
+    assert restarted_savings.export_account_records() == stored["savings_accounts"]
+    assert restarted_algo.export_order_records() == stored["algo_orders"]
+    # The order list sits on the savings book's lock, so both are read in one step.
+    assert restarted_algo.book_lock is restarted_savings.book_lock
+
+    # A record already live is kept: the stored one does not replace it.
+    restored.balance = 1.0
+    assert restarted_savings.restore_account_records(stored["savings_accounts"]) == {
+        "restored": 0, "kept_live": 1, "withheld": {}}
+    assert restarted_savings.accounts[account.account_id].balance == 1.0
+
+
+def test_an_order_is_sealed_again_whenever_one_of_its_values_changes():
+    """The seal of an order is kept between saves. It is made again when the order is not the same."""
+    from services.algo_trading_service import ALGO_ORDER_FORMAT, OrderStatus
+    from services.investment_portfolio_service import open_book_record
+
+    _savings, algo, _account, _stored = _traded_books()
+    executed_id, failed_id = list(algo.orders)
+    first = algo.export_order_records()
+    # A snapshot is a copy: what is done to it does not reach the next one.
+    first[executed_id]["record"]["pnl"] = 1000000.0
+    first[failed_id]["sha256"] = "0" * 64
+    second = algo.export_order_records()
+    assert second[executed_id]["record"]["pnl"] == 0.0
+    assert all(open_book_record(entry, ALGO_ORDER_FORMAT)[1] == "" for entry in second.values())
+
+    changes = (("pnl", 12.5), ("status", OrderStatus.CANCELLED), ("failure_reason", "taken back"),
+               ("filled_quantity", 1), ("filled_quantity", 1.0), ("signal_id", None), ("executed_at", ""))
+    seen = {second[executed_id]["sha256"]}
+    for name, value in changes:
+        setattr(algo.orders[executed_id], name, value)
+        exported = algo.export_order_records()
+        record, reason = open_book_record(exported[executed_id], ALGO_ORDER_FORMAT)
+        assert reason == "" and record[name] == getattr(value, "value", value), name
+        assert type(record[name]) is type(getattr(value, "value", value)), name
+        assert exported[executed_id]["sha256"] not in seen, name
+        seen.add(exported[executed_id]["sha256"])
+        # The order that did not change keeps its record.
+        assert exported[failed_id] == second[failed_id]
+
+    # A value that can change in place is sealed from the order every time.
+    algo.orders[failed_id].signal_id = ["SIG-1"]
+    assert algo.export_order_records()[failed_id]["record"]["signal_id"] == ["SIG-1"]
+    algo.orders[failed_id].signal_id.append("SIG-2")
+    assert algo.export_order_records()[failed_id]["record"]["signal_id"] == ["SIG-1", "SIG-2"]
+    # An order taken off the list is not exported from a kept seal.
+    del algo.orders[executed_id]
+    assert set(algo.export_order_records()) == {failed_id}
+    assert set(algo._sealed_orders) <= {failed_id}
+
+
+def _resealed(entry, **changes):
+    from services.investment_portfolio_service import seal_book_record
+
+    return seal_book_record(changes.pop("record_format", entry["format"]), dict(entry["record"], **changes))
+
+
+_DOES_NOT_RESTORE = "does_not_restore_to_the_stored_record"
+_NOT_APPLIED = {
+    # A figure changed in the file: the seal no longer matches.
+    "a figure was changed": ("checksum_mismatch", lambda entry: dict(
+        entry, record=dict(entry["record"], balance=999999.0))),
+    "the seal was removed": ("not_a_sealed_record", lambda entry: entry["record"]),
+    "something was added beside the seal": ("not_a_sealed_record", lambda entry: dict(entry, note="checked")),
+    # A seal written by a later version of the record.
+    "a format this version does not read": ("unknown_format", lambda entry: _resealed(
+        entry, record_format=entry["format"] + "9")),
+    # Sealed, but it does not make the account it says it is.
+    "a value this version does not have": (_DOES_NOT_RESTORE + ":ValueError", lambda entry: _resealed(
+        entry, risk_profile="reckless")),
+    "a position with no figures": (_DOES_NOT_RESTORE + ":TypeError", lambda entry: _resealed(
+        entry, assets=[{"symbol": "BTC"}])),
+    # Applying it would drop the field, and the next save would store the account without it.
+    "a field this version would drop": (_DOES_NOT_RESTORE + ":ValueError", lambda entry: _resealed(
+        entry, pledged_to="LOAN-1")),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_NOT_APPLIED))
+def test_a_stored_savings_account_that_fails_its_check_is_not_applied_and_is_written_back_as_read(case):
+    import copy
+    from services.investment_portfolio_service import SavingsAccountWithheld
+
+    _savings, _algo, account, stored = _traded_books()
+    account_id = account.account_id
+    reason, change = _NOT_APPLIED[case]
+    stored["savings_accounts"][account_id] = change(stored["savings_accounts"][account_id])
+    as_read = copy.deepcopy(stored["savings_accounts"])
+
+    savings, algo = _trading_books()
+    report = savings.restore_account_records(stored["savings_accounts"])
+    assert report == {"restored": 0, "kept_live": 0, "withheld": {account_id: reason}}
+    assert savings.accounts == {} and savings.get_customer_accounts("CUST-KEPT-1") == []
+    # Every save writes the record back as it was read. It is never resealed or dropped.
+    assert savings.export_account_records() == as_read
+    assert savings.export_account_records() == as_read
+    # A new account is not opened in its place, and nothing is traded on it.
+    with pytest.raises(SavingsAccountWithheld):
+        savings.create_savings_account("CUST-KEPT-1", "POL-KEPT-1", 0.0)
+    assert savings.deposit(account_id, 10.0) == {"success": False, "error": "Account not found"}
+    assert savings.accounts == {} and savings.export_account_records() == as_read
+    # Another customer's account is not held up by it.
+    other = savings.create_savings_account("CUST-KEPT-2", "POL-KEPT-2", 0.0)
+    exported = savings.export_account_records()
+    assert set(exported) == {account_id, other.account_id} and exported[account_id] == as_read[account_id]
+
+    # The orders on that account are their own records and are still listed.
+    assert algo.restore_order_records(stored["algo_orders"])["restored"] == 2
+
+
+def test_a_stored_order_that_fails_its_check_is_not_applied_and_its_id_is_not_given_out_again(monkeypatch):
+    import copy
+    from datetime import datetime
+    import services.algo_trading_service as algo_module
+
+    _savings, listed, account, stored = _traded_books()
+    executed_id, failed_id = list(listed.orders)
+    # A failed order edited to say it was executed, and an order filed under another order's id.
+    stored["algo_orders"][failed_id]["record"]["status"] = "executed"
+    moved = stored["algo_orders"].pop(executed_id)
+    stored["algo_orders"]["ORD-SOMEWHERE-ELSE"] = moved
+    as_read = copy.deepcopy(stored["algo_orders"])
+
+    savings, algo = _trading_books()
+    assert savings.restore_account_records(stored["savings_accounts"])["restored"] == 1
+    assert algo.restore_order_records(stored["algo_orders"]) == {"restored": 0, "kept_live": 0, "withheld": {
+        failed_id: "checksum_mismatch", "ORD-SOMEWHERE-ELSE": "stored_under_another_id"}}
+    assert algo.orders == {} and algo.get_order_history(account.account_id) == []
+    assert algo.export_order_records() == as_read
+
+    # A new order made in the same second with the same draw takes another id.
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 21, 9, 0, 0)
+
+    monkeypatch.setattr(algo_module, "datetime", _Clock)
+    monkeypatch.setattr(algo_module.random, "randint", lambda low, high: 4321)
+    taken = "ORD-20261221090000-4321"
+    algo.withheld_orders[taken] = {"stored": {"kept": "as read"}, "reason": "not_a_sealed_record"}
+    quote = _live_quote("BTC", 50.0)
+    first = algo.create_order(account.account_id, "BTC", "buy", 50.0, quote=quote)
+    second = algo.create_order(account.account_id, "BTC", "buy", 50.0, quote=quote)
+    assert (first.order_id, second.order_id) == (taken + "-2", taken + "-3")
+    exported = algo.export_order_records()
+    assert list(exported) == [first.order_id, second.order_id, failed_id, "ORD-SOMEWHERE-ELSE", taken]
+    assert exported[taken] == {"kept": "as read"} and exported[failed_id] == as_read[failed_id]
+
+    # A section that is not a set of records is kept whole, and the list still takes orders.
+    _savings, odd = _trading_books()
+    assert odd.restore_order_records(["not", "records"]) == {
+        "restored": 0, "kept_live": 0, "withheld": {"*": "not_a_sealed_record"}}
+    assert odd.export_order_records() == {"*": ["not", "records"]}
+    # A snapshot written before orders were stored has no section, and changes nothing.
+    assert odd.restore_order_records(None) == {"restored": 0, "kept_live": 0, "withheld": {}}
+    assert odd.export_order_records() == {"*": ["not", "records"]}
+
+
+@pytest.fixture
+def _snapshot_file(monkeypatch, tmp_path):
+    """The ledger snapshot in a file of this test's own, read back as JSON."""
+    import json
+    import web_portal.server as portal
+
+    path = tmp_path / "phins_ledger_data.json"
+    monkeypatch.setattr(portal, "LEDGER_PERSISTENCE_FILE", str(path))
+    monkeypatch.setattr(portal, "PERSISTENCE_ENABLED", True)
+
+    def read():
+        return json.loads(path.read_text()) if path.exists() else None
+
+    read.path = path
+    yield read
+    portal._unapplied_trading_records.clear()
+
+
+def test_an_order_and_the_account_it_moved_are_in_the_snapshot_and_come_back_after_a_restart(_snapshot_file):
+    """The order list used to be in memory only, so after a restart the trail and the recorder had no order."""
+    import web_portal.server as portal
+    from services.algo_trading_service import get_algo_trading_service, get_profit_engine
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    owner = "CUST-RESTART-1"
+    balances = portal.unified_balance_service.algo_trading_balances
+    balances[owner] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+    account = portal.portfolio_service.create_savings_account(owner, "POL-RESTART-1", 0.0)
+    account.balance = 200.0
+    algo = get_algo_trading_service()
+    assert algo is portal.algo_trading_service
+    orders = algo.orders
+    orders_before = set(orders)
+    engine = get_profit_engine()
+    history_before = len(engine.trade_history) if engine else 0
+    as_admin = _trade_session(portal, "phins_restart_admin", "admin")
+    as_owner = _trade_session(portal, "phins_restart_owner", "customer", owner)
+    trade = {"account_id": account.account_id, "customer_id": owner, "symbol": "BTC"}
+    trail = f"/api/admin/cashflow/algo-order-trail?customer_id={owner}"
+    try:
+        # A filled order and a refused one. Both answers come after the snapshot is written.
+        status, body = _post_json("/api/algo/trade", dict(trade, side="buy", amount=40.0), headers=as_owner)
+        assert status == 200 and body["order"]["status"] == "executed", body
+        filled = body["order"]["order_id"]
+        assert _snapshot_file()["algo_orders"][filled]["record"]["status"] == "executed"
+        status, body = _post_json("/api/algo/trade", dict(trade, side="buy", amount=5000.0), headers=as_owner)
+        assert status == 400 and body["order"]["status"] == "failed", body
+        refused = body["order"]["order_id"]
+
+        snapshot = _snapshot_file()
+        assert {filled, refused} <= set(snapshot["algo_orders"])
+        kept = snapshot["algo_orders"][filled]["record"]
+        assert (kept["status"], kept["account_id"], kept["side"], kept["executed_at"]) == (
+            "executed", account.account_id, "buy", orders[filled].executed_at)
+        assert snapshot["algo_orders"][refused]["record"]["failure_reason"] == "Insufficient funds"
+        stored_account = snapshot["savings_accounts"][account.account_id]["record"]
+        assert stored_account["customer_id"] == owner and stored_account["balance"] == pytest.approx(160.0)
+        assert [asset["symbol"] for asset in stored_account["assets"]] == ["BTC"]
+        assert portal._trading_records_changed() is False
+        before = (orders[filled], orders[refused], account)
+
+        # A restart: the process starts with no order and no savings account, and reads the snapshot.
+        del orders[filled], orders[refused]
+        del portal.portfolio_service.accounts[account.account_id]
+        status, body = _post_json("/api/balance/record-algo-trade", {"customer_id": owner, "order_id": filled},
+                                  headers=as_owner)
+        assert status == 404, body
+        assert portal.load_ledger_data() is True
+        portal.sync_loaded_algo_data()
+        assert portal._unapplied_trading_records == {}
+
+        # The same orders and the same account, and nothing waiting to be stored again.
+        assert (orders[filled], orders[refused]) == before[:2]
+        account = portal.portfolio_service.accounts[account.account_id]
+        assert account == before[2] and account is not before[2]
+        assert portal._trading_records_changed() is False
+        assert portal._trading_records_health() == {"state": "intact", "withheld": 0, "unapplied_sections": 0}
+
+        status, body = _get_json(f"/api/algo/orders?account_id={account.account_id}")
+        assert {(row["order_id"], row["status"]) for row in body["orders"]} == {
+            (filled, "executed"), (refused, "failed")}
+        # The trail reads the order itself again, not only what its row kept.
+        status, body = _get_json(trail, as_admin)
+        assert status == 200, body
+        by_order = {item["order_id"]: item for item in body["items"]}
+        assert (by_order[filled]["class"], by_order[filled]["evidence"]["reason"]) == ("filled", "order_on_hand")
+        # The recorder finds the order and answers from it: this one already has its balance row.
+        status, body = _post_json("/api/balance/record-algo-trade", {"customer_id": owner, "order_id": filled},
+                                  headers=as_owner)
+        assert status == 409 and f"{filled} already has its balance row" in body["error"], body
+        status, body = _post_json("/api/balance/record-algo-trade", {"customer_id": owner, "order_id": refused},
+                                  headers=as_owner)
+        assert status == 400 and f"{refused} was not executed (failed)" in body["error"], body
+        # The owner still holds the account, and sells what the order bought.
+        status, body = _post_json("/api/algo/trade", dict(trade, side="sell", amount=40.0), headers=as_owner)
+        assert status == 200 and body["order"]["status"] == "executed", body
+        assert account.assets == [] and account.balance == pytest.approx(200.0)
+        snapshot = _snapshot_file()
+        assert snapshot["savings_accounts"][account.account_id]["record"]["assets"] == []
+        assert snapshot["algo_orders"][body["order"]["order_id"]]["record"]["side"] == "sell"
+    finally:
+        for token in ("phins_restart_admin", "phins_restart_owner"):
+            portal.SESSIONS.pop(token, None)
+        _drop_algo_test_rows(portal, engine, owner, account, balances, orders, orders_before, history_before)
+
+
+def test_a_withheld_savings_account_is_not_opened_again_and_the_snapshot_keeps_it_as_read(_snapshot_file):
+    import copy
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    owner = "CUST-WITHHELD-1"
+    savings = portal.portfolio_service
+    account = savings.create_savings_account(owner, "POL-WITHHELD-1", 0.0)
+    account_id = account.account_id
+    account.balance = 75.0
+    as_owner = _trade_session(portal, "phins_withheld_owner", "customer", owner)
+    create = {"customer_id": owner, "policy_id": "POL-WITHHELD-1", "monthly_contribution": 100}
+    try:
+        assert portal.save_ledger_data() is True
+        stored = _snapshot_file()["savings_accounts"]
+        # The file is edited while the server is down.
+        stored[account_id]["record"]["balance"] = 7500.0
+        as_read = copy.deepcopy(stored[account_id])
+        del savings.accounts[account_id]
+        portal._unapplied_trading_records["savings_accounts"] = stored
+        portal._apply_loaded_trading_records()
+
+        assert account_id not in savings.accounts and savings.get_customer_accounts(owner) == []
+        assert savings.withheld_accounts[account_id] == {"stored": as_read, "reason": "checksum_mismatch"}
+        health = _get_json("/api/health")[1]["persistence"]["trading_records"]
+        assert health == {"state": "withheld", "withheld": 1, "unapplied_sections": 0}
+
+        # The customer is told, and no empty account takes its place.
+        status, body = _post_json("/api/savings/create-account", create, headers=as_owner)
+        assert status == 409 and "did not pass its integrity check" in body["error"], body
+        assert account_id not in body["error"] and account_id not in savings.accounts
+        status, body = _post_json("/api/savings/deposit", {"account_id": account_id, "amount": 10.0},
+                                  headers=as_owner)
+        assert status >= 400, body
+        assert portal.save_ledger_data() is True
+        assert _snapshot_file()["savings_accounts"][account_id] == as_read
+    finally:
+        portal.SESSIONS.pop("phins_withheld_owner", None)
+        savings.withheld_accounts.pop(account_id, None)
+        savings.accounts.pop(account_id, None)
+        portal.INVESTMENT_ACCOUNTS.pop(owner, None)
+
+
+def test_an_order_no_request_stored_is_stored_by_the_next_periodic_save(_snapshot_file, monkeypatch):
+    """A bot places an order with no request behind it. The periodic save finds the records differ from the file."""
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    owner = "CUST-PERIODIC-1"
+    account = portal.portfolio_service.create_savings_account(owner, "POL-PERIODIC-1", 0.0)
+    account.balance = 100.0
+    orders = portal.algo_trading_service.orders
+    orders_before = set(orders)
+    book_price = portal.portfolio_service.MARKET_DATA["BTC"]["price"]
+    try:
+        assert portal.save_ledger_data() is True
+        assert portal._trading_records_changed() is False
+        # Nothing changed: the periodic save leaves the file alone.
+        _snapshot_file.path.unlink()
+        monkeypatch.setattr(portal, "_persistence_dirty", False)
+        portal.save_ledger_data(_periodic=True)
+        assert _snapshot_file() is None
+
+        order = portal.algo_trading_service.create_order(
+            account.account_id, "BTC", "buy", 25.0, quote=_live_quote("BTC", 50.0))
+        assert order.status.value == "executed" and portal._trading_records_changed() is True
+        portal.save_ledger_data(_periodic=True)
+        snapshot = _snapshot_file()
+        assert snapshot["algo_orders"][order.order_id]["record"]["status"] == "executed"
+        assert snapshot["savings_accounts"][account.account_id]["record"]["balance"] == pytest.approx(75.0)
+        assert portal._trading_records_changed() is False
+
+        # Reading the portfolio refreshes the price mark on the held asset. That is not a change to
+        # the account, so a process nobody wrote to does not save.
+        held = account.assets[0]
+        portal.portfolio_service.MARKET_DATA["BTC"]["price"] = 61.0
+        assert portal.portfolio_service.get_portfolio_summary(account.account_id)["account_id"] == account.account_id
+        assert held.current_price == 61.0
+        assert portal._trading_records_changed() is False
+        _snapshot_file.path.unlink()
+        monkeypatch.setattr(portal, "_persistence_dirty", False)
+        portal.save_ledger_data(_periodic=True)
+        assert _snapshot_file() is None
+        # The position itself still counts, and the save that stores it stores the mark with it.
+        held.quantity += 0.25
+        assert portal._trading_records_changed() is True
+        portal.save_ledger_data(_periodic=True)
+        stored_asset = _snapshot_file()["savings_accounts"][account.account_id]["record"]["assets"][0]
+        assert (stored_asset["quantity"], stored_asset["current_price"]) == (0.75, 61.0)
+        assert portal._trading_records_changed() is False
+
+        # A writer that does not go through the savings service (a transfer that takes cash off the
+        # account, or the undo of one that failed) is found the same way.
+        account.balance = 60.0
+        assert portal._trading_records_changed() is True
+        monkeypatch.setattr(portal, "_persistence_dirty", False)
+        portal.save_ledger_data(_periodic=True)
+        assert _snapshot_file()["savings_accounts"][account.account_id]["record"]["balance"] == pytest.approx(60.0)
+        assert portal._trading_records_changed() is False
+        order.pnl = 3.5
+        assert portal._trading_records_changed() is True
+        monkeypatch.setattr(portal, "_persistence_dirty", False)
+        portal.save_ledger_data(_periodic=True)
+        assert _snapshot_file()["algo_orders"][order.order_id]["record"]["pnl"] == 3.5
+
+        # A restart reads the file back. The records are the file's, so nothing is waiting to be stored.
+        del orders[order.order_id], portal.portfolio_service.accounts[account.account_id]
+        monkeypatch.setattr(portal, "_trading_records_stored_digest", "a new process has stored nothing")
+        assert portal._trading_records_changed() is True
+        assert portal.load_ledger_data() is True
+        portal.sync_loaded_algo_data()
+        assert portal._trading_records_changed() is False
+        portal.portfolio_service.accounts[account.account_id].balance = 10.0
+        assert portal._trading_records_changed() is True
+        portal.portfolio_service.accounts[account.account_id].balance = 60.0
+        assert portal._trading_records_changed() is False
+    finally:
+        portal.portfolio_service.MARKET_DATA["BTC"]["price"] = book_price
+        account = portal.portfolio_service.accounts.get(account.account_id, account)
+        for order_id in set(orders) - orders_before:
+            orders.pop(order_id, None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+
+
+def test_stored_orders_with_no_order_list_to_take_them_are_written_back_as_read(_snapshot_file, monkeypatch):
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    listed = portal.algo_trading_service
+    _savings, _algo, _account, stored = _traded_books()
+    monkeypatch.setattr(portal, "algo_trading_service", None)
+    portal._unapplied_trading_records["algo_orders"] = stored["algo_orders"]
+    try:
+        # The algo service did not load. Its stored orders wait, and a save does not write an empty list over them.
+        portal._apply_loaded_trading_records()
+        assert portal._unapplied_trading_records == {"algo_orders": stored["algo_orders"]}
+        health = portal._trading_records_health()
+        assert (health["state"], health["unapplied_sections"]) == ("unapplied", 1)
+        assert portal.save_ledger_data() is True
+        assert _snapshot_file()["algo_orders"] == stored["algo_orders"]
+
+        # With the order list back, the sync applies them.
+        monkeypatch.setattr(portal, "algo_trading_service", listed)
+        portal.sync_loaded_algo_data()
+        assert portal._unapplied_trading_records == {}
+        assert set(stored["algo_orders"]) <= set(listed.orders)
+    finally:
+        for order_id in stored["algo_orders"]:
+            listed.orders.pop(order_id, None)
+
+
+def test_each_savings_route_stores_the_account_before_it_answers(_snapshot_file):
+    """These routes changed the account in memory and answered. A restart then lost the change."""
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    owner = "CUST-ROUTES-1"
+    savings = portal.portfolio_service
+    portal.HEALTH_WALLETS[owner] = {"balance": 0.0, "transactions": []}
+    portal.INVESTMENT_ACCOUNTS[owner] = {"balance": 300.0, "balance_is_unallocated_cash": True}
+    as_owner = _trade_session(portal, "phins_routes_owner", "customer", owner)
+    account_id = None
+
+    def stored():
+        return _snapshot_file()["savings_accounts"][account_id]["record"]
+
+    try:
+        status, body = _post_json("/api/savings/create-account", {
+            "customer_id": owner, "policy_id": "POL-ROUTES-1", "monthly_contribution": 100,
+            "risk_profile": "conservative"}, headers=as_owner)
+        assert status == 201, body
+        account_id = body["account_id"]
+        assert (stored()["customer_id"], stored()["monthly_contribution"], stored()["risk_profile"]) == (
+            owner, 100.0, "conservative")
+        account = savings.accounts[account_id]
+        account.balance = 300.0
+
+        status, body = _post_json("/api/savings/update-contribution", {
+            "account_id": account_id, "monthly_contribution": 250}, headers=as_owner)
+        assert status == 200 and stored()["monthly_contribution"] == 250.0, body
+        status, body = _post_json("/api/savings/update-risk-profile", {
+            "account_id": account_id, "risk_profile": "aggressive"}, headers=as_owner)
+        assert status == 200 and stored()["risk_profile"] == "aggressive", body
+        assert stored()["target_allocation"] == portal.portfolio_service.export_account_records()[
+            account_id]["record"]["target_allocation"]
+
+        status, body = _post_json("/api/savings/invest", {
+            "account_id": account_id, "symbol": "USDC", "amount": 100.0}, headers=as_owner)
+        assert status == 200, body
+        assert [(asset["symbol"], asset["quantity"]) for asset in stored()["assets"]] == [("USDC", body["quantity"])]
+        assert stored()["balance"] == pytest.approx(account.balance)
+        status, body = _post_json("/api/savings/sell", {
+            "account_id": account_id, "symbol": "USDC", "quantity": body["quantity"]}, headers=as_owner)
+        assert status == 200 and stored()["assets"] == [], body
+        status, body = _post_json("/api/savings/withdraw", {"account_id": account_id, "amount": 50.0},
+                                  headers=as_owner)
+        assert status == 200, body
+        assert stored()["balance"] == pytest.approx(account.balance)
+        assert [row["type"] for row in stored()["transactions"]] == [row["type"] for row in account.transactions]
+        # What is stored is the account as it stands.
+        assert stored() == portal.portfolio_service.export_account_records()[account_id]["record"]
+    finally:
+        portal.SESSIONS.pop("phins_routes_owner", None)
+        savings.accounts.pop(account_id, None)
+        portal.HEALTH_WALLETS.pop(owner, None)
+        portal.INVESTMENT_ACCOUNTS.pop(owner, None)
+
+
+def test_a_bot_order_and_an_order_whose_answer_failed_are_stored(_snapshot_file, monkeypatch):
+    import web_portal.server as portal
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    owner = "CUST-BOTSAVE-1"
+    algo = portal.algo_trading_service
+    balances = portal.unified_balance_service.algo_trading_balances
+    balances[owner] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+    account = portal.portfolio_service.create_savings_account(owner, "POL-BOTSAVE-1", 0.0)
+    account.balance = 100.0
+    orders_before = set(algo.orders)
+    as_owner = _trade_session(portal, "phins_botsave_owner", "customer", owner)
+
+    def cycle(bot_id):
+        # More than the account holds: the order fails, and nothing else in the cycle writes a row for it.
+        order = algo.create_order(account.account_id, "BTC", "buy", 5000.0, quote=_live_quote("BTC", 50.0))
+        return [{"action": "buy", "symbol": "BTC", "order": asdict(order)}, {"status": "limit_reached"}]
+
+    monkeypatch.setitem(algo.bots, "BOT-BOTSAVE", SimpleNamespace(account_id=owner))
+    monkeypatch.setattr(algo, "run_bot_cycle", cycle)
+    try:
+        assert portal.save_ledger_data() is True
+        status, body = _post_json("/api/algo/bots/run-cycle", {"bot_id": "BOT-BOTSAVE"})
+        assert status == 200 and body["success"] is True, body
+        bot_order = body["results"][0]["order"]["order_id"]
+        snapshot = _snapshot_file()
+        assert body["results"][0]["ledger_recorded"] is False
+        kept = snapshot["algo_orders"][bot_order]["record"]
+        assert (kept["status"], kept["failure_reason"]) == ("failed", "Insufficient funds")
+        assert snapshot["savings_accounts"][account.account_id]["record"]["balance"] == pytest.approx(100.0)
+
+        # The order is made and the position is bought, and then the route fails before it answers.
+        def broken(quote):
+            raise RuntimeError("the answer could not be written")
+
+        monkeypatch.setattr(portal, "quote_stamp", broken)
+        status, body = _post_json("/api/algo/trade", {
+            "account_id": account.account_id, "customer_id": owner, "symbol": "BTC", "side": "buy",
+            "amount": 30.0}, headers=as_owner)
+        assert (status, body) == (400, {"error": "the answer could not be written"})
+        (made,) = set(algo.orders) - orders_before - {bot_order}
+        snapshot = _snapshot_file()
+        assert snapshot["algo_orders"][made]["record"]["status"] == "executed"
+        assert snapshot["savings_accounts"][account.account_id]["record"]["balance"] == pytest.approx(70.0)
+
+        # A request refused before an order exists stores nothing and still answers.
+        _snapshot_file.path.unlink()
+        status, body = _post_json("/api/algo/trade", {"account_id": account.account_id, "customer_id": owner,
+                                                      "symbol": "BTC", "side": "buy", "amount": "a lot"},
+                                  headers=as_owner)
+        assert status == 400 and "error" in body and _snapshot_file() is None
+    finally:
+        portal.SESSIONS.pop("phins_botsave_owner", None)
+        for order_id in set(algo.orders) - orders_before:
+            algo.orders.pop(order_id, None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        balances.pop(owner, None)
+        portal.INVESTMENT_ACCOUNTS.pop(owner, None)
+        for key in [key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == owner]:
+            portal.TRANSACTION_LEDGER.pop(key, None)
+
+
+def test_restore_withholds_wrong_primitive_field_types_and_accepts_int_for_float():
+    import copy
+
+    _savings, _algo, account, stored = _traded_books()
+    account_id = account.account_id
+    order_id = next(iter(stored["algo_orders"]))
+    base_account = stored["savings_accounts"][account_id]
+    base_order = stored["algo_orders"][order_id]
+
+    bad_accounts = (
+        {"balance": "400.0"},
+        {"balance": True},
+        {"balance": None},
+        {"updated_at": 123},
+        {"target_allocation": "moderate"},
+        {"target_allocation": {**base_account["record"]["target_allocation"], "equity_pct": "60"}},
+        {"assets": [{**base_account["record"]["assets"][0], "quantity": "2.0"}]},
+        {"assets": [{**base_account["record"]["assets"][0], "avg_cost": False}]},
+        {"transactions": ["not-a-dict"]},
+    )
+    for changes in bad_accounts:
+        entry = _resealed(base_account, **changes)
+        as_read = {account_id: copy.deepcopy(entry)}
+        savings, _ = _trading_books()
+        report = savings.restore_account_records({account_id: entry})
+        assert report == {
+            "restored": 0,
+            "kept_live": 0,
+            "withheld": {account_id: _DOES_NOT_RESTORE + ":ValueError"},
+        }, changes
+        assert savings.accounts == {}
+        assert savings.export_account_records() == as_read
+
+    bad_orders = (
+        {"quantity": "2.0"},
+        {"quantity": True},
+        {"price": "50.0"},
+        {"stop_loss": "10.0"},
+        {"stop_loss": False},
+        {"signal_id": 123},
+        {"side": 1},
+    )
+    for changes in bad_orders:
+        entry = _resealed(base_order, **changes)
+        as_read = {order_id: copy.deepcopy(entry)}
+        _, algo = _trading_books()
+        report = algo.restore_order_records({order_id: entry})
+        assert report == {
+            "restored": 0,
+            "kept_live": 0,
+            "withheld": {order_id: _DOES_NOT_RESTORE + ":ValueError"},
+        }, changes
+        assert algo.orders == {}
+        assert algo.export_order_records() == as_read
+
+    # Integer values in float fields remain valid and round-trip cleanly.
+    int_account = _resealed(base_account, balance=400)
+    int_order = _resealed(base_order, quantity=2, price=50)
+    savings, algo = _trading_books()
+    assert savings.restore_account_records({account_id: int_account})["restored"] == 1
+    assert algo.restore_order_records({order_id: int_order})["restored"] == 1
+    assert savings.accounts[account_id].balance == 400
+    assert algo.orders[order_id].quantity == 2
+
+
+def test_invest_peel_and_deposit_undo_hold_book_lock(monkeypatch):
+    import threading
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    customer_id = "CUST-BOOKLOCK-1"
+    token = "phins_booklock_token"
+    as_owner = _trade_session(portal, token, "customer", customer_id)
+    first = portal.portfolio_service.create_savings_account(customer_id, "POL-BOOKLOCK-1", 0.0)
+    second = portal.portfolio_service.create_savings_account(customer_id, "POL-BOOKLOCK-2", 0.0)
+    first.balance = 60.0
+    second.balance = 40.0
+    portal.INVESTMENT_ACCOUNTS[customer_id] = {"balance": 100.0, "deposits": []}
+
+    # 1) Invest must hold book_lock across invest() + sibling cash peel so a
+    # concurrent snapshot cannot observe the new asset with unpeeled cash.
+    seen = {}
+    original_invest = portal.portfolio_service.invest
+
+    def _wrapped_invest(*args, **kwargs):
+        res = original_invest(*args, **kwargs)
+
+        def _snapshot_reader():
+            seen["exported"] = portal.portfolio_service.export_account_records()
+
+        reader = threading.Thread(target=_snapshot_reader)
+        reader.start()
+        reader.join(0.25)
+        seen["blocked_during_invest"] = reader.is_alive()
+        seen["reader"] = reader
+        return res
+
+    monkeypatch.setattr(portal.portfolio_service, "invest", _wrapped_invest)
+    try:
+        status, body = _post_json(
+            "/api/savings/invest",
+            {"account_id": first.account_id, "symbol": "USDC", "amount": 80.0},
+            headers=as_owner,
+        )
+        reader = seen.get("reader")
+        if reader is not None:
+            reader.join(2)
+        assert status == 200 and body.get("success") is True, body
+        assert seen.get("blocked_during_invest") is True
+        exported = seen["exported"]
+        # Snapshot taken concurrently waited until both accounts were peeled.
+        assert exported[first.account_id]["record"]["balance"] == pytest.approx(0.0)
+        assert exported[second.account_id]["record"]["balance"] == pytest.approx(20.0)
+        assert exported[first.account_id]["record"]["transactions"][-1]["balance_after"] == pytest.approx(0.0)
+
+        # 2) Failed deposit undo must hold book_lock while reverting balance + tx.
+        monkeypatch.setattr(portal.portfolio_service, "invest", original_invest)
+        undo_seen = {}
+
+        class _CheckingLock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.depth = 0
+
+            def __enter__(self):
+                self._inner.acquire()
+                self.depth += 1
+                return self
+
+            def __exit__(self, *exc):
+                self.depth -= 1
+                self._inner.release()
+
+        wrapped_lock = _CheckingLock(portal.portfolio_service.book_lock)
+        monkeypatch.setattr(portal.portfolio_service, "book_lock", wrapped_lock)
+
+        original_record_tx = portal.record_transaction
+
+        def _fail_record_tx(*args, **kwargs):
+            raise RuntimeError("ledger unavailable")
+
+        monkeypatch.setattr(portal, "record_transaction", _fail_record_tx)
+        original_pop = list.pop
+
+        class _TrackedTxList(list):
+            def pop(self, *args, **kwargs):
+                undo_seen["lock_depth_on_undo"] = wrapped_lock.depth
+                return original_pop(self, *args, **kwargs)
+
+        first.transactions = _TrackedTxList(first.transactions)
+        status, body = _post_json(
+            "/api/savings/deposit",
+            {"account_id": first.account_id, "amount": 25.0, "customer_id": customer_id},
+            headers=as_owner,
+        )
+        assert status == 400
+        assert undo_seen.get("lock_depth_on_undo", 0) >= 1
+        assert first.balance == pytest.approx(0.0)
+        monkeypatch.setattr(portal, "record_transaction", original_record_tx)
+    finally:
+        portal.SESSIONS.pop(token, None)
+        portal.portfolio_service.accounts.pop(first.account_id, None)
+        portal.portfolio_service.accounts.pop(second.account_id, None)
+        portal.INVESTMENT_ACCOUNTS.pop(customer_id, None)
+        for key in [key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == customer_id]:
+            portal.TRANSACTION_LEDGER.pop(key, None)
+
+
+def test_non_string_signal_id_is_rejected_before_creating_an_order(monkeypatch):
+    import web_portal.server as portal
+    from services.algo_trading_service import OrderType
+
+    _keep_injected_portal_state()
+    customer_id = "CUST-SIGID-1"
+    token = "phins_sigid_token"
+    as_owner = _trade_session(portal, token, "customer", customer_id)
+    account = portal.portfolio_service.create_savings_account(customer_id, "POL-SIGID-1", 0.0)
+    account.balance = 500.0
+    orders_before = set(portal.algo_trading_service.orders)
+    monkeypatch.setattr(portal, "customer_trade_quote", lambda sym: _live_quote(sym, 50.0))
+
+    try:
+        for bad_signal_id in (123, 12.5, True, ["SIG-1"], {"id": "SIG-1"}):
+            with pytest.raises(ValueError, match="signal_id must be a string"):
+                portal.algo_trading_service.create_order(
+                    account_id=account.account_id,
+                    symbol="BTC",
+                    side="buy",
+                    amount=50.0,
+                    order_type=OrderType.MARKET,
+                    signal_id=bad_signal_id,
+                    quote=_live_quote("BTC", 50.0),
+                )
+
+            status, body = _post_json(
+                "/api/algo/trade",
+                {
+                    "account_id": account.account_id,
+                    "customer_id": customer_id,
+                    "symbol": "BTC",
+                    "side": "buy",
+                    "amount": 50.0,
+                    "signal_id": bad_signal_id,
+                },
+                headers=as_owner,
+            )
+            assert status == 400
+            assert "signal_id" in body.get("error", "")
+
+        assert set(portal.algo_trading_service.orders) == orders_before
+        assert account.balance == pytest.approx(500.0)
+        assert account.assets == []
+
+        status, body = _post_json(
+            "/api/algo/trade",
+            {
+                "account_id": account.account_id,
+                "customer_id": customer_id,
+                "symbol": "BTC",
+                "side": "buy",
+                "amount": 50.0,
+                "signal_id": "SIG-123",
+            },
+            headers=as_owner,
+        )
+        assert status == 200 and body.get("success") is True, body
+        order_id = body["order"]["order_id"]
+        exported = portal.algo_trading_service.export_order_records()
+        _, restarted_algo = _trading_books()
+        assert restarted_algo.restore_order_records({order_id: exported[order_id]}) == {
+            "restored": 1,
+            "kept_live": 0,
+            "withheld": {},
+        }
+        assert restarted_algo.orders[order_id].signal_id == "SIG-123"
+    finally:
+        portal.SESSIONS.pop(token, None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        for order_id in set(portal.algo_trading_service.orders) - orders_before:
+            portal.algo_trading_service.orders.pop(order_id, None)
+        portal.INVESTMENT_ACCOUNTS.pop(customer_id, None)
+        for key in [key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == customer_id]:
+            portal.TRANSACTION_LEDGER.pop(key, None)
+
