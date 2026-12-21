@@ -1549,10 +1549,14 @@ Environment variables commonly used:
 - **Algo balance row, one per order:** `record_algo_trade` refuses an order
   id that already has an `algo_trade_{side}` row on the ledger
   (`AlgoOrderAlreadyRecorded`); the check and the write are one locked
-  step. When the row cannot be written the balance move is taken back, so
-  a balance stays moved only when the row that records the move exists.
-  A field another writer moved in the meantime loses this order's move
-  only.
+  step, under the customer's algo lock (`algo_credit_lock`, the one a
+  transfer to the algo balance holds). The row is written first and the
+  balance moves after it, onto the record the balances hold at that
+  moment, so a row that cannot be written leaves nothing to take back and
+  a balance moves only when the row that records the move exists. A
+  balance record with a missing or non-numeric field is refused before the
+  row. `create_order` does not give out an id the order list already
+  holds: a second order with the same second and draw gets `-2`, `-3`.
   `POST /api/balance/record-algo-trade` writes that row for an executed
   order that does not have one (for example after `ledger_recorded: false`
   on a trade). It needs the owning customer's session
