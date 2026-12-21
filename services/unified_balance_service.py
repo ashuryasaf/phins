@@ -541,14 +541,16 @@ class UnifiedBalanceService:
         stamp = algo_order_stamp(orders, order_id, side, symbol, quantity)
 
         # One order, one balance row: the check and the write are one step, so
-        # a second request for the same order finds the first one's row.
-        with _ALGO_RECORD_LOCK:
+        # a second request for the same order finds the first one's row. The
+        # customer's algo lock is the one a transfer to this balance holds, so
+        # a deposit waits for the row and the move and does not read between them.
+        from services.savings_pipeline_service import algo_credit_lock
+        with algo_credit_lock(customer_id), _ALGO_RECORD_LOCK:
             if self.algo_trade_rows(order_id):
                 raise AlgoOrderAlreadyRecorded(
                     f"Order {order_id} already has its balance row. Nothing was recorded."
                 )
 
-            # Update algo trading balance
             balance_updated = customer_id in self.algo_trading_balances
             balance = self.algo_trading_balances[customer_id] if balance_updated else {}
             moves: List[Tuple[str, Any]] = []
@@ -561,14 +563,18 @@ class UnifiedBalanceService:
                     pnl = order_data.get('pnl', 0)
                     moves = [('in_positions', -total_value), ('available', total_value + pnl),
                              ('total_pnl', pnl)]
-            made: List[Tuple[str, Any, Any, Any]] = []
-            try:
-                for field, amount in moves:
-                    before = balance[field]
-                    balance[field] = before + amount
-                    made.append((field, before, balance[field], amount))
+            # A balance record this order cannot move is refused here, while
+            # nothing has been written.
+            for field, _amount in moves:
+                held = balance[field]
+                if isinstance(held, bool) or not isinstance(held, (int, float)):
+                    raise TypeError(
+                        f"The algo balance field {field} is not a number. Nothing was recorded."
+                    )
 
-                # Record transaction
+            # The row is written first and the balance moves after it, so a
+            # row that could not be written leaves nothing to take back.
+            try:
                 tx = self.record_transaction(
                     customer_id=customer_id,
                     tx_type=f'algo_trade_{side}',
@@ -592,18 +598,12 @@ class UnifiedBalanceService:
                     }
                 )
             except Exception:
-                # The balance stays moved only when the row that says so was
-                # written. With no row, the move is taken back. A field nobody
-                # else touched goes back to exactly what it held; a field
-                # another writer moved meanwhile loses this move only.
-                if made and not self.algo_trade_rows(order_id):
-                    for field, before, after, amount in reversed(made):
-                        now = balance.get(field)
-                        if now == after:
-                            balance[field] = before
-                        elif isinstance(now, (int, float)) and not isinstance(now, bool):
-                            balance[field] = now - amount
+                # A row that reached the ledger before the writer failed says
+                # the balance moved, so it is moved. With no row it is not.
+                if self.algo_trade_rows(order_id):
+                    self._move_algo_balance(customer_id, balance, moves)
                 raise
+            self._move_algo_balance(customer_id, balance, moves)
 
         return {
             'success': True,
@@ -611,6 +611,25 @@ class UnifiedBalanceService:
             'transaction': tx,
             'nft_token_id': tx.get('nft_token_id')
         }
+
+    def _move_algo_balance(self, customer_id: str, balance: Dict[str, Any],
+                           moves: List[Tuple[str, Any]]) -> None:
+        """Add an order's moves to the customer's algo balance as it is now.
+
+        Writing the row can replace the customer's record in the map, so the
+        moves go onto the record the map holds, not the one read before.
+        """
+        if not moves:
+            return
+        live = self.algo_trading_balances.get(customer_id)
+        if not isinstance(live, dict):
+            live = balance
+            self.algo_trading_balances[customer_id] = live
+        for field, amount in moves:
+            held = live.get(field)
+            if isinstance(held, bool) or not isinstance(held, (int, float)):
+                held = 0
+            live[field] = held + amount
 
     def algo_trade_rows(self, order_id: Any) -> List[str]:
         """Ids of the balance rows (``algo_trade_buy`` / ``algo_trade_sell``)

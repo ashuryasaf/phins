@@ -4322,7 +4322,7 @@ def test_an_algo_order_is_a_buy_or_a_sell_and_nothing_else():
             algo.orders.pop(order_id, None)
 
 
-def test_the_algo_recorder_writes_one_balance_row_for_an_order_and_takes_back_a_move_with_no_row():
+def test_the_algo_recorder_writes_one_balance_row_for_an_order_and_moves_the_balance_only_with_its_row():
     import copy
     from services.algo_trading_service import OrderStatus
     from services.unified_balance_service import (
@@ -4339,7 +4339,7 @@ def test_the_algo_recorder_writes_one_balance_row_for_an_order_and_takes_back_a_
     service, transactions, nft = _recorder(orders, balances)
     holders = {"SAV-ONCE": owner, "SAV-ELSE": "CUST-ONCE-2"}
 
-    # The row could not be written: the move is taken back, so a second try does not move it twice.
+    # The row could not be written: the balance was not moved, so there is nothing to take back.
     write = service.record_transaction
 
     def no_row(**kwargs):
@@ -4350,22 +4350,61 @@ def test_the_algo_recorder_writes_one_balance_row_for_an_order_and_takes_back_a_
         service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
     assert (balances[owner], transactions, nft) == (start, {}, {})
 
-    # Another writer moved the balance while the row was being written: only this order's move is taken back.
-    def deposit_then_no_row(**kwargs):
-        balances[owner]["available"] += 300.0
+    # Another writer changed the balance while the row was being written. Whatever it read before it
+    # wrote, its figure stays as it left it: this order adds nothing and takes nothing away.
+    def other_writer_then_no_row(**kwargs):
+        balances[owner]["available"] = 800.0
+        balances[owner]["in_positions"] += 25.0
         raise RuntimeError("the ledger is not answering")
 
-    service.record_transaction = deposit_then_no_row
+    service.record_transaction = other_writer_then_no_row
     with pytest.raises(RuntimeError, match="not answering"):
         service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
-    assert (balances[owner], transactions, nft) == (dict(start, available=800.0), {}, {})
+    assert (balances[owner], transactions, nft) == (dict(start, available=800.0, in_positions=225.0), {}, {})
+    balances[owner] = dict(start)
 
-    # A balance record with a field missing stops part-way: the part that moved is taken back.
-    balances[owner] = {"available": 500.0, "in_positions": 200.0}
-    service.record_transaction = write
-    with pytest.raises(KeyError, match="total_pnl"):
+    # The customer's algo balance is held for the row and the move, so a transfer to it waits.
+    # Another customer's balance is not held.
+    import threading
+    from services.savings_pipeline_service import algo_credit_lock
+
+    def lock_is_free(customer):
+        found = []
+
+        def attempt():
+            lock = algo_credit_lock(customer)
+            free = lock.acquire(timeout=0.2)
+            if free:
+                lock.release()
+            found.append(free)
+
+        asker = threading.Thread(target=attempt)
+        asker.start()
+        asker.join()
+        return found[0]
+
+    held = []
+
+    def look_then_no_row(**kwargs):
+        held.extend([lock_is_free(owner), lock_is_free("CUST-ONCE-2")])
+        raise RuntimeError("the ledger is not answering")
+
+    service.record_transaction = look_then_no_row
+    with pytest.raises(RuntimeError, match="not answering"):
         service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
-    assert (balances[owner], transactions, nft) == ({"available": 500.0, "in_positions": 200.0}, {}, {})
+    assert held == [False, True] and lock_is_free(owner) is True
+    assert (balances[owner], transactions, nft) == (start, {}, {})
+
+    # A balance record this order cannot move is refused before anything is written.
+    service.record_transaction = write
+    for broken, error, said in (({"available": 500.0, "in_positions": 200.0}, KeyError, "total_pnl"),
+                                (dict(start, available="500"), TypeError, "available is not a number"),
+                                (dict(start, in_positions=None), TypeError, "in_positions is not a number"),
+                                (dict(start, total_pnl=True), TypeError, "total_pnl is not a number")):
+        balances[owner] = dict(broken)
+        with pytest.raises(error, match=said):
+            service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+        assert (balances[owner], transactions, nft) == (broken, {}, {})
     balances[owner] = dict(start)
 
     # The row was written and the writer failed after it: the row says the balance moved, and it did.
@@ -4439,6 +4478,45 @@ def test_the_algo_recorder_writes_one_balance_row_for_an_order_and_takes_back_a_
     service.algo_trading_service = None
     with pytest.raises(AlgoOrderListUnavailable):
         service.record_listed_algo_order(owner, "ORD-ONCE-2")
+
+
+def test_the_algo_recorder_moves_the_balance_record_the_books_hold_after_the_row_is_written():
+    """Writing the row can replace the customer's balance record. The move goes onto the one now held."""
+    from services.algo_trading_service import OrderStatus
+
+    owner, start = "CUST-LIVE-1", {"available": 500.0, "in_positions": 200.0, "total_pnl": 0.0}
+    sale = {"order_id": "ORD-LIVE-1", "account_id": owner, "symbol": "BTC", "side": "sell",
+            "quantity": 0.5, "price": 100.0, "pnl": 7.0, "status": OrderStatus.EXECUTED}
+    buy = dict(sale, order_id="ORD-LIVE-2", side="buy", pnl=0.0)
+    balances = {owner: dict(start)}
+    service, transactions, _nft = _recorder({"ORD-LIVE-1": dict(sale), "ORD-LIVE-2": dict(buy)}, balances)
+    write, read_before = service.record_transaction, balances[owner]
+
+    def row_and_a_new_record(**kwargs):
+        balances[owner] = {"available": 900.0, "in_positions": 300.0, "total_pnl": 1.0}
+        return write(**kwargs)
+
+    service.record_transaction = row_and_a_new_record
+    assert service.record_listed_algo_order(owner, "ORD-LIVE-1")["success"] is True
+    assert read_before == start and balances[owner] is not read_before
+    assert balances[owner] == {"available": 957.0, "in_positions": 250.0, "total_pnl": 8.0}
+
+    # The record is gone when the row comes back: the one that was read takes the move and is put back.
+    def row_and_no_record(**kwargs):
+        balances.pop(owner)
+        return write(**kwargs)
+
+    read_before = balances[owner]
+    service.record_transaction = row_and_no_record
+    assert service.record_listed_algo_order(owner, "ORD-LIVE-2")["success"] is True
+    assert balances[owner] is read_before
+    assert balances[owner] == {"available": 907.0, "in_positions": 300.0, "total_pnl": 8.0}
+    assert [row["metadata"]["balance_updated"] for row in transactions.values()] == [True, True]
+
+    # A customer with no algo balance gets the row and no balance record.
+    service.record_transaction = write
+    assert service.record_algo_trade("CUST-LIVE-2", dict(sale, order_id="ORD-LIVE-3", status="executed"))["success"]
+    assert set(balances) == {owner} and list(transactions.values())[-1]["metadata"]["balance_updated"] is False
 
 
 def test_the_algo_recorder_route_is_the_owners_and_reads_the_figures_from_the_order_list(monkeypatch):
