@@ -63131,18 +63131,19 @@ For claims or questions, please contact:
                                 peeled = []
                                 investment_open = (inv_acc, float(amount), peeled)
                                 left = round(float(amount), 2)
-                                for portfolio_account in ordered_accounts:
-                                    if left <= 0:
-                                        break
-                                    live_cash = round(
-                                        float(getattr(portfolio_account, 'balance', 0) or 0),
-                                        2,
-                                    )
-                                    spend = min(live_cash, left)
-                                    if spend > 0:
-                                        portfolio_account.balance = round(live_cash - spend, 2)
-                                        peeled.append((portfolio_account, spend))
-                                        left = round(left - spend, 2)
+                                with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                                    for portfolio_account in ordered_accounts:
+                                        if left <= 0:
+                                            break
+                                        live_cash = round(
+                                            float(getattr(portfolio_account, 'balance', 0) or 0),
+                                            2,
+                                        )
+                                        spend = min(live_cash, left)
+                                        if spend > 0:
+                                            portfolio_account.balance = round(live_cash - spend, 2)
+                                            peeled.append((portfolio_account, spend))
+                                            left = round(left - spend, 2)
                         finally:
                             for savings_lock in reversed(savings_locks[:acquired_savings]):
                                 savings_lock.release()
@@ -63519,11 +63520,12 @@ For claims or questions, please contact:
                             restore_lock.acquire()
                             acquired_restore += 1
                         credit_account_balance(inv_row, inv_amount)
-                        for portfolio_account, spend in peeled:
-                            portfolio_account.balance = round(
-                                float(getattr(portfolio_account, 'balance', 0) or 0) + spend,
-                                2,
-                            )
+                        with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                            for portfolio_account, spend in peeled:
+                                portfolio_account.balance = round(
+                                    float(getattr(portfolio_account, 'balance', 0) or 0) + spend,
+                                    2,
+                                )
                     finally:
                         for restore_lock in reversed(restore_locks[:acquired_restore]):
                             restore_lock.release()
@@ -65261,18 +65263,19 @@ For claims or questions, please contact:
                 )
 
                 def _undo_portfolio_deposit():
-                    account = portfolio_service.accounts.get(account_id)
-                    if account is None:
-                        return
-                    account.balance = round(float(account.balance or 0) - amount, 2)
-                    txs = getattr(account, 'transactions', None)
-                    if (
-                        txs
-                        and isinstance(txs[-1], dict)
-                        and txs[-1].get('type') == 'deposit'
-                        and abs(float(txs[-1].get('amount') or 0) - amount) < 0.001
-                    ):
-                        txs.pop()
+                    with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                        account = portfolio_service.accounts.get(account_id)
+                        if account is None:
+                            return
+                        account.balance = round(float(account.balance or 0) - amount, 2)
+                        txs = getattr(account, 'transactions', None)
+                        if (
+                            txs
+                            and isinstance(txs[-1], dict)
+                            and txs[-1].get('type') == 'deposit'
+                            and abs(float(txs[-1].get('amount') or 0) - amount) < 0.001
+                        ):
+                            txs.pop()
 
                 # The savings lock covers the portfolio credit and the
                 # investment-row credit. Invest reserves that same row under
@@ -65566,56 +65569,57 @@ For claims or questions, please contact:
                             result = {'success': False, 'error': 'Insufficient funds'}
                         else:
                             try:
-                                result = portfolio_service.invest(
-                                    account_id, symbol, amount, spend_cash=not funded_from_stores,
-                                    quote=quote,
-                                )
+                                with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                                    result = portfolio_service.invest(
+                                        account_id, symbol, amount, spend_cash=not funded_from_stores,
+                                        quote=quote,
+                                    )
+                                    if result.get('success') and reserved_inv > 0:
+                                        # The row was reserved above. An algo withdrawal
+                                        # mirrors that cash onto the lowest account id.
+                                        # Only that row-sized slice is peelable, filled
+                                        # from the lowest id upward. Cash above it stays
+                                        # on the account that holds it, including a sibling.
+                                        left = round(reserved_inv, 2)
+                                        peel_accounts = []
+                                        if account is not None:
+                                            peel_accounts.append(account)
+                                        for sibling in sibling_accounts:
+                                            if sibling is not None and sibling not in peel_accounts:
+                                                peel_accounts.append(sibling)
+                                        peel_accounts.sort(
+                                            key=lambda item: str(getattr(item, 'account_id', '')),
+                                        )
+                                        post_row = round(float(inv_row.get('balance', 0) or 0), 2) if isinstance(inv_row, dict) else 0.0
+                                        row_left = round(post_row + reserved_inv, 2)
+                                        peelable = {}
+                                        for portfolio_account in peel_accounts:
+                                            live_cash = round(
+                                                float(getattr(portfolio_account, 'balance', 0) or 0), 2,
+                                            )
+                                            share = min(live_cash, row_left)
+                                            peelable[id(portfolio_account)] = share
+                                            row_left = round(row_left - share, 2)
+                                        for portfolio_account in peel_accounts:
+                                            if left <= 0:
+                                                break
+                                            live_cash = round(
+                                                float(getattr(portfolio_account, 'balance', 0) or 0), 2,
+                                            )
+                                            spend = min(peelable.get(id(portfolio_account), 0.0), left)
+                                            if spend > 0:
+                                                portfolio_account.balance = round(live_cash - spend, 2)
+                                                left = round(left - spend, 2)
+                                        if account is not None:
+                                            txn = result.get('transaction')
+                                            if isinstance(txn, dict):
+                                                txn['balance_after'] = account.balance
+                                            result['cash_balance'] = account.balance
                             except Exception:
                                 _return_invest_reserve()
                                 raise
                             if not result.get('success'):
                                 _return_invest_reserve()
-                            elif reserved_inv > 0:
-                                # The row was reserved above. An algo withdrawal
-                                # mirrors that cash onto the lowest account id.
-                                # Only that row-sized slice is peelable, filled
-                                # from the lowest id upward. Cash above it stays
-                                # on the account that holds it, including a sibling.
-                                left = round(reserved_inv, 2)
-                                peel_accounts = []
-                                if account is not None:
-                                    peel_accounts.append(account)
-                                for sibling in sibling_accounts:
-                                    if sibling is not None and sibling not in peel_accounts:
-                                        peel_accounts.append(sibling)
-                                peel_accounts.sort(
-                                    key=lambda item: str(getattr(item, 'account_id', '')),
-                                )
-                                post_row = round(float(inv_row.get('balance', 0) or 0), 2) if isinstance(inv_row, dict) else 0.0
-                                row_left = round(post_row + reserved_inv, 2)
-                                peelable = {}
-                                for portfolio_account in peel_accounts:
-                                    live_cash = round(
-                                        float(getattr(portfolio_account, 'balance', 0) or 0), 2,
-                                    )
-                                    share = min(live_cash, row_left)
-                                    peelable[id(portfolio_account)] = share
-                                    row_left = round(row_left - share, 2)
-                                for portfolio_account in peel_accounts:
-                                    if left <= 0:
-                                        break
-                                    live_cash = round(
-                                        float(getattr(portfolio_account, 'balance', 0) or 0), 2,
-                                    )
-                                    spend = min(peelable.get(id(portfolio_account), 0.0), left)
-                                    if spend > 0:
-                                        portfolio_account.balance = round(live_cash - spend, 2)
-                                        left = round(left - spend, 2)
-                                if account is not None:
-                                    txn = result.get('transaction')
-                                    if isinstance(txn, dict):
-                                        txn['balance_after'] = account.balance
-                                    result['cash_balance'] = account.balance
                     finally:
                         for lock in reversed(held[:acquired_books]):
                             lock.release()

@@ -5373,3 +5373,171 @@ def test_a_bot_order_and_an_order_whose_answer_failed_are_stored(_snapshot_file,
         portal.INVESTMENT_ACCOUNTS.pop(owner, None)
         for key in [key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == owner]:
             portal.TRANSACTION_LEDGER.pop(key, None)
+
+
+def test_restore_withholds_wrong_primitive_field_types_and_accepts_int_for_float():
+    import copy
+
+    _savings, _algo, account, stored = _traded_books()
+    account_id = account.account_id
+    order_id = next(iter(stored["algo_orders"]))
+    base_account = stored["savings_accounts"][account_id]
+    base_order = stored["algo_orders"][order_id]
+
+    bad_accounts = (
+        {"balance": "400.0"},
+        {"balance": True},
+        {"balance": None},
+        {"updated_at": 123},
+        {"target_allocation": "moderate"},
+        {"target_allocation": {**base_account["record"]["target_allocation"], "equity_pct": "60"}},
+        {"assets": [{**base_account["record"]["assets"][0], "quantity": "2.0"}]},
+        {"assets": [{**base_account["record"]["assets"][0], "avg_cost": False}]},
+        {"transactions": ["not-a-dict"]},
+    )
+    for changes in bad_accounts:
+        entry = _resealed(base_account, **changes)
+        as_read = {account_id: copy.deepcopy(entry)}
+        savings, _ = _trading_books()
+        report = savings.restore_account_records({account_id: entry})
+        assert report == {
+            "restored": 0,
+            "kept_live": 0,
+            "withheld": {account_id: _DOES_NOT_RESTORE + ":ValueError"},
+        }, changes
+        assert savings.accounts == {}
+        assert savings.export_account_records() == as_read
+
+    bad_orders = (
+        {"quantity": "2.0"},
+        {"quantity": True},
+        {"price": "50.0"},
+        {"stop_loss": "10.0"},
+        {"stop_loss": False},
+        {"signal_id": 123},
+        {"side": 1},
+    )
+    for changes in bad_orders:
+        entry = _resealed(base_order, **changes)
+        as_read = {order_id: copy.deepcopy(entry)}
+        _, algo = _trading_books()
+        report = algo.restore_order_records({order_id: entry})
+        assert report == {
+            "restored": 0,
+            "kept_live": 0,
+            "withheld": {order_id: _DOES_NOT_RESTORE + ":ValueError"},
+        }, changes
+        assert algo.orders == {}
+        assert algo.export_order_records() == as_read
+
+    # Integer values in float fields remain valid and round-trip cleanly.
+    int_account = _resealed(base_account, balance=400)
+    int_order = _resealed(base_order, quantity=2, price=50)
+    savings, algo = _trading_books()
+    assert savings.restore_account_records({account_id: int_account})["restored"] == 1
+    assert algo.restore_order_records({order_id: int_order})["restored"] == 1
+    assert savings.accounts[account_id].balance == 400
+    assert algo.orders[order_id].quantity == 2
+
+
+def test_invest_peel_and_deposit_undo_hold_book_lock(monkeypatch):
+    import threading
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    customer_id = "CUST-BOOKLOCK-1"
+    token = "phins_booklock_token"
+    as_owner = _trade_session(portal, token, "customer", customer_id)
+    first = portal.portfolio_service.create_savings_account(customer_id, "POL-BOOKLOCK-1", 0.0)
+    second = portal.portfolio_service.create_savings_account(customer_id, "POL-BOOKLOCK-2", 0.0)
+    first.balance = 60.0
+    second.balance = 40.0
+    portal.INVESTMENT_ACCOUNTS[customer_id] = {"balance": 100.0, "deposits": []}
+
+    # 1) Invest must hold book_lock across invest() + sibling cash peel so a
+    # concurrent snapshot cannot observe the new asset with unpeeled cash.
+    seen = {}
+    original_invest = portal.portfolio_service.invest
+
+    def _wrapped_invest(*args, **kwargs):
+        res = original_invest(*args, **kwargs)
+
+        def _snapshot_reader():
+            seen["exported"] = portal.portfolio_service.export_account_records()
+
+        reader = threading.Thread(target=_snapshot_reader)
+        reader.start()
+        reader.join(0.25)
+        seen["blocked_during_invest"] = reader.is_alive()
+        seen["reader"] = reader
+        return res
+
+    monkeypatch.setattr(portal.portfolio_service, "invest", _wrapped_invest)
+    try:
+        status, body = _post_json(
+            "/api/savings/invest",
+            {"account_id": first.account_id, "symbol": "USDC", "amount": 80.0},
+            headers=as_owner,
+        )
+        reader = seen.get("reader")
+        if reader is not None:
+            reader.join(2)
+        assert status == 200 and body.get("success") is True, body
+        assert seen.get("blocked_during_invest") is True
+        exported = seen["exported"]
+        # Snapshot taken concurrently waited until both accounts were peeled.
+        assert exported[first.account_id]["record"]["balance"] == pytest.approx(0.0)
+        assert exported[second.account_id]["record"]["balance"] == pytest.approx(20.0)
+        assert exported[first.account_id]["record"]["transactions"][-1]["balance_after"] == pytest.approx(0.0)
+
+        # 2) Failed deposit undo must hold book_lock while reverting balance + tx.
+        monkeypatch.setattr(portal.portfolio_service, "invest", original_invest)
+        undo_seen = {}
+
+        class _CheckingLock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.depth = 0
+
+            def __enter__(self):
+                self._inner.acquire()
+                self.depth += 1
+                return self
+
+            def __exit__(self, *exc):
+                self.depth -= 1
+                self._inner.release()
+
+        wrapped_lock = _CheckingLock(portal.portfolio_service.book_lock)
+        monkeypatch.setattr(portal.portfolio_service, "book_lock", wrapped_lock)
+
+        original_record_tx = portal.record_transaction
+
+        def _fail_record_tx(*args, **kwargs):
+            raise RuntimeError("ledger unavailable")
+
+        monkeypatch.setattr(portal, "record_transaction", _fail_record_tx)
+        original_pop = list.pop
+
+        class _TrackedTxList(list):
+            def pop(self, *args, **kwargs):
+                undo_seen["lock_depth_on_undo"] = wrapped_lock.depth
+                return original_pop(self, *args, **kwargs)
+
+        first.transactions = _TrackedTxList(first.transactions)
+        status, body = _post_json(
+            "/api/savings/deposit",
+            {"account_id": first.account_id, "amount": 25.0, "customer_id": customer_id},
+            headers=as_owner,
+        )
+        assert status == 400
+        assert undo_seen.get("lock_depth_on_undo", 0) >= 1
+        assert first.balance == pytest.approx(0.0)
+        monkeypatch.setattr(portal, "record_transaction", original_record_tx)
+    finally:
+        portal.SESSIONS.pop(token, None)
+        portal.portfolio_service.accounts.pop(first.account_id, None)
+        portal.portfolio_service.accounts.pop(second.account_id, None)
+        portal.INVESTMENT_ACCOUNTS.pop(customer_id, None)
+        for key in [key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == customer_id]:
+            portal.TRANSACTION_LEDGER.pop(key, None)

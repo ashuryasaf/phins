@@ -33,6 +33,7 @@ from services.investment_portfolio_service import (
     DOES_NOT_RESTORE,
     keeps_record,
     book_record,
+    matches_type,
     restore_book_records,
     seal_book_record,
     writes_book,
@@ -226,7 +227,11 @@ def _order_values(order: TradeOrder) -> Optional[Tuple]:
 def restore_trade_order(record: Dict[str, Any]) -> TradeOrder:
     """The order a stored record holds. Raises when it would not be the same order."""
     order = from_jsonable(TradeOrder, record)
-    if not isinstance(order, TradeOrder) or not keeps_record(record, book_record(order)):
+    if (
+        not isinstance(order, TradeOrder)
+        or not matches_type(order, TradeOrder)
+        or not keeps_record(record, book_record(order))
+    ):
         raise ValueError(DOES_NOT_RESTORE)
     return order
 
