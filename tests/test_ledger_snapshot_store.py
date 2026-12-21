@@ -460,6 +460,9 @@ def test_save_offers_the_frozen_snapshot_without_db_authoritative_stores(portal_
     assert "health_wallets" in snapshot and "phins_balance_sheet" in snapshot
     payload = build_payload(snapshot)
     assert "transaction_ledger" not in payload["data"]
+    # The savings accounts and the algo order list are in the database copy too.
+    assert {"savings_accounts", "algo_orders"} <= set(payload["data"])
+    assert payload["data"]["algo_orders"] == snapshot["algo_orders"]
 
 
 def test_data_dir_created_by_the_image_is_not_a_volume(portal_state, monkeypatch):
@@ -474,8 +477,13 @@ def test_data_dir_created_by_the_image_is_not_a_volume(portal_state, monkeypatch
 def test_health_reports_where_the_snapshot_survives():
     body = requests.get(f"{BASE_URL}/api/health", timeout=30).json()
     persistence = body["persistence"]
-    assert set(persistence) == {"enabled", "file_on_volume", "database_copy"}
+    assert set(persistence) == {"enabled", "file_on_volume", "database_copy", "trading_records"}
     assert persistence["database_copy"] in {"disabled", "unavailable"}
+    # Counts only: how many stored savings accounts and orders were not applied.
+    trading = persistence["trading_records"]
+    assert set(trading) == {"state", "withheld", "unapplied_sections"}
+    assert trading["state"] in {"intact", "withheld", "unapplied"}
+    assert all(isinstance(trading[name], int) for name in ("withheld", "unapplied_sections"))
 
 
 def test_captcha_audit_logs_a_fingerprint_not_the_signed_ticket():
