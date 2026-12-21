@@ -520,6 +520,17 @@ class UnifiedBalanceService:
         quantity = order_data.get('quantity', 0)
         price = order_data.get('price', 0)
         total_value = quantity * price
+        # The row keeps what the order list holds for this order. A status the
+        # caller sent is not kept: after a restart the row is the only record.
+        service = self.algo_trading_service
+        stamp = algo_order_stamp(
+            getattr(service, 'orders', None) if service is not None else None,
+            order_id, side, symbol, quantity,
+        )
+        if stamp and stamp['order_status'] != 'executed':
+            raise ValueError(
+                f"Order {order_id} was not executed ({stamp['order_status']}). Nothing was recorded."
+            )
         
         # Update algo trading balance
         balance_updated = customer_id in self.algo_trading_balances
@@ -555,6 +566,7 @@ class UnifiedBalanceService:
                 'take_profit': order_data.get('take_profit'),
                 'pnl': order_data.get('pnl', 0),
                 'balance_updated': balance_updated,
+                **stamp,
             }
         )
         
@@ -859,6 +871,12 @@ ALGO_ORDER_TRAIL_BASIS = (
 )
 
 
+# What a ledger row keeps of its order: the status and the savings account as
+# the order list held them when the row was written.
+ALGO_ORDER_STAMP_SOURCE = 'order_list'
+ALGO_ORDER_STAMP_FIELDS = ('order_status', 'account_id', 'order_status_source', 'order_executed_at')
+
+
 def _trail_number(value: Any) -> Optional[float]:
     if value is None or isinstance(value, bool):
         return None
@@ -872,6 +890,43 @@ def _trail_number(value: Any) -> Optional[float]:
 def _trail_order_field(order: Any, name: str) -> Any:
     value = order.get(name) if isinstance(order, dict) else getattr(order, name, None)
     return getattr(value, 'value', value)
+
+
+def _trail_same_order(order: Any, side: Any, symbol: Any, quantity: Any) -> bool:
+    """True when the order on the list is the one these figures describe."""
+    quantity = _trail_number(quantity)
+    held_quantity = _trail_number(_trail_order_field(order, 'quantity'))
+    return (
+        str(_trail_order_field(order, 'side') or '').strip().lower() == str(side or '').strip().lower()
+        and str(_trail_order_field(order, 'symbol') or '') == str(symbol or '')
+        and (
+            quantity is None or held_quantity is None
+            or abs(quantity - held_quantity) <= 1e-9 * max(1.0, abs(held_quantity))
+        )
+    )
+
+
+def algo_order_stamp(orders: Any, order_id: Any, side: Any, symbol: Any, quantity: Any = None) -> Dict[str, Any]:
+    """The order's status and savings account as the order list holds them,
+    for the ledger row written for it. Empty when the list does not hold this
+    order, so a row never keeps a status the list did not give."""
+    if orders is None or not order_id:
+        return {}
+    try:
+        order = orders.get(order_id)
+    except (AttributeError, TypeError):
+        return {}
+    if order is None or not _trail_same_order(order, side, symbol, quantity):
+        return {}
+    status = str(_trail_order_field(order, 'status') or '').strip().lower()
+    if not status:
+        return {}
+    return {
+        'order_status': status,
+        'account_id': _trail_order_field(order, 'account_id'),
+        'order_status_source': ALGO_ORDER_STAMP_SOURCE,
+        'order_executed_at': _trail_order_field(order, 'executed_at') or None,
+    }
 
 
 def _trail_row_type(row: Dict[str, Any]) -> str:

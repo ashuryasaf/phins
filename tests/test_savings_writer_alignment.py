@@ -3895,7 +3895,13 @@ def test_the_algo_order_trail_route_reads_the_books_and_writes_nothing(monkeypat
                                   description="Manual trade", metadata={
                                       "order_id": failed.order_id, "symbol": "BTC", "side": "buy",
                                       "is_winner": False})
+        # The recorder now reads the order list and refuses this order, so the
+        # old rows are written the way they were: without the list in sight.
+        with pytest.raises(ValueError, match="was not executed"):
+            service.record_algo_trade(owner, old_rows)
+        orders.pop(failed.order_id)
         assert service.record_algo_trade(owner, old_rows)["success"] is True
+        orders[failed.order_id] = failed
         # And one whose order is no longer on the list.
         gone = dict(old_rows, order_id="ORD-TRAIL-GONE")
         assert service.record_algo_trade(owner, gone)["success"] is True
@@ -4083,6 +4089,80 @@ def test_algo_order_trail_skips_balance_moves_when_balance_was_not_updated():
     assert by_customer[explicit_skip]["without_failed_orders"] == {
         "available": 300.0, "in_positions": 0.0, "total_pnl": 0.0,
     }
+
+
+class _OrderList:
+    """The part of the algo trading service the recorder reads."""
+
+    def __init__(self, orders):
+        self.orders = orders
+
+
+def _recorder(orders, balances):
+    """A balance service over plain books, writing rows and seals as the portal does."""
+    from services.unified_balance_service import UnifiedBalanceService
+
+    transactions, nft = {}, {}
+
+    def record(customer_id, tx_type, amount, description, metadata=None):
+        tx_id = f"TX-{len(transactions) + 1}"
+        _trail_row(transactions, nft, tx_id, customer_id, tx_type, amount, metadata or {},
+                   f"2026-12-20T09:00:{len(transactions):02d}")
+        return transactions[tx_id]
+
+    service = UnifiedBalanceService({}, {}, transactions, nft, record, None,
+                                    algo_trading_service=_OrderList(orders))
+    service.algo_trading_balances = balances
+    return service, transactions, nft
+
+
+def test_the_algo_recorder_keeps_the_order_status_the_order_list_holds():
+    """After a restart the order list is empty, so the row is the only record of what the order did."""
+    import copy
+    from services.algo_trading_service import OrderStatus
+    from services.unified_balance_service import ALGO_ORDER_STAMP_FIELDS
+
+    owner = "CUST-STAMP-1"
+    order = {"order_id": "ORD-STAMP-1", "account_id": "SAV-9", "symbol": "BTC", "side": "buy",
+             "quantity": 0.4, "price": 100.0, "pnl": 0.0}
+    orders = {"ORD-STAMP-1": dict(order, status=OrderStatus.EXECUTED, executed_at="2026-12-20T08:59:59")}
+    balances = {owner: {"available": 500.0, "in_positions": 0.0, "total_pnl": 0.0}}
+    service, transactions, nft = _recorder(orders, balances)
+
+    # The order is on the list as executed: the row keeps that, and the savings account.
+    assert service.record_algo_trade(owner, dict(order, status="executed"))["success"] is True
+    (row,) = transactions.values()
+    kept = {name: row["metadata"].get(name) for name in ALGO_ORDER_STAMP_FIELDS}
+    assert kept == {"order_status": "executed", "account_id": "SAV-9", "order_status_source": "order_list",
+                    "order_executed_at": "2026-12-20T08:59:59"}
+    assert row["metadata"]["balance_updated"] is True
+    assert nft[row["nft_token_id"]]["metadata"] == row["metadata"]  # the seal covers what the row kept
+    assert balances[owner] == {"available": 460.0, "in_positions": 40.0, "total_pnl": 0.0}
+
+    before = copy.deepcopy((transactions, nft, balances))
+    # The list says the order was not executed. What the caller says does not matter.
+    orders["ORD-STAMP-2"] = dict(order, order_id="ORD-STAMP-2", status=OrderStatus.FAILED)
+    for sent in ({"status": "executed"}, {}, {"order_status": "executed", "order_status_source": "order_list"}):
+        with pytest.raises(ValueError, match=r"ORD-STAMP-2 was not executed \(failed\)"):
+            service.record_algo_trade(owner, dict(order, order_id="ORD-STAMP-2", **sent))
+    # Neither a buy nor a sell: the recorder used to move the balance as a sale.
+    for side in ("hold", "BUY ME", "short"):
+        with pytest.raises(ValueError, match="neither a buy nor a sell"):
+            service.record_algo_trade(owner, dict(order, side=side))
+    assert copy.deepcopy((transactions, nft, balances)) == before
+
+    # Not on the list, or on it for a different order: recorded as before, and the row keeps no status.
+    assert service.record_algo_trade(owner, dict(order, order_id="ORD-STAMP-3", status="executed",
+                                                 order_status="executed", order_status_source="order_list",
+                                                 account_id="SAV-9"))["success"] is True
+    orders["ORD-STAMP-4"] = dict(order, order_id="ORD-STAMP-4", symbol="ETH", status=OrderStatus.EXECUTED)
+    assert service.record_algo_trade(owner, dict(order, order_id="ORD-STAMP-4"))["success"] is True
+    # A side that is not lowercase is recorded as the side it is.
+    assert service.record_algo_trade(owner, dict(order, order_id="ORD-STAMP-5", side=" BUY "))["success"] is True
+    for row in list(transactions.values())[1:]:
+        assert not set(ALGO_ORDER_STAMP_FIELDS) & set(row["metadata"]), row
+        assert (row["type"], row["metadata"]["side"]) == ("algo_trade_buy", "buy")
+    assert balances[owner] == {"available": 340.0, "in_positions": 160.0, "total_pnl": 0.0}
 
 
 def test_an_algo_order_is_a_buy_or_a_sell_and_nothing_else():

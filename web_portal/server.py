@@ -66008,7 +66008,9 @@ For claims or questions, please contact:
                         }
                         order_dict['profit_data'] = profit_data
                         
-                        # Record transaction
+                        # Record transaction. The row keeps the order's status
+                        # and savings account as the order list holds them.
+                        from services.unified_balance_service import algo_order_stamp
                         record_transaction(
                             customer_id=customer_id,
                             tx_type='algo_manual_trade',
@@ -66018,7 +66020,10 @@ For claims or questions, please contact:
                                 'order_id': order.order_id,
                                 'symbol': symbol,
                                 'side': side,
-                                'is_winner': is_winner
+                                'is_winner': is_winner,
+                                **algo_order_stamp(
+                                    algo_trading_service.orders, order.order_id, side, symbol, order.quantity,
+                                ),
                             }
                         )
                 except Exception as profit_err:
