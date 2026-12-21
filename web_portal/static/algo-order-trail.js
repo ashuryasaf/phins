@@ -30,7 +30,7 @@
     unreadable_amount: 'an amount could not be read',
     balance_not_updated: 'the balance row records that the algo balance was not moved',
     balance_move_not_recorded: 'the balance row does not record whether the algo balance was moved',
-    side_not_lowercase: 'the side was not recorded in lowercase, so the balance was moved as a sale',
+    side_not_lowercase: 'the side was not recorded in lowercase, and a row like that was booked as a sale',
     row_status_differs_from_order_list: 'the status on the row differs from the order list',
     status_not_sealed: 'the status on the row is not covered by its seal',
     status_not_from_order_list: 'the status on the row did not come from the order list',
