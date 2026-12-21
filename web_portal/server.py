@@ -10115,6 +10115,18 @@ def _trading_records_changed() -> bool:
         return True
 
 
+def _trading_book_lock():
+    """The lock every writer of the savings accounts and the order list holds.
+
+    A route that changes an account itself (cash taken across a customer's
+    accounts, a deposit taken back) holds it for the whole change, so a
+    snapshot does not store half of it. Do not save while holding it: the
+    save takes the persistence lock first and this one second.
+    """
+    savings, orders = _savings_book(), _order_book()
+    return getattr(savings, 'book_lock', None) or getattr(orders, 'book_lock', None) or threading.RLock()
+
+
 def _export_trading_records() -> Dict[str, Any]:
     """The savings accounts and algo orders for this snapshot, read in one step.
 
@@ -10127,9 +10139,8 @@ def _export_trading_records() -> Dict[str, Any]:
         ('savings_accounts', savings, 'export_account_records'),
         ('algo_orders', orders, 'export_order_records'),
     )
-    lock = getattr(savings, 'book_lock', None) or getattr(orders, 'book_lock', None) or threading.RLock()
     sections: Dict[str, Any] = {}
-    with lock:
+    with _trading_book_lock():
         for key, book, export in sources:
             if key in _unapplied_trading_records:
                 sections[key] = _unapplied_trading_records[key]
@@ -63131,7 +63142,10 @@ For claims or questions, please contact:
                                 peeled = []
                                 investment_open = (inv_acc, float(amount), peeled)
                                 left = round(float(amount), 2)
-                                with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                                # One stored step: a snapshot does not hold
+                                # the cash taken from one account and not yet
+                                # from the next.
+                                with _trading_book_lock():
                                     for portfolio_account in ordered_accounts:
                                         if left <= 0:
                                             break
@@ -63520,7 +63534,7 @@ For claims or questions, please contact:
                             restore_lock.acquire()
                             acquired_restore += 1
                         credit_account_balance(inv_row, inv_amount)
-                        with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                        with _trading_book_lock():
                             for portfolio_account, spend in peeled:
                                 portfolio_account.balance = round(
                                     float(getattr(portfolio_account, 'balance', 0) or 0) + spend,
@@ -65263,10 +65277,12 @@ For claims or questions, please contact:
                 )
 
                 def _undo_portfolio_deposit():
-                    with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
-                        account = portfolio_service.accounts.get(account_id)
-                        if account is None:
-                            return
+                    account = portfolio_service.accounts.get(account_id)
+                    if account is None:
+                        return
+                    # The cash and its transaction row leave the account in
+                    # one stored step.
+                    with _trading_book_lock():
                         account.balance = round(float(account.balance or 0) - amount, 2)
                         txs = getattr(account, 'transactions', None)
                         if (
@@ -65568,12 +65584,17 @@ For claims or questions, please contact:
                         if short:
                             result = {'success': False, 'error': 'Insufficient funds'}
                         else:
+                            invested = False
                             try:
-                                with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                                # The position and the cash taken for it are
+                                # one stored step: a snapshot does not hold
+                                # the position with the cash still in place.
+                                with _trading_book_lock():
                                     result = portfolio_service.invest(
                                         account_id, symbol, amount, spend_cash=not funded_from_stores,
                                         quote=quote,
                                     )
+                                    invested = True
                                     if result.get('success') and reserved_inv > 0:
                                         # The row was reserved above. An algo withdrawal
                                         # mirrors that cash onto the lowest account id.
@@ -65616,7 +65637,8 @@ For claims or questions, please contact:
                                                 txn['balance_after'] = account.balance
                                             result['cash_balance'] = account.balance
                             except Exception:
-                                _return_invest_reserve()
+                                if not invested:
+                                    _return_invest_reserve()
                                 raise
                             if not result.get('success'):
                                 _return_invest_reserve()
@@ -65758,7 +65780,7 @@ For claims or questions, please contact:
                 old_risk = account.risk_profile
                 # Both fields change in one step, so a snapshot does not hold
                 # the new profile with the old allocation.
-                with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                with _trading_book_lock():
                     account.risk_profile = new_risk
                     account.target_allocation = portfolio_service.RISK_ALLOCATIONS[new_risk]
                 _store_trading_records()

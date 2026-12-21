@@ -1595,9 +1595,11 @@ Environment variables commonly used:
   `algo_trading_service.orders` (`_apply_loaded_trading_records` in
   `load_ledger_data` and again in `sync_loaded_algo_data`). A record
   already in the service is kept. A record that is not a sealed record,
-  has another format, fails its checksum, sits under another id, or does
-  not decode to the same values (a field this version would drop counts)
-  is not applied: it is kept as read in `withheld_accounts` /
+  has another format, fails its checksum, sits under another id, does
+  not decode to the same values (a field this version would drop counts),
+  or holds another type than the dataclass declares (`matches_type`:
+  text, a flag, or nothing where a number is kept; a whole number is a
+  number) is not applied: it is kept as read in `withheld_accounts` /
   `withheld_orders` and every save writes it back unchanged. A withheld
   account id is not opened again (`SavingsAccountWithheld`, 409 on
   `POST /api/savings/create-account`) and a new order never takes a
@@ -1619,7 +1621,15 @@ Environment variables commonly used:
   does not make an idle process save; it is stored with the record the
   next time anything else changes. Mark a new
   writer `@writes_book`, and take `book_lock` around a change of more
-  than one field. Trading bots and the
+  than one field. A route that changes an account itself holds
+  `_trading_book_lock()` for the whole change (cash taken across a
+  customer's accounts and its return, a deposit taken back with its
+  transaction row, a position booked with the cash the route takes for
+  it), so a snapshot does not store half of it. Do not save while
+  holding it: the save takes the persistence lock first and the book
+  lock second. A change that spans this book and another store (the
+  investment row, the health wallet, the algo balance) is still more
+  than one stored step. Trading bots and the
   profit engine's history are still memory only. The sections are this
   process's books: two server instances do not share them. Tests in
   `tests/test_savings_writer_alignment.py`.

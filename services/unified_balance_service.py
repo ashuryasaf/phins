@@ -20,6 +20,7 @@ This service provides:
 
 from datetime import datetime
 from typing import Callable, Dict, List, Any, Mapping, Optional, Tuple
+import contextlib
 import random
 import hashlib
 import threading
@@ -331,16 +332,20 @@ class UnifiedBalanceService:
                     # withdrawable while the other accounts keep their cash.
                     if source == 'investment_account' and portfolio_cash_taken > 0:
                         left = portfolio_cash_taken
-                        for portfolio_account in portfolio_accounts:
-                            if left <= 0:
-                                break
-                            live_cash = round(
-                                float(getattr(portfolio_account, 'balance', 0) or 0), 2,
-                            )
-                            spend = min(live_cash, left)
-                            if spend > 0:
-                                portfolio_account.balance = round(live_cash - spend, 2)
-                                left = round(left - spend, 2)
+                        # One stored step: a snapshot of the savings accounts
+                        # does not hold the cash taken from one account and
+                        # not yet from the next.
+                        with getattr(self.portfolio_service, 'book_lock', None) or contextlib.nullcontext():
+                            for portfolio_account in portfolio_accounts:
+                                if left <= 0:
+                                    break
+                                live_cash = round(
+                                    float(getattr(portfolio_account, 'balance', 0) or 0), 2,
+                                )
+                                spend = min(live_cash, left)
+                                if spend > 0:
+                                    portfolio_account.balance = round(live_cash - spend, 2)
+                                    left = round(left - spend, 2)
         finally:
             for savings_lock in reversed(savings_locks[:acquired_savings]):
                 savings_lock.release()
