@@ -28,8 +28,8 @@
     no_trade_row: 'no balance row',
     repeated_trade_row: 'more than one balance row',
     unreadable_amount: 'an amount could not be read',
-    balance_not_updated: 'the row records that the algo balance was not moved',
-    balance_move_not_recorded: 'the row does not record whether the algo balance was moved',
+    balance_not_updated: 'the balance row records that the algo balance was not moved',
+    balance_move_not_recorded: 'the balance row does not record whether the algo balance was moved',
     side_not_lowercase: 'the side was not recorded in lowercase, so the balance was moved as a sale',
     row_status_differs_from_order_list: 'the status on the row differs from the order list',
     status_not_sealed: 'the status on the row is not covered by its seal',
@@ -114,7 +114,7 @@
   // Rows written before a row recorded whether it moved the algo balance.
   function unrecorded(book) {
     if (!book || !book.rows) return '';
-    return ' · ' + book.rows + (book.rows === 1 ? ' row does' : ' rows do') +
+    return ' · ' + book.rows + (book.rows === 1 ? ' balance row does' : ' balance rows do') +
       ' not record whether the balance was moved; if so: ' + pair(book);
   }
 
@@ -244,7 +244,7 @@
         'Unconfirmed: ' + (unconfirmed.orders || 0) + ' (' + money(unconfirmed.value) + '). ' +
         'Filled: ' + (filled.orders || 0) + ' (' + money(filled.value) + '). ' +
         'Seals that do not verify: ' + (summary.broken_seals || 0) + '. ' +
-        'Rows that do not record whether the algo balance was moved: ' +
+        'Balance rows that do not record whether the algo balance was moved: ' +
         (summary.rows_move_not_recorded || 0) + '. ' +
         'Orders on the list this server holds: ' + (evidence.orders_on_hand || 0) + held(evidence) + '.';
     }
