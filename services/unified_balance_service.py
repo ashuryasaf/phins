@@ -515,6 +515,8 @@ class UnifiedBalanceService:
             raise ValueError(f"Order {order_id} was not executed ({status}). Nothing was recorded.")
         symbol = order_data.get('symbol', 'UNKNOWN')
         side = str(order_data.get('side') or 'buy').strip().lower()
+        if side not in ('buy', 'sell'):
+            raise ValueError(f"Order {order_id} is neither a buy nor a sell ({side}). Nothing was recorded.")
         quantity = order_data.get('quantity', 0)
         price = order_data.get('price', 0)
         total_value = quantity * price

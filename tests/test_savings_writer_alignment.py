@@ -4084,3 +4084,25 @@ def test_algo_order_trail_skips_balance_moves_when_balance_was_not_updated():
         "available": 300.0, "in_positions": 0.0, "total_pnl": 0.0,
     }
 
+
+def test_an_algo_order_is_a_buy_or_a_sell_and_nothing_else():
+    """``execute_order`` sells whatever is not exactly ``buy``, so the side is settled before an order exists."""
+    import web_portal.server as portal  # noqa: F401  (wires the algo service to the savings accounts)
+    from services.algo_trading_service import OrderType, get_algo_trading_service
+
+    _keep_injected_portal_state()
+    algo = get_algo_trading_service()
+    orders_before = set(algo.orders)
+    try:
+        for side in ("hold", "", None, "buy or sell"):
+            with pytest.raises(ValueError, match="side must be buy or sell"):
+                algo.create_order(account_id="SAV-NOT-THERE", symbol="BTC", side=side, amount=10.0,
+                                  order_type=OrderType.MARKET)
+        assert set(algo.orders) == orders_before
+        for sent, kept in ((" BUY ", "buy"), ("Sell", "sell")):
+            order = algo.create_order(account_id="SAV-NOT-THERE", symbol="BTC", side=sent, amount=10.0,
+                                      order_type=OrderType.MARKET)
+            assert (order.side, order.status, order.failure_reason) == (kept, "failed", "Account not found")
+    finally:
+        for order_id in set(algo.orders) - orders_before:
+            algo.orders.pop(order_id, None)
