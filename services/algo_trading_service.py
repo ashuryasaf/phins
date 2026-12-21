@@ -2070,12 +2070,19 @@ class AlgoTradingService:
             ]
         return [asdict(signal) for signal in signals[:limit]]
     
-    def get_order_history(self, account_id: str = None, limit: int = 50) -> List[Dict]:
-        """Get order history"""
+    def get_order_history(self, account_id: str = None, limit: int = 50,
+                          account_ids: Optional[Any] = None) -> List[Dict]:
+        """Get order history, newest first.
+
+        ``account_id`` keeps one account's orders. ``account_ids`` keeps the
+        orders of those accounts and no others; an empty set keeps none.
+        """
         orders = list(self.orders.values())
         
         if account_id:
             orders = [o for o in orders if o.account_id == account_id]
+        if account_ids is not None:
+            orders = [o for o in orders if o.account_id in account_ids]
         
         # Sort by created_at descending
         orders.sort(key=lambda o: o.created_at, reverse=True)
