@@ -1585,8 +1585,9 @@ Environment variables commonly used:
   already in the service is kept. A record that is not a sealed record,
   has another format, fails its checksum, sits under another id, does
   not decode to the same values (a field this version would drop counts),
-  or holds text, a flag, or nothing where the dataclass declares a number
-  (`holds_declared_types`; a whole number is a number) is not applied: it is kept as read in `withheld_accounts` /
+  or holds another type than the dataclass declares (`matches_type`:
+  text, a flag, or nothing where a number is kept; a whole number is a
+  number) is not applied: it is kept as read in `withheld_accounts` /
   `withheld_orders` and every save writes it back unchanged. A withheld
   account id is not opened again (`SavingsAccountWithheld`, 409 on
   `POST /api/savings/create-account`) and a new order never takes a

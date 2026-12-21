@@ -31,9 +31,9 @@ import threading
 from services.hydrated_store import from_jsonable
 from services.investment_portfolio_service import (
     DOES_NOT_RESTORE,
-    holds_declared_types,
     keeps_record,
     book_record,
+    matches_type,
     restore_book_records,
     seal_book_record,
     writes_book,
@@ -227,10 +227,12 @@ def _order_values(order: TradeOrder) -> Optional[Tuple]:
 def restore_trade_order(record: Dict[str, Any]) -> TradeOrder:
     """The order a stored record holds. Raises when it would not be the same order."""
     order = from_jsonable(TradeOrder, record)
-    if not isinstance(order, TradeOrder) or not keeps_record(record, book_record(order)):
+    if (
+        not isinstance(order, TradeOrder)
+        or not matches_type(order, TradeOrder)
+        or not keeps_record(record, book_record(order))
+    ):
         raise ValueError(DOES_NOT_RESTORE)
-    if not holds_declared_types(order, TradeOrder):
-        raise TypeError(DOES_NOT_RESTORE)
     return order
 
 
@@ -1586,6 +1588,9 @@ class AlgoTradingService:
         side = str(side or "").strip().lower()
         if side not in ("buy", "sell"):
             raise ValueError("side must be buy or sell")
+        signal_id = kwargs.get('signal_id')
+        if signal_id is not None and not isinstance(signal_id, str):
+            raise ValueError("signal_id must be a string")
         
         # ``quote`` is the dated live quote a customer's manual trade is priced
         # from. A bot order has none and reads the price book.
@@ -1612,12 +1617,6 @@ class AlgoTradingService:
             else:
                 take_profit = price * (1 - kwargs['take_profit_pct'] / 100)
         
-        # A caller names the signal. It is kept as text, which is what the
-        # stored order must hold to be read back.
-        signal_id = kwargs.get('signal_id')
-        if signal_id is not None and not isinstance(signal_id, str):
-            signal_id = str(signal_id)
-
         # This writer holds the book lock, so the id is chosen and the order
         # is listed in one step.
         order = TradeOrder(
@@ -1631,7 +1630,7 @@ class AlgoTradingService:
             stop_loss=stop_loss,
             take_profit=take_profit,
             strategy=kwargs.get('strategy'),
-            signal_id=signal_id,
+            signal_id=signal_id
         )
         
         self.orders[order.order_id] = order

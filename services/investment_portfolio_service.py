@@ -20,14 +20,13 @@ This integrates with PHINS disability insurance to provide:
 - Investment allocation adjustments
 """
 
+import dataclasses
 import functools
 import math
 import random
 import hashlib
 import threading
-import types
 import typing
-import dataclasses
 from datetime import datetime, timedelta
 from typing import Callable, Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field, asdict
@@ -202,50 +201,6 @@ def keeps_record(stored: Any, restored: Any) -> bool:
     return stored == restored
 
 
-def holds_declared_types(value: Any, declared: Any) -> bool:
-    """Whether ``value`` is what its field declares: a number where a number is kept, text where text is.
-
-    The codec passes a plain value through as it finds it, so a sealed record
-    can carry text or a flag in a money field. Such a record would be applied
-    and then fail the first time the figure is used. A whole number is a
-    number; a flag is not. A field declared ``Any``, and the inside of a
-    plain ``Dict`` or ``List``, is not looked into.
-    """
-    if declared is Any or isinstance(declared, (str, typing.TypeVar)):
-        return True
-    if declared is type(None):
-        return value is None
-    origin = typing.get_origin(declared)
-    if origin is typing.Union or origin is types.UnionType:
-        return any(holds_declared_types(value, option) for option in typing.get_args(declared))
-    if dataclasses.is_dataclass(declared):
-        if not isinstance(value, declared):
-            return False
-        hints = typing.get_type_hints(declared)
-        return all(
-            holds_declared_types(getattr(value, item.name), hints.get(item.name, Any))
-            for item in dataclasses.fields(declared)
-        )
-    if isinstance(declared, type) and issubclass(declared, Enum):
-        return isinstance(value, declared)
-    if declared is float:
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    if declared is int:
-        return isinstance(value, int) and not isinstance(value, bool)
-    if declared is str or declared is bool:
-        return isinstance(value, declared)
-    container = origin or declared
-    if container is list:
-        inner = typing.get_args(declared)
-        return isinstance(value, list) and all(holds_declared_types(item, inner[0]) for item in value if inner)
-    if container is dict:
-        inner = typing.get_args(declared)
-        return isinstance(value, dict) and (
-            len(inner) != 2 or all(holds_declared_types(item, inner[1]) for item in value.values())
-        )
-    return True
-
-
 def restore_book_records(
     stored_section: Any,
     record_format: str,
@@ -294,17 +249,56 @@ def savings_account_record(account: "SavingsAccount") -> Dict[str, Any]:
     return book_record(account)
 
 
+def matches_type(value: Any, tp: Any) -> bool:
+    """Whether ``value`` has the runtime type declared by ``tp``."""
+    if tp is Any:
+        return True
+    origin = typing.get_origin(tp)
+    if origin is typing.Union:
+        return any(matches_type(value, arg) for arg in typing.get_args(tp))
+    if origin is list:
+        if not isinstance(value, list):
+            return False
+        args = typing.get_args(tp)
+        return not args or all(matches_type(item, args[0]) for item in value)
+    if origin is dict:
+        if not isinstance(value, dict):
+            return False
+        args = typing.get_args(tp)
+        if len(args) == 2:
+            key_tp, val_tp = args
+            return all(matches_type(k, key_tp) and matches_type(v, val_tp) for k, v in value.items())
+        return True
+    if tp is type(None):
+        return value is None
+    if tp is bool:
+        return isinstance(value, bool)
+    if tp is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if tp is float:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        if not isinstance(value, tp):
+            return False
+        hints = typing.get_type_hints(tp)
+        return all(
+            matches_type(getattr(value, f.name), hints.get(f.name, Any))
+            for f in dataclasses.fields(tp)
+        )
+    if isinstance(tp, type):
+        return isinstance(value, tp)
+    return True
+
+
 def restore_savings_account(record: Dict[str, Any]) -> "SavingsAccount":
     """The account a stored record holds. Raises when it would not be the same account."""
     account = from_jsonable(SavingsAccount, record)
     if not isinstance(account, SavingsAccount):
         raise ValueError(DOES_NOT_RESTORE)
-    if not holds_declared_types(account, SavingsAccount):
-        raise TypeError(DOES_NOT_RESTORE)
     # ``__post_init__`` stamps the time of construction.
     if "updated_at" in record:
         account.updated_at = record["updated_at"]
-    if not keeps_record(record, savings_account_record(account)):
+    if not matches_type(account, SavingsAccount) or not keeps_record(record, savings_account_record(account)):
         raise ValueError(DOES_NOT_RESTORE)
     return account
 
