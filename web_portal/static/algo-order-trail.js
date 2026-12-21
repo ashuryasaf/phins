@@ -24,6 +24,7 @@
     no_trade_row: 'no balance row',
     repeated_trade_row: 'more than one balance row',
     unreadable_amount: 'an amount could not be read',
+    balance_not_updated: 'algo balance was not updated',
   };
 
   var verdictEl = document.getElementById('algo-trail-verdict');

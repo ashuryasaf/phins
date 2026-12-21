@@ -514,13 +514,14 @@ class UnifiedBalanceService:
         if status is not None and str(status).strip().lower() != 'executed':
             raise ValueError(f"Order {order_id} was not executed ({status}). Nothing was recorded.")
         symbol = order_data.get('symbol', 'UNKNOWN')
-        side = order_data.get('side', 'buy')
+        side = str(order_data.get('side') or 'buy').strip().lower()
         quantity = order_data.get('quantity', 0)
         price = order_data.get('price', 0)
         total_value = quantity * price
         
         # Update algo trading balance
-        if customer_id in self.algo_trading_balances:
+        balance_updated = customer_id in self.algo_trading_balances
+        if balance_updated:
             if side == 'buy':
                 # Move from available to positions
                 self.algo_trading_balances[customer_id]['available'] -= total_value
@@ -550,7 +551,8 @@ class UnifiedBalanceService:
                 'signal_id': order_data.get('signal_id'),
                 'stop_loss': order_data.get('stop_loss'),
                 'take_profit': order_data.get('take_profit'),
-                'pnl': order_data.get('pnl', 0)
+                'pnl': order_data.get('pnl', 0),
+                'balance_updated': balance_updated,
             }
         )
         
@@ -870,6 +872,39 @@ def _trail_order_field(order: Any, name: str) -> Any:
     return getattr(value, 'value', value)
 
 
+def _trail_row_type(row: Dict[str, Any]) -> str:
+    return str(row.get('type') or '').strip().lower()
+
+
+def _trail_timestamp(value: Any) -> Optional[datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _trail_balance_updated(row: Dict[str, Any], metadata: Dict[str, Any], stored_row: Any) -> bool:
+    if isinstance(metadata.get('balance_updated'), bool):
+        return metadata['balance_updated']
+    if not isinstance(stored_row, dict):
+        return False
+    created_ts = _trail_timestamp(stored_row.get('created_at'))
+    row_ts = _trail_timestamp(row.get('timestamp'))
+    if (
+        created_ts is not None
+        and row_ts is not None
+        and (row_ts.tzinfo is None) == (created_ts.tzinfo is None)
+        and row_ts < created_ts
+    ):
+        return False
+    return True
+
+
 def _trail_seal(row: Dict[str, Any], nft_ledger: Any) -> Dict[str, Any]:
     from services.nft_ledger import verify_token
 
@@ -907,7 +942,7 @@ def algo_order_trail(
 
     grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for row in list((transactions or {}).values()):
-        if not isinstance(row, dict) or row.get('type') not in ALGO_ORDER_ROW_TYPES:
+        if not isinstance(row, dict) or _trail_row_type(row) not in ALGO_ORDER_ROW_TYPES:
             continue
         owner = str(row.get('customer_id') or '')
         if wanted_customer and owner != wanted_customer:
@@ -922,12 +957,13 @@ def algo_order_trail(
     items: List[Dict[str, Any]] = []
     for entry in grouped.values():
         entry['rows'].sort(key=lambda pair: str(pair[0].get('timestamp') or ''))
-        trade_rows = [pair for pair in entry['rows'] if pair[0].get('type') in ALGO_TRADE_ROW_TYPES]
+        trade_rows = [pair for pair in entry['rows'] if _trail_row_type(pair[0]) in ALGO_TRADE_ROW_TYPES]
         lead_row, lead_meta = (trade_rows or entry['rows'])[0]
-        side = str(lead_meta.get('side') or str(lead_row.get('type') or '').rsplit('_', 1)[-1]).lower()
+        side = str(lead_meta.get('side') or str(lead_row.get('type') or '').rsplit('_', 1)[-1]).strip().lower()
         symbol = lead_meta.get('symbol')
         flags: List[str] = []
 
+        stored_row = (balances or {}).get(entry['customer_id'])
         move = {'available': 0.0, 'in_positions': 0.0, 'total_pnl': 0.0}
         value_total = 0.0
         pnl_total = 0.0
@@ -940,9 +976,13 @@ def algo_order_trail(
                     flags.append('unreadable_amount')
                 continue
             pnl = _trail_number(metadata.get('pnl')) or 0.0
-            row_side = str(metadata.get('side') or str(row.get('type') or '').rsplit('_', 1)[-1]).lower()
+            row_side = str(metadata.get('side') or str(row.get('type') or '').rsplit('_', 1)[-1]).strip().lower()
             value_total += value
             pnl_total += pnl
+            if not _trail_balance_updated(row, metadata, stored_row):
+                if 'balance_not_updated' not in flags:
+                    flags.append('balance_not_updated')
+                continue
             # The same moves ``record_algo_trade`` makes for the row.
             if row_side == 'buy':
                 move['available'] -= value

@@ -3959,3 +3959,128 @@ def test_the_algo_order_trail_route_reads_the_books_and_writes_nothing(monkeypat
         for token in ("admin", "accountant", "actuary", "claims", "customer"):
             portal.SESSIONS.pop(f"phins_trail_{token}", None)
         _drop_algo_test_rows(portal, engine, owner, account, balances, orders, orders_before, history_before)
+
+
+def test_algo_order_trail_includes_non_lowercase_trade_rows():
+    from services.algo_trading_service import OrderStatus
+    from services.unified_balance_service import algo_order_trail
+
+    owner = "CUST-TRAIL-CASE"
+    transactions, nft, orders = {}, {}, {}
+    day = "2026-12-15T11:00:0"
+
+    buy_order = _trail_order(transactions, nft, owner, "ORD-UP-BUY", "BUY", 100.0, day + "1")
+    sell_order = _trail_order(transactions, nft, owner, "ORD-UP-SELL", "SELL", 40.0, day + "2", pnl=5.0)
+    orders["ORD-UP-BUY"] = dict(buy_order, status=OrderStatus.FAILED, failure_reason="Insufficient funds")
+    orders["ORD-UP-SELL"] = dict(sell_order, status=OrderStatus.EXECUTED)
+    balances = {owner: {"available": 100.0, "in_positions": 60.0, "total_pnl": 5.0, "transfers": []}}
+
+    trail = algo_order_trail(transactions, nft, balances, orders, customer_id=owner)
+    by_order = {item["order_id"]: item for item in trail["items"]}
+
+    assert set(by_order) == {"ORD-UP-BUY", "ORD-UP-SELL"}
+    assert by_order["ORD-UP-BUY"]["class"] == "failed_order"
+    assert by_order["ORD-UP-BUY"]["side"] == "buy"
+    assert by_order["ORD-UP-BUY"]["flags"] == []
+    assert by_order["ORD-UP-BUY"]["balance_move"] == {"available": -100.0, "in_positions": 100.0, "total_pnl": 0.0}
+    assert [row["type"] for row in by_order["ORD-UP-BUY"]["rows"]] == ["algo_manual_trade", "algo_trade_BUY"]
+
+    assert by_order["ORD-UP-SELL"]["class"] == "filled"
+    assert by_order["ORD-UP-SELL"]["side"] == "sell"
+    assert by_order["ORD-UP-SELL"]["flags"] == []
+    assert by_order["ORD-UP-SELL"]["balance_move"] == {"available": 45.0, "in_positions": -40.0, "total_pnl": 5.0}
+    assert [row["type"] for row in by_order["ORD-UP-SELL"]["rows"]] == ["algo_manual_trade", "algo_trade_SELL"]
+
+    assert trail["summary"]["by_class"]["failed_order"] == {
+        "orders": 1, "rows": 2, "value": 100.0, "available": -100.0, "in_positions": 100.0, "total_pnl": 0.0}
+    assert trail["summary"]["by_class"]["filled"] == {
+        "orders": 1, "rows": 2, "value": 40.0, "available": 45.0, "in_positions": -40.0, "total_pnl": 5.0}
+    (customer,) = trail["customers"]
+    assert customer["without_failed_orders"] == {"available": 200.0, "in_positions": -40.0, "total_pnl": 5.0}
+
+
+def test_algo_order_trail_skips_balance_moves_when_balance_was_not_updated():
+    from services.algo_trading_service import OrderStatus
+    from services.unified_balance_service import UnifiedBalanceService, algo_order_trail
+
+    no_bal, later_bal, explicit_skip = "CUST-NO-BAL", "CUST-LATER-BAL", "CUST-SKIP-META"
+    transactions, nft, orders = {}, {}, {}
+
+    # Customer with no stored algo balance at all.
+    o1 = _trail_order(transactions, nft, no_bal, "ORD-NO-BAL", "buy", 80.0, "2026-12-15T10:00:01")
+    orders["ORD-NO-BAL"] = dict(o1, status=OrderStatus.FAILED, failure_reason="Account not found")
+
+    # Historical row written before the customer's algo balance was created later.
+    o2 = _trail_order(transactions, nft, later_bal, "ORD-BEFORE-BAL", "buy", 200.0, "2026-12-15T10:00:01")
+    orders["ORD-BEFORE-BAL"] = dict(o2, status=OrderStatus.FAILED, failure_reason="Account not found")
+    # Row written after the algo balance existed.
+    o3 = _trail_order(transactions, nft, later_bal, "ORD-AFTER-BAL", "buy", 50.0, "2026-12-15T12:00:01")
+    orders["ORD-AFTER-BAL"] = dict(o3, status=OrderStatus.FAILED, failure_reason="Insufficient funds")
+
+    # Row recorded by record_algo_trade when customer had no balance, then balance created later.
+    def _rec_tx(customer_id, tx_type, amount, description, metadata):
+        tx_id = f"TX-REC-{len(transactions) + 1}"
+        _trail_row(transactions, nft, tx_id, customer_id, tx_type, amount, metadata, "2026-12-15T13:00:00")
+        return transactions[tx_id]
+
+    svc = UnifiedBalanceService(
+        health_wallets={}, investment_accounts={}, transaction_ledger=transactions,
+        nft_ledger=nft, record_transaction_func=_rec_tx, generate_nft_token_func=None,
+    )
+    res = svc.record_algo_trade(explicit_skip, {
+        "order_id": "ORD-SKIP-META", "symbol": "BTC", "side": "SELL",
+        "quantity": 1.0, "price": 75.0, "pnl": 10.0,
+    })
+    assert res["transaction"]["type"] == "algo_trade_sell"
+    assert res["transaction"]["metadata"]["balance_updated"] is False
+    orders["ORD-SKIP-META"] = {
+        "order_id": "ORD-SKIP-META", "account_id": explicit_skip, "symbol": "BTC",
+        "side": "SELL", "quantity": 1.0, "price": 75.0, "status": OrderStatus.FAILED,
+        "failure_reason": "Asset BTC not in portfolio", "created_at": "2026-12-15T13:00:00",
+    }
+
+    balances = {
+        later_bal: {
+            "available": 450.0, "in_positions": 50.0, "total_pnl": 0.0,
+            "transfers": [], "created_at": "2026-12-15T11:00:00",
+        },
+        explicit_skip: {
+            "available": 300.0, "in_positions": 0.0, "total_pnl": 0.0,
+            "transfers": [],
+        },
+    }
+
+    trail = algo_order_trail(transactions, nft, balances, orders)
+    by_order = {item["order_id"]: item for item in trail["items"]}
+
+    assert by_order["ORD-NO-BAL"]["balance_move"] == {"available": 0.0, "in_positions": 0.0, "total_pnl": 0.0}
+    assert "balance_not_updated" in by_order["ORD-NO-BAL"]["flags"]
+
+    assert by_order["ORD-BEFORE-BAL"]["balance_move"] == {"available": 0.0, "in_positions": 0.0, "total_pnl": 0.0}
+    assert "balance_not_updated" in by_order["ORD-BEFORE-BAL"]["flags"]
+
+    assert by_order["ORD-AFTER-BAL"]["balance_move"] == {"available": -50.0, "in_positions": 50.0, "total_pnl": 0.0}
+    assert by_order["ORD-AFTER-BAL"]["flags"] == []
+
+    assert by_order["ORD-SKIP-META"]["balance_move"] == {"available": 0.0, "in_positions": 0.0, "total_pnl": 0.0}
+    assert "balance_not_updated" in by_order["ORD-SKIP-META"]["flags"]
+
+    # Class totals only reflect the one order that actually updated a balance.
+    assert trail["summary"]["by_class"]["failed_order"] == {
+        "orders": 4, "rows": 7, "value": 405.0, "available": -50.0, "in_positions": 50.0, "total_pnl": 0.0,
+    }
+
+    by_customer = {c["customer_id"]: c for c in trail["customers"]}
+    assert by_customer[no_bal]["stored_balance"] is None
+    assert by_customer[no_bal]["without_failed_orders"] is None
+    assert by_customer[no_bal]["moved"]["failed_order"]["available"] == 0.0
+
+    # Only ORD-AFTER-BAL (-50 / +50) is subtracted, not ORD-BEFORE-BAL.
+    assert by_customer[later_bal]["without_failed_orders"] == {
+        "available": 500.0, "in_positions": 0.0, "total_pnl": 0.0,
+    }
+    # ORD-SKIP-META never touched the balance, so without_failed_orders equals stored.
+    assert by_customer[explicit_skip]["without_failed_orders"] == {
+        "available": 300.0, "in_positions": 0.0, "total_pnl": 0.0,
+    }
+
