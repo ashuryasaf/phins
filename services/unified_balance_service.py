@@ -551,19 +551,22 @@ class UnifiedBalanceService:
             # Update algo trading balance
             balance_updated = customer_id in self.algo_trading_balances
             balance = self.algo_trading_balances[customer_id] if balance_updated else {}
-            held_before = {key: balance[key] for key in _ALGO_MOVE_FIELDS if key in balance}
+            moves: List[Tuple[str, Any]] = []
+            if balance_updated:
+                if side == 'buy':
+                    # Move from available to positions
+                    moves = [('available', -total_value), ('in_positions', total_value)]
+                else:  # sell
+                    # Move from positions back to available (with P&L)
+                    pnl = order_data.get('pnl', 0)
+                    moves = [('in_positions', -total_value), ('available', total_value + pnl),
+                             ('total_pnl', pnl)]
+            made: List[Tuple[str, Any, Any, Any]] = []
             try:
-                if balance_updated:
-                    if side == 'buy':
-                        # Move from available to positions
-                        balance['available'] -= total_value
-                        balance['in_positions'] += total_value
-                    else:  # sell
-                        # Move from positions back to available (with P&L)
-                        pnl = order_data.get('pnl', 0)
-                        balance['in_positions'] -= total_value
-                        balance['available'] += total_value + pnl
-                        balance['total_pnl'] += pnl
+                for field, amount in moves:
+                    before = balance[field]
+                    balance[field] = before + amount
+                    made.append((field, before, balance[field], amount))
 
                 # Record transaction
                 tx = self.record_transaction(
@@ -590,13 +593,16 @@ class UnifiedBalanceService:
                 )
             except Exception:
                 # The balance stays moved only when the row that says so was
-                # written. With no row, the move is taken back.
-                if balance_updated and not self.algo_trade_rows(order_id):
-                    for key in _ALGO_MOVE_FIELDS:
-                        if key in held_before:
-                            balance[key] = held_before[key]
-                        else:
-                            balance.pop(key, None)
+                # written. With no row, the move is taken back. A field nobody
+                # else touched goes back to exactly what it held; a field
+                # another writer moved meanwhile loses this move only.
+                if made and not self.algo_trade_rows(order_id):
+                    for field, before, after, amount in reversed(made):
+                        now = balance.get(field)
+                        if now == after:
+                            balance[field] = before
+                        elif isinstance(now, (int, float)) and not isinstance(now, bool):
+                            balance[field] = now - amount
                 raise
 
         return {
@@ -931,9 +937,7 @@ class UnifiedBalanceService:
 
 
 ALGO_TRADE_ROW_TYPES = ('algo_trade_buy', 'algo_trade_sell')
-# What the recorder moves on an algo balance, and what it reads of an order
-# when the figures come from the order list.
-_ALGO_MOVE_FIELDS = ('available', 'in_positions', 'total_pnl')
+# What the recorder reads of an order when the figures come from the order list.
 _ALGO_LISTED_ORDER_FIELDS = (
     'order_id', 'status', 'symbol', 'side', 'quantity', 'price', 'strategy',
     'bot_id', 'signal_id', 'stop_loss', 'take_profit', 'pnl',
@@ -951,6 +955,8 @@ class AlgoOrderNotListed(ValueError):
 
 class AlgoOrderListUnavailable(RuntimeError):
     """There is no order list to read the order from."""
+
+
 ALGO_ORDER_ROW_TYPES = ALGO_TRADE_ROW_TYPES + ('algo_manual_trade',)
 # ``failed_order``: the order list, or the status a sealed row kept from it,
 # says the order was not executed. ``filled``: one of the two says it was.

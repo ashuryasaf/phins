@@ -1551,6 +1551,8 @@ Environment variables commonly used:
   (`AlgoOrderAlreadyRecorded`); the check and the write are one locked
   step. When the row cannot be written the balance move is taken back, so
   a balance stays moved only when the row that records the move exists.
+  A field another writer moved in the meantime loses this order's move
+  only.
   `POST /api/balance/record-algo-trade` writes that row for an executed
   order that does not have one (for example after `ledger_recorded: false`
   on a trade). It needs the owning customer's session

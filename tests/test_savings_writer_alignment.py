@@ -4350,6 +4350,24 @@ def test_the_algo_recorder_writes_one_balance_row_for_an_order_and_takes_back_a_
         service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
     assert (balances[owner], transactions, nft) == (start, {}, {})
 
+    # Another writer moved the balance while the row was being written: only this order's move is taken back.
+    def deposit_then_no_row(**kwargs):
+        balances[owner]["available"] += 300.0
+        raise RuntimeError("the ledger is not answering")
+
+    service.record_transaction = deposit_then_no_row
+    with pytest.raises(RuntimeError, match="not answering"):
+        service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+    assert (balances[owner], transactions, nft) == (dict(start, available=800.0), {}, {})
+
+    # A balance record with a field missing stops part-way: the part that moved is taken back.
+    balances[owner] = {"available": 500.0, "in_positions": 200.0}
+    service.record_transaction = write
+    with pytest.raises(KeyError, match="total_pnl"):
+        service.record_listed_algo_order(owner, "ORD-ONCE-1", holders.get)
+    assert (balances[owner], transactions, nft) == ({"available": 500.0, "in_positions": 200.0}, {}, {})
+    balances[owner] = dict(start)
+
     # The row was written and the writer failed after it: the row says the balance moved, and it did.
     def row_then_error(**kwargs):
         write(**kwargs)
