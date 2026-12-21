@@ -4047,20 +4047,23 @@ def test_the_algo_recorder_keeps_the_order_status_the_order_list_holds():
     for side in ("hold", "BUY ME", "short"):
         with pytest.raises(ValueError, match="neither a buy nor a sell"):
             service.record_algo_trade(owner, dict(order, side=side))
+    # The list holds the id as executed, for an order with other figures.
+    orders["ORD-STAMP-4"] = dict(order, order_id="ORD-STAMP-4", status=OrderStatus.EXECUTED)
+    for other in ({"symbol": "ETH"}, {"side": "sell"}, {"quantity": 4.0}):
+        with pytest.raises(ValueError, match="ORD-STAMP-4 on the order list is a different order"):
+            service.record_algo_trade(owner, dict(order, order_id="ORD-STAMP-4", **other))
     assert copy.deepcopy((transactions, nft, balances)) == before
 
-    # Not on the list, or on it for a different order: recorded as before, and the row keeps no status.
+    # Not on the list: recorded as before, and the row keeps no status, whatever the caller sent.
     assert service.record_algo_trade(owner, dict(order, order_id="ORD-STAMP-3", status="executed",
                                                  order_status="executed", order_status_source="order_list",
                                                  account_id="SAV-9"))["success"] is True
-    orders["ORD-STAMP-4"] = dict(order, order_id="ORD-STAMP-4", symbol="ETH", status=OrderStatus.EXECUTED)
-    assert service.record_algo_trade(owner, dict(order, order_id="ORD-STAMP-4"))["success"] is True
     # A side that is not lowercase is recorded as the side it is.
     assert service.record_algo_trade(owner, dict(order, order_id="ORD-STAMP-5", side=" BUY "))["success"] is True
     for row in list(transactions.values())[1:]:
         assert not set(ALGO_ORDER_STAMP_FIELDS) & set(row["metadata"]), row
         assert (row["type"], row["metadata"]["side"]) == ("algo_trade_buy", "buy")
-    assert balances[owner] == {"available": 340.0, "in_positions": 160.0, "total_pnl": 0.0}
+    assert balances[owner] == {"available": 380.0, "in_positions": 120.0, "total_pnl": 0.0}
 
 
 def test_the_algo_order_trail_confirms_an_order_from_the_status_its_sealed_row_kept():

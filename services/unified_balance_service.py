@@ -19,7 +19,7 @@ This service provides:
 """
 
 from datetime import datetime
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, List, Any, Mapping, Optional, Tuple
 import random
 import hashlib
 
@@ -523,14 +523,21 @@ class UnifiedBalanceService:
         # The row keeps what the order list holds for this order. A status the
         # caller sent is not kept: after a restart the row is the only record.
         service = self.algo_trading_service
-        stamp = algo_order_stamp(
-            getattr(service, 'orders', None) if service is not None else None,
-            order_id, side, symbol, quantity,
-        )
-        if stamp and stamp['order_status'] != 'executed':
-            raise ValueError(
-                f"Order {order_id} was not executed ({stamp['order_status']}). Nothing was recorded."
-            )
+        orders = getattr(service, 'orders', None) if service is not None else None
+        held = orders.get(order_id) if isinstance(orders, Mapping) else None
+        if held is not None:
+            # The list holds this id. A row is written for it only as the
+            # order the list holds, and only when the list says it was executed.
+            held_status = str(_trail_order_field(held, 'status') or '').strip().lower()
+            if held_status != 'executed':
+                raise ValueError(
+                    f"Order {order_id} was not executed ({held_status or 'no status'}). Nothing was recorded."
+                )
+            if not _trail_same_order(held, side, symbol, quantity):
+                raise ValueError(
+                    f"Order {order_id} on the order list is a different order. Nothing was recorded."
+                )
+        stamp = algo_order_stamp(orders, order_id, side, symbol, quantity)
         
         # Update algo trading balance
         balance_updated = customer_id in self.algo_trading_balances
@@ -921,12 +928,9 @@ def algo_order_stamp(orders: Any, order_id: Any, side: Any, symbol: Any, quantit
     """The order's status and savings account as the order list holds them,
     for the ledger row written for it. Empty when the list does not hold this
     order, so a row never keeps a status the list did not give."""
-    if orders is None or not order_id:
+    if not isinstance(orders, Mapping) or not order_id:
         return {}
-    try:
-        order = orders.get(order_id)
-    except (AttributeError, TypeError):
-        return {}
+    order = orders.get(order_id)
     if order is None or not _trail_same_order(order, side, symbol, quantity):
         return {}
     status = str(_trail_order_field(order, 'status') or '').strip().lower()

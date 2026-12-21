@@ -1537,11 +1537,12 @@ Environment variables commonly used:
   unified ledger row, NFT seal, or algo balance move. The order stays on
   the order list as `failed` with `failure_reason`, and the algo page shows
   it as "Not executed". `UnifiedBalanceService.record_algo_trade` refuses
-  an order whose `status` is anything but `executed`, and an order the
+  an order whose `status` is anything but `executed`, and an order id the
   order list (`algo_trading_service.orders`) holds with any other status
-  whatever the caller sent, so the bot cycle route and
-  `/api/balance/record-algo-trade` do not record one either. An order with
-  no status that is not on the list is recorded as before. Rows written
+  or for an order with a different side, symbol, or quantity, whatever the
+  caller sent, so the bot cycle route and `/api/balance/record-algo-trade`
+  do not record one either. An order with no status that is not on the
+  list is recorded as before. Rows written
   for failed orders before this rule are on the append-only ledger and are
   not rewritten.
 - **Algo order side:** an order is a `buy` or a `sell`. `create_order`,
