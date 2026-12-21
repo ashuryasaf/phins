@@ -18,13 +18,22 @@
     order_not_on_hand: 'The order is not on the order list this server holds.',
     no_order_id: 'The ledger row carries no order id.',
     order_on_hand_differs: 'The order list has this id for a different order.',
+    row_status: 'The ledger row kept the order\u2019s status from the order list, and its seal verifies.',
+    status_not_sealed: 'The ledger row carries an order status, but its seal does not cover it.',
+    status_not_from_order_list: 'The ledger row carries an order status that did not come from the order list.',
+    row_statuses_differ: 'The ledger rows of this order carry different order statuses.',
   };
   var FLAG = {
     broken_seal: 'a seal does not verify',
     no_trade_row: 'no balance row',
     repeated_trade_row: 'more than one balance row',
     unreadable_amount: 'an amount could not be read',
-    balance_not_updated: 'algo balance was not updated',
+    balance_not_updated: 'the balance row records that the algo balance was not moved',
+    balance_move_not_recorded: 'the balance row does not record whether the algo balance was moved',
+    side_not_lowercase: 'the side was not recorded in lowercase, and a row like that was booked as a sale',
+    row_status_differs_from_order_list: 'the status on the row differs from the order list',
+    status_not_sealed: 'the status on the row is not covered by its seal',
+    status_not_from_order_list: 'the status on the row did not come from the order list',
   };
 
   var verdictEl = document.getElementById('algo-trail-verdict');
@@ -102,6 +111,13 @@
     return money(book.available) + ' available · ' + money(book.in_positions) + ' in positions';
   }
 
+  // Rows written before a row recorded whether it moved the algo balance.
+  function unrecorded(book) {
+    if (!book || !book.rows) return '';
+    return ' · ' + book.rows + (book.rows === 1 ? ' balance row does' : ' balance rows do') +
+      ' not record whether the balance was moved; if so: ' + pair(book);
+  }
+
   function paintCustomers(customers) {
     customersEl.textContent = '';
     if (!customers.length) return;
@@ -129,8 +145,11 @@
       return [
         who,
         stored,
-        el('td', failed.orders ? failed.orders + ' · ' + pair(failed) : 'None', 'wrap'),
-        el('td', c.without_failed_orders ? pair(c.without_failed_orders) + ' (not applied)' : '—', 'wrap'),
+        el('td', failed.orders ? failed.orders + ' · ' + pair(failed) + unrecorded(failed.move_not_recorded) : 'None', 'wrap'),
+        el('td', c.without_failed_orders ? pair(c.without_failed_orders) + ' (not applied)'
+          : c.without_failed_orders_if_rows_moved
+            ? pair(c.without_failed_orders_if_rows_moved) + ' if those rows moved the balance (not applied)'
+            : '—', 'wrap'),
         el('td', (unconfirmed.orders || 0) + ' · ' + money(unconfirmed.value), 'amt'),
         el('td', (filled.orders || 0) + ' · ' + money(filled.value), 'amt'),
       ];
@@ -157,9 +176,10 @@
       var statusCell = document.createElement('td');
       statusCell.appendChild(el('span', CLASS_LABEL[item['class']] || item['class'], 'tag ' + (CLASS_TAG[item['class']] || 'watch')));
       var why = REASON[evidence.reason] || '';
-      if (evidence.order_on_hand) {
+      if (evidence.order_on_hand || evidence.reason === 'row_status') {
         why += ' Status: ' + (evidence.order_status || 'unknown') + '.';
         if (evidence.failure_reason) why += ' ' + evidence.failure_reason + '.';
+        if (evidence.account_id) why += ' Savings account: ' + evidence.account_id + '.';
       }
       (item.flags || []).forEach(function (flag) {
         why += ' Flag: ' + (FLAG[flag] || flag) + '.';
@@ -224,6 +244,8 @@
         'Unconfirmed: ' + (unconfirmed.orders || 0) + ' (' + money(unconfirmed.value) + '). ' +
         'Filled: ' + (filled.orders || 0) + ' (' + money(filled.value) + '). ' +
         'Seals that do not verify: ' + (summary.broken_seals || 0) + '. ' +
+        'Balance rows that do not record whether the algo balance was moved: ' +
+        (summary.rows_move_not_recorded || 0) + '. ' +
         'Orders on the list this server holds: ' + (evidence.orders_on_hand || 0) + held(evidence) + '.';
     }
     paintCustomers(trail.customers || []);

@@ -1480,6 +1480,11 @@ class AlgoTradingService:
         """Create a new trade order"""
         if not self.portfolio_service:
             raise ValueError("Portfolio service not initialized")
+        # ``execute_order`` sells anything that is not exactly "buy", so the
+        # side is settled here, before an order exists.
+        side = str(side or "").strip().lower()
+        if side not in ("buy", "sell"):
+            raise ValueError("side must be buy or sell")
         
         # ``quote`` is the dated live quote a customer's manual trade is priced
         # from. A bot order has none and reads the price book.

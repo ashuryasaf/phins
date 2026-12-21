@@ -65892,7 +65892,9 @@ For claims or questions, please contact:
                 # With no customer id, the trade is for whoever holds the account.
                 customer_id = data.get('customer_id') or self._savings_account_owner(account_id) or account_id
                 symbol = data.get('symbol')
-                side = data.get('side')  # buy or sell
+                # Settled once here: the order, both ledger rows, and the
+                # algo balance all read this one value.
+                side = str(data.get('side') or '').strip().lower()  # buy or sell
                 amount = float(data.get('amount', 100))
                 
                 if not all([account_id, symbol, side]):
@@ -65909,6 +65911,10 @@ For claims or questions, please contact:
                     self.wfile.write(json.dumps(
                         {'error': 'Access denied - you can only modify your own algo account'}
                     ).encode('utf-8'))
+                    return
+                if side not in ('buy', 'sell'):
+                    self._set_json_headers(400)
+                    self.wfile.write(json.dumps({'error': 'side must be buy or sell'}).encode('utf-8'))
                     return
 
                 # A manual trade is priced from a dated live quote and from
@@ -66002,7 +66008,9 @@ For claims or questions, please contact:
                         }
                         order_dict['profit_data'] = profit_data
                         
-                        # Record transaction
+                        # Record transaction. The row keeps the order's status
+                        # and savings account as the order list holds them.
+                        from services.unified_balance_service import algo_order_stamp
                         record_transaction(
                             customer_id=customer_id,
                             tx_type='algo_manual_trade',
@@ -66012,7 +66020,10 @@ For claims or questions, please contact:
                                 'order_id': order.order_id,
                                 'symbol': symbol,
                                 'side': side,
-                                'is_winner': is_winner
+                                'is_winner': is_winner,
+                                **algo_order_stamp(
+                                    algo_trading_service.orders, order.order_id, side, symbol, order.quantity,
+                                ),
                             }
                         )
                 except Exception as profit_err:

@@ -19,7 +19,7 @@ This service provides:
 """
 
 from datetime import datetime
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, List, Any, Mapping, Optional, Tuple
 import random
 import hashlib
 
@@ -515,9 +515,29 @@ class UnifiedBalanceService:
             raise ValueError(f"Order {order_id} was not executed ({status}). Nothing was recorded.")
         symbol = order_data.get('symbol', 'UNKNOWN')
         side = str(order_data.get('side') or 'buy').strip().lower()
+        if side not in ('buy', 'sell'):
+            raise ValueError(f"Order {order_id} is neither a buy nor a sell ({side}). Nothing was recorded.")
         quantity = order_data.get('quantity', 0)
         price = order_data.get('price', 0)
         total_value = quantity * price
+        # The row keeps what the order list holds for this order. A status the
+        # caller sent is not kept: after a restart the row is the only record.
+        service = self.algo_trading_service
+        orders = getattr(service, 'orders', None) if service is not None else None
+        held = orders.get(order_id) if isinstance(orders, Mapping) else None
+        if held is not None:
+            # The list holds this id. A row is written for it only as the
+            # order the list holds, and only when the list says it was executed.
+            held_status = str(_trail_order_field(held, 'status') or '').strip().lower()
+            if held_status != 'executed':
+                raise ValueError(
+                    f"Order {order_id} was not executed ({held_status or 'no status'}). Nothing was recorded."
+                )
+            if not _trail_same_order(held, side, symbol, quantity):
+                raise ValueError(
+                    f"Order {order_id} on the order list is a different order. Nothing was recorded."
+                )
+        stamp = algo_order_stamp(orders, order_id, side, symbol, quantity)
         
         # Update algo trading balance
         balance_updated = customer_id in self.algo_trading_balances
@@ -553,6 +573,7 @@ class UnifiedBalanceService:
                 'take_profit': order_data.get('take_profit'),
                 'pnl': order_data.get('pnl', 0),
                 'balance_updated': balance_updated,
+                **stamp,
             }
         )
         
@@ -843,18 +864,25 @@ class UnifiedBalanceService:
 
 ALGO_TRADE_ROW_TYPES = ('algo_trade_buy', 'algo_trade_sell')
 ALGO_ORDER_ROW_TYPES = ALGO_TRADE_ROW_TYPES + ('algo_manual_trade',)
-# ``failed_order``: the order is on this process's order list and was not
-# executed. ``filled``: it is on the list as executed. ``unconfirmed``: the
-# list does not have it, so nothing is said about it either way.
+# ``failed_order``: the order list, or the status a sealed row kept from it,
+# says the order was not executed. ``filled``: one of the two says it was.
+# ``unconfirmed``: neither is there, so nothing is said about it either way.
 ALGO_ORDER_TRAIL_CLASSES = ('failed_order', 'filled', 'unconfirmed')
 ALGO_ORDER_TRAIL_MAX_PAGE_SIZE = 200
 ALGO_ORDER_TRAIL_BASIS = (
-    "An order is confirmed only from the order list this server process holds. "
-    "A ledger row does not record whether its order was executed, and the order "
-    "list is not stored, so an order placed before the last restart is "
-    "unconfirmed. Nothing is inferred for it. This report reads the books and "
-    "changes no row, seal, or balance."
+    "An order is confirmed from the order list this server process holds, or "
+    "from the order status its ledger row kept from that list when the row was "
+    "written. The row's status counts only while its seal verifies and covers "
+    "it. The order list is not stored, and a row written before rows kept the "
+    "status has none, so such an order placed before the last restart is "
+    "unconfirmed. Nothing is inferred for it. A balance move is counted only "
+    "when the row records that the algo balance was moved. This report reads "
+    "the books and changes no row, seal, or balance."
 )
+# What a ledger row keeps of its order: the status and the savings account as
+# the order list held them when the row was written.
+ALGO_ORDER_STAMP_SOURCE = 'order_list'
+ALGO_ORDER_STAMP_FIELDS = ('order_status', 'account_id', 'order_status_source', 'order_executed_at')
 
 
 def _trail_number(value: Any) -> Optional[float]:
@@ -876,33 +904,44 @@ def _trail_row_type(row: Dict[str, Any]) -> str:
     return str(row.get('type') or '').strip().lower()
 
 
-def _trail_timestamp(value: Any) -> Optional[datetime]:
-    if not value or not isinstance(value, str):
-        return None
-    text = value.strip()
-    if text.endswith('Z'):
-        text = text[:-1] + '+00:00'
-    try:
-        return datetime.fromisoformat(text)
-    except ValueError:
-        return None
+def _trail_recorded_side(row: Dict[str, Any], metadata: Dict[str, Any]) -> str:
+    """The side as the row has it, unchanged."""
+    side = metadata.get('side')
+    return str(side) if side else str(row.get('type') or '').rsplit('_', 1)[-1]
 
 
-def _trail_balance_updated(row: Dict[str, Any], metadata: Dict[str, Any], stored_row: Any) -> bool:
-    if isinstance(metadata.get('balance_updated'), bool):
-        return metadata['balance_updated']
-    if not isinstance(stored_row, dict):
-        return False
-    created_ts = _trail_timestamp(stored_row.get('created_at'))
-    row_ts = _trail_timestamp(row.get('timestamp'))
-    if (
-        created_ts is not None
-        and row_ts is not None
-        and (row_ts.tzinfo is None) == (created_ts.tzinfo is None)
-        and row_ts < created_ts
-    ):
-        return False
-    return True
+def _trail_same_order(order: Any, side: Any, symbol: Any, quantity: Any) -> bool:
+    """True when the order on the list is the one these figures describe."""
+    quantity = _trail_number(quantity)
+    held_quantity = _trail_number(_trail_order_field(order, 'quantity'))
+    return (
+        str(_trail_order_field(order, 'side') or '').strip().lower() == str(side or '').strip().lower()
+        and str(_trail_order_field(order, 'symbol') or '') == str(symbol or '')
+        and (
+            quantity is None or held_quantity is None
+            or abs(quantity - held_quantity) <= 1e-9 * max(1.0, abs(held_quantity))
+        )
+    )
+
+
+def algo_order_stamp(orders: Any, order_id: Any, side: Any, symbol: Any, quantity: Any = None) -> Dict[str, Any]:
+    """The order's status and savings account as the order list holds them,
+    for the ledger row written for it. Empty when the list does not hold this
+    order, so a row never keeps a status the list did not give."""
+    if not isinstance(orders, Mapping) or not order_id:
+        return {}
+    order = orders.get(order_id)
+    if order is None or not _trail_same_order(order, side, symbol, quantity):
+        return {}
+    status = str(_trail_order_field(order, 'status') or '').strip().lower()
+    if not status:
+        return {}
+    return {
+        'order_status': status,
+        'account_id': _trail_order_field(order, 'account_id'),
+        'order_status_source': ALGO_ORDER_STAMP_SOURCE,
+        'order_executed_at': _trail_order_field(order, 'executed_at') or None,
+    }
 
 
 def _trail_seal(row: Dict[str, Any], nft_ledger: Any) -> Dict[str, Any]:
@@ -920,6 +959,42 @@ def _trail_seal(row: Dict[str, Any], nft_ledger: Any) -> Dict[str, Any]:
     return {'token_id': token_id, 'present': True, 'valid': valid, 'reason': reason}
 
 
+def _trail_row_stamp(
+    row: Dict[str, Any], metadata: Dict[str, Any], nft_ledger: Any, seal: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The order status a row kept, and why it does not count when it does not.
+
+    It counts only when it came from the order list and the row's seal, which
+    covers the metadata, verifies and was minted for this row as it reads now.
+    """
+    from services.nft_ledger import canonical_amount, canonical_metadata
+
+    if metadata.get('order_status') is None and metadata.get('order_status_source') is None:
+        return None, None
+    if metadata.get('order_status_source') != ALGO_ORDER_STAMP_SOURCE or not metadata.get('order_status'):
+        return None, 'status_not_from_order_list'
+    # ``ok`` is the current seal. An older seal does not cover the metadata.
+    if not seal.get('valid') or seal.get('reason') != 'ok':
+        return None, 'status_not_sealed'
+    token = nft_ledger.get(seal.get('token_id'))
+    try:
+        same_amount = canonical_amount(token.get('amount')) == canonical_amount(row.get('amount'))
+    except Exception:
+        same_amount = False
+    if (
+        canonical_metadata(token.get('metadata')) != canonical_metadata(metadata)
+        or str(token.get('owner_id') or '') != str(row.get('customer_id') or '')
+        or str(token.get('transaction_type') or '') != str(row.get('type') or '')
+        or not same_amount
+    ):
+        return None, 'status_not_sealed'
+    return {
+        'order_status': str(metadata.get('order_status')).strip().lower(),
+        'account_id': metadata.get('account_id'),
+        'order_executed_at': metadata.get('order_executed_at'),
+    }, None
+
+
 def algo_order_trail(
     transactions: Any,
     nft_ledger: Any,
@@ -932,7 +1007,8 @@ def algo_order_trail(
     page_size: int = 50,
 ) -> Dict[str, Any]:
     """List the ledger rows each algo order left and what they moved on the
-    algo balance, classed by the order list on hand. Writes nothing."""
+    algo balance, classed by the order list on hand or, when the list does
+    not hold the order, by the status its sealed row kept. Writes nothing."""
     if row_class and row_class not in ALGO_ORDER_TRAIL_CLASSES:
         raise ValueError('class must be one of: ' + ', '.join(ALGO_ORDER_TRAIL_CLASSES))
     page = max(1, int(page))
@@ -959,12 +1035,19 @@ def algo_order_trail(
         entry['rows'].sort(key=lambda pair: str(pair[0].get('timestamp') or ''))
         trade_rows = [pair for pair in entry['rows'] if _trail_row_type(pair[0]) in ALGO_TRADE_ROW_TYPES]
         lead_row, lead_meta = (trade_rows or entry['rows'])[0]
-        side = str(lead_meta.get('side') or str(lead_row.get('type') or '').rsplit('_', 1)[-1]).strip().lower()
+        side = _trail_recorded_side(lead_row, lead_meta).strip().lower()
         symbol = lead_meta.get('symbol')
         flags: List[str] = []
 
-        stored_row = (balances or {}).get(entry['customer_id'])
+        def _flag(name: str) -> None:
+            if name not in flags:
+                flags.append(name)
+
         move = {'available': 0.0, 'in_positions': 0.0, 'total_pnl': 0.0}
+        # The same for rows that do not record whether the balance was moved.
+        unrecorded = {'available': 0.0, 'in_positions': 0.0, 'total_pnl': 0.0}
+        unrecorded_rows = 0
+        moved_by_row: Dict[str, Optional[bool]] = {}
         value_total = 0.0
         pnl_total = 0.0
         for row, metadata in trade_rows:
@@ -972,43 +1055,66 @@ def algo_order_trail(
             if value is None:
                 value = _trail_number(row.get('amount'))
             if value is None:
-                if 'unreadable_amount' not in flags:
-                    flags.append('unreadable_amount')
+                _flag('unreadable_amount')
                 continue
             pnl = _trail_number(metadata.get('pnl')) or 0.0
-            row_side = str(metadata.get('side') or str(row.get('type') or '').rsplit('_', 1)[-1]).strip().lower()
+            recorded_side = _trail_recorded_side(row, metadata)
+            if recorded_side != recorded_side.strip().lower():
+                _flag('side_not_lowercase')
             value_total += value
             pnl_total += pnl
-            if not _trail_balance_updated(row, metadata, stored_row):
-                if 'balance_not_updated' not in flags:
-                    flags.append('balance_not_updated')
+            applied = metadata.get('balance_updated')
+            applied = applied if isinstance(applied, bool) else None
+            moved_by_row[str(row.get('id') or '')] = applied
+            if applied is False:
+                _flag('balance_not_updated')
                 continue
-            # The same moves ``record_algo_trade`` makes for the row.
-            if row_side == 'buy':
-                move['available'] -= value
-                move['in_positions'] += value
+            target = move
+            if applied is None:
+                # A row from before rows kept this. Whether the customer had an
+                # algo balance to move at the time is not on the books.
+                _flag('balance_move_not_recorded')
+                unrecorded_rows += 1
+                target = unrecorded
+            # The move ``record_algo_trade`` made for the row. A row whose side
+            # is not lowercase was written when only the exact side ``buy``
+            # was a buy, so it moved the balance as a sale.
+            if recorded_side == 'buy':
+                target['available'] -= value
+                target['in_positions'] += value
             else:
-                move['available'] += value + pnl
-                move['in_positions'] -= value
-                move['total_pnl'] += pnl
+                target['available'] += value + pnl
+                target['in_positions'] -= value
+                target['total_pnl'] += pnl
         if not trade_rows:
-            flags.append('no_trade_row')
+            _flag('no_trade_row')
         elif len(trade_rows) > 1:
-            flags.append('repeated_trade_row')
+            _flag('repeated_trade_row')
 
         rows_out = []
-        for row, _metadata in entry['rows']:
+        stamps: List[Dict[str, Any]] = []
+        stamp_problem: Optional[str] = None
+        for row, metadata in entry['rows']:
             seal = _trail_seal(row, nft_ledger)
-            if not seal['valid'] and 'broken_seal' not in flags:
-                flags.append('broken_seal')
-            rows_out.append({
+            if not seal['valid']:
+                _flag('broken_seal')
+            stamp, problem = _trail_row_stamp(row, metadata, nft_ledger, seal)
+            if stamp is not None:
+                stamps.append(stamp)
+            elif problem and stamp_problem is None:
+                stamp_problem = problem
+            out_row = {
                 'tx_id': row.get('id'),
                 'type': row.get('type'),
                 'amount': row.get('amount'),
                 'timestamp': row.get('timestamp'),
                 'sequence_no': row.get('sequence_no'),
                 'seal': seal,
-            })
+                'order_status': stamp['order_status'] if stamp is not None else None,
+            }
+            if _trail_row_type(row) in ALGO_TRADE_ROW_TYPES:
+                out_row['balance_updated'] = moved_by_row.get(str(row.get('id') or ''))
+            rows_out.append(out_row)
 
         order = orders_on_hand.get(entry['order_id']) if entry['order_id'] else None
         evidence: Dict[str, Any] = {'order_on_hand': False, 'reason': 'order_not_on_hand'}
@@ -1016,17 +1122,7 @@ def algo_order_trail(
         if not entry['order_id']:
             evidence['reason'] = 'no_order_id'
         elif order is not None:
-            quantity = _trail_number(lead_meta.get('quantity'))
-            held_quantity = _trail_number(_trail_order_field(order, 'quantity'))
-            same_order = (
-                str(_trail_order_field(order, 'side') or '').lower() == side
-                and str(_trail_order_field(order, 'symbol') or '') == str(symbol or '')
-                and (
-                    quantity is None or held_quantity is None
-                    or abs(quantity - held_quantity) <= 1e-9 * max(1.0, abs(held_quantity))
-                )
-            )
-            if not same_order:
+            if not _trail_same_order(order, side, symbol, lead_meta.get('quantity')):
                 # The id is on the list for a different order. It proves nothing here.
                 evidence['reason'] = 'order_on_hand_differs'
             else:
@@ -1038,6 +1134,26 @@ def algo_order_trail(
                     'order_status': status,
                     'failure_reason': _trail_order_field(order, 'failure_reason') or '',
                     'account_id': _trail_order_field(order, 'account_id'),
+                }
+                if stamp_problem:
+                    _flag(stamp_problem)
+                if any(stamp['order_status'] != status for stamp in stamps):
+                    _flag('row_status_differs_from_order_list')
+        elif stamp_problem:
+            evidence['reason'] = stamp_problem
+        elif stamps:
+            kept = {(stamp['order_status'], str(stamp['account_id'] or '')) for stamp in stamps}
+            if len(kept) != 1:
+                evidence['reason'] = 'row_statuses_differ'
+            else:
+                status = stamps[0]['order_status']
+                order_class = 'filled' if status == 'executed' else 'failed_order'
+                evidence = {
+                    'order_on_hand': False,
+                    'reason': 'row_status',
+                    'order_status': status,
+                    'account_id': stamps[0]['account_id'],
+                    'order_executed_at': stamps[0]['order_executed_at'],
                 }
 
         items.append({
@@ -1053,14 +1169,20 @@ def algo_order_trail(
             'recorded_at': lead_row.get('timestamp'),
             'rows': rows_out,
             'balance_move': {name: round(amount, 2) for name, amount in move.items()},
+            'move_not_recorded': dict(
+                {name: round(amount, 2) for name, amount in unrecorded.items()}, rows=unrecorded_rows,
+            ),
             'evidence': evidence,
             'flags': flags,
         })
 
     items.sort(key=lambda item: (str(item['recorded_at'] or ''), str(item['order_id'] or '')), reverse=True)
 
-    def _blank() -> Dict[str, float]:
-        return {'orders': 0, 'rows': 0, 'value': 0.0, 'available': 0.0, 'in_positions': 0.0, 'total_pnl': 0.0}
+    def _blank() -> Dict[str, Any]:
+        return {
+            'orders': 0, 'rows': 0, 'value': 0.0, 'available': 0.0, 'in_positions': 0.0, 'total_pnl': 0.0,
+            'move_not_recorded': {'rows': 0, 'available': 0.0, 'in_positions': 0.0, 'total_pnl': 0.0},
+        }
 
     totals = {name: _blank() for name in ALGO_ORDER_TRAIL_CLASSES}
     per_customer: Dict[str, Dict[str, Dict[str, float]]] = {}
@@ -1075,10 +1197,16 @@ def algo_order_trail(
             bucket['value'] += item['value']
             for name, amount in item['balance_move'].items():
                 bucket[name] += amount
+            for name, amount in item['move_not_recorded'].items():
+                bucket['move_not_recorded'][name] += amount
         broken_seals += sum(1 for row in item['rows'] if not row['seal']['valid'])
 
-    def _rounded(bucket: Dict[str, float]) -> Dict[str, Any]:
-        return {name: (amount if name in ('orders', 'rows') else round(amount, 2)) for name, amount in bucket.items()}
+    def _rounded(bucket: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            name: (_rounded(amount) if isinstance(amount, dict)
+                   else amount if name in ('orders', 'rows') else round(amount, 2))
+            for name, amount in bucket.items()
+        }
 
     customers = []
     for owner in sorted(per_customer):
@@ -1086,20 +1214,30 @@ def algo_order_trail(
         stored_row = (balances or {}).get(owner)
         stored = None
         without_failed = None
+        if_rows_moved = None
         if isinstance(stored_row, dict):
             stored = {
                 name: _trail_number(stored_row.get(name)) for name in ('available', 'in_positions', 'total_pnl')
             }
             failed = book['failed_order']
+            open_move = failed['move_not_recorded']
             if failed['rows'] and None not in stored.values():
                 # Arithmetic only. The stored balance is not changed.
-                without_failed = {name: round(stored[name] - failed[name], 2) for name in stored}
+                if not open_move['rows']:
+                    without_failed = {name: round(stored[name] - failed[name], 2) for name in stored}
+                else:
+                    # A row leaves open whether it moved the balance, so this
+                    # is the figure on the condition that it did.
+                    if_rows_moved = {
+                        name: round(stored[name] - failed[name] - open_move[name], 2) for name in stored
+                    }
         customers.append({
             'customer_id': owner,
             'stored_balance': stored,
             'available_below_zero': bool(stored and stored['available'] is not None and stored['available'] < 0),
             'moved': {name: _rounded(book[name]) for name in ALGO_ORDER_TRAIL_CLASSES},
             'without_failed_orders': without_failed,
+            'without_failed_orders_if_rows_moved': if_rows_moved,
         })
 
     listed = [item for item in items if not row_class or item['class'] == row_class]
@@ -1129,6 +1267,7 @@ def algo_order_trail(
             'rows': sum(len(item['rows']) for item in items),
             'customers': len(per_customer),
             'broken_seals': broken_seals,
+            'rows_move_not_recorded': sum(totals[name]['move_not_recorded']['rows'] for name in totals),
             'by_class': {name: _rounded(totals[name]) for name in ALGO_ORDER_TRAIL_CLASSES},
         },
         'customers': customers,
