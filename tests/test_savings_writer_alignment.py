@@ -5000,6 +5000,185 @@ def test_a_stored_record_must_hold_a_number_where_the_service_keeps_one():
     assert again.restore_order_records(kept)["withheld"] == {} and again.orders[named.order_id].signal_id == "7"
 
 
+class _WatchedBookLock:
+    """The book lock, and which hold of it this thread is in (0 when it holds none)."""
+
+    def __init__(self, lock):
+        import threading
+
+        self._lock, self._mine, self._holds = lock, threading.local(), 0
+
+    def acquire(self, *args, **kwargs):
+        taken = self._lock.acquire(*args, **kwargs)
+        if taken:
+            depth = getattr(self._mine, "depth", 0)
+            if depth == 0:
+                self._holds += 1
+                self._mine.hold = self._holds
+            self._mine.depth = depth + 1
+        return taken
+
+    def release(self):
+        self._mine.depth -= 1
+        self._lock.release()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *_exc):
+        self.release()
+
+    def hold(self):
+        return self._mine.hold if getattr(self._mine, "depth", 0) else 0
+
+
+def _watch_account_writes(monkeypatch, portal, accounts):
+    """Every change of an account's cash or transaction list, with the hold of the book lock it was made in.
+
+    An account id put in ``failing`` refuses its next cash write.
+    """
+    lock = _WatchedBookLock(portal.portfolio_service.book_lock)
+    monkeypatch.setattr(portal.portfolio_service, "book_lock", lock)
+    writes, failing = [], set()
+
+    class _Transactions(list):
+        owner = None
+
+        def pop(self, *args):
+            writes.append((self.owner, "transaction removed", lock.hold()))
+            return super().pop(*args)
+
+    class _Watched(type(accounts[0])):
+        def __setattr__(self, name, value):
+            if name == "balance":
+                if self.account_id in failing:
+                    failing.discard(self.account_id)
+                    raise RuntimeError("write failed")
+                writes.append((self.account_id, value, lock.hold()))
+            super().__setattr__(name, value)
+
+    for account in accounts:
+        account.__class__ = _Watched
+        watched = _Transactions(account.transactions)
+        watched.owner = account.account_id
+        account.transactions = watched
+    return writes, failing
+
+
+def test_an_invest_route_position_and_the_cash_taken_for_it_are_stored_in_one_step(monkeypatch):
+    """The route takes the cash after the service books the position. A save in between waits for both."""
+    import threading
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    customer_id = "CUST-STEP-1"
+    monkeypatch.setitem(portal.INVESTMENT_ACCOUNTS, customer_id, {"balance": 60.0, "balance_is_unallocated_cash": True})
+    monkeypatch.setitem(portal.HEALTH_WALLETS, customer_id, {"balance": 0.0, "transactions": []})
+    account = portal.portfolio_service.create_savings_account(customer_id, "POL-STEP-1", 0.0)
+    account.balance = 60.0
+    book, seen, original = portal.portfolio_service, {}, portal.portfolio_service.invest
+
+    def _invest_and_a_save(account_id, symbol, amount, **kwargs):
+        result = original(account_id, symbol, amount, **kwargs)
+        # The position is on the account and the route has not taken the cash yet.
+        seen["cash_when_booked"] = account.balance
+        reader = threading.Thread(target=lambda: seen.update(
+            stored=portal._export_trading_records()["savings_accounts"][account.account_id]["record"]))
+        reader.start()
+        reader.join(0.5)
+        seen["save_waited"], seen["reader"] = reader.is_alive(), reader
+        return result
+
+    monkeypatch.setattr(book, "invest", _invest_and_a_save)
+    try:
+        status, body = _post_json("/api/savings/invest", {
+            "account_id": account.account_id, "symbol": "USDC", "amount": 50.0})
+        seen["reader"].join(10)
+        assert status == 200 and body.get("success") is True, body
+        assert seen["cash_when_booked"] == 60.0 and account.balance == 10.0
+        assert seen["save_waited"] is True
+        # What the save read holds the position and the cash after it was taken.
+        assert seen["stored"]["balance"] == 10.0 and [held["symbol"] for held in seen["stored"]["assets"]] == ["USDC"]
+        assert seen["stored"]["transactions"][-1]["balance_after"] == 10.0
+    finally:
+        book.accounts.pop(account.account_id, None)
+
+
+def test_route_changes_of_savings_cash_are_made_in_one_hold_of_the_book_lock(monkeypatch):
+    """Cash taken across a customer's accounts, cash put back, and a deposit taken back: each is one stored step."""
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    customer_id = "CUST-STEP-2"
+    monkeypatch.setitem(portal.INVESTMENT_ACCOUNTS, customer_id, {
+        "balance": 100.0, "deposits": [], "balance_is_unallocated_cash": True})
+    monkeypatch.setitem(portal.HEALTH_WALLETS, customer_id, {"balance": 0.0, "transactions": []})
+    book = portal.portfolio_service
+    first = book.create_savings_account(customer_id, "POL-STEP-2A", 0.0)
+    second = book.create_savings_account(customer_id, "POL-STEP-2B", 0.0)
+    first.balance, second.balance = 60.0, 65.0
+    as_owner = _trade_session(portal, "phins_step_owner", "customer", customer_id)
+    writes, failing = _watch_account_writes(monkeypatch, portal, [first, second])
+    transfer = {"customer_id": customer_id, "amount": 100.0, "destination": "health_wallet",
+                "payment_method": "internal_transfer", "source_account": "investment"}
+
+    def _no_row(**_kwargs):
+        raise RuntimeError("seal failed")
+
+    def one_hold(expected):
+        made, writes[:] = list(writes), []
+        assert [(name, value) for name, value, _hold in made] == expected
+        holds = {hold for _name, _value, hold in made}
+        assert len(holds) == 1 and 0 not in holds, made
+        return holds.pop()
+
+    try:
+        # The cash comes off both accounts in one step.
+        status, body = _post_json("/api/unified-payment/deposit", transfer, as_owner)
+        assert status == 200, body
+        assert (first.balance, second.balance) == (0.0, 25.0)
+        one_hold([(first.account_id, 0.0), (second.account_id, 25.0)])
+
+        # The second account refuses: what the first gave goes back, in a step of its own.
+        first.balance, second.balance = 60.0, 65.0
+        portal.INVESTMENT_ACCOUNTS[customer_id]["balance"] = 100.0
+        portal.HEALTH_WALLETS[customer_id]["balance"] = 0.0
+        del writes[:]
+        failing.add(second.account_id)
+        status, body = _post_json("/api/unified-payment/deposit", transfer, as_owner)
+        assert status == 500 and body == {"error": "write failed"}, body
+        assert (first.balance, second.balance) == (60.0, 65.0)
+        assert portal.INVESTMENT_ACCOUNTS[customer_id]["balance"] == 100.0
+        assert portal.HEALTH_WALLETS[customer_id]["balance"] == 0.0
+        taken, put_back = writes[:1], writes[1:]
+        writes[:] = taken
+        taking = one_hold([(first.account_id, 0.0)])
+        writes[:] = put_back
+        assert one_hold([(first.account_id, 60.0)]) != taking
+
+        # A deposit whose ledger row fails: the cash and its transaction row leave the account together.
+        monkeypatch.setattr(portal, "record_transaction", _no_row)
+        status, body = _post_json("/api/savings/deposit", {
+            "account_id": first.account_id, "amount": 40.0, "customer_id": customer_id}, as_owner)
+        assert status == 400, body
+        assert first.balance == 60.0 and list(first.transactions) == []
+        credited, taken_back = writes[:1], writes[1:]
+        assert [(name, value) for name, value, _hold in credited] == [(first.account_id, 100.0)] and credited[0][2]
+        writes[:] = taken_back
+        one_hold([(first.account_id, 60.0), (first.account_id, "transaction removed")])
+
+        # Cash moved to algo trading comes off both accounts in one step as well.
+        second.balance = 65.0
+        del writes[:]
+        moved = portal.unified_balance_service.transfer_to_algo_trading(customer_id, 100.0, "investment_account")
+        assert moved["success"] is True, moved
+        one_hold([(first.account_id, 0.0), (second.account_id, 25.0)])
+    finally:
+        portal.unified_balance_service.algo_trading_balances.pop(customer_id, None)
+        book.accounts.pop(first.account_id, None)
+        book.accounts.pop(second.account_id, None)
+
+
 def test_a_stored_order_that_fails_its_check_is_not_applied_and_its_id_is_not_given_out_again(monkeypatch):
     import copy
     from datetime import datetime

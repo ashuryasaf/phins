@@ -1608,7 +1608,15 @@ Environment variables commonly used:
   does not make an idle process save; it is stored with the record the
   next time anything else changes. Mark a new
   writer `@writes_book`, and take `book_lock` around a change of more
-  than one field. Trading bots and the
+  than one field. A route that changes an account itself holds
+  `_trading_book_lock()` for the whole change (cash taken across a
+  customer's accounts and its return, a deposit taken back with its
+  transaction row, a position booked with the cash the route takes for
+  it), so a snapshot does not store half of it. Do not save while
+  holding it: the save takes the persistence lock first and the book
+  lock second. A change that spans this book and another store (the
+  investment row, the health wallet, the algo balance) is still more
+  than one stored step. Trading bots and the
   profit engine's history are still memory only. The sections are this
   process's books: two server instances do not share them. Tests in
   `tests/test_savings_writer_alignment.py`.
