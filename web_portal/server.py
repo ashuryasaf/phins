@@ -56933,35 +56933,40 @@ For claims or questions, please contact:
                         }
                         result['wallet_reset'] = True
                     
-                    # 7. Reset algo trading balances
-                    if unified_balance_enabled and customer_id in unified_balance_service.algo_trading_balances:
-                        old_balance = unified_balance_service.algo_trading_balances[customer_id].get('available', 0)
-                        old_positions = unified_balance_service.algo_trading_balances[customer_id].get('in_positions', 0)
-                        if old_balance > 0 or old_positions > 0:
-                            record_transaction(
-                                customer_id=customer_id,
-                                tx_type='algo_reset',
-                                amount=-(old_balance + old_positions),
-                                description=f'Algo trading account reset to $0',
-                                metadata={
-                                    'old_available': old_balance,
-                                    'old_positions': old_positions,
-                                    'reason': 'customer_account_reset'
-                                }
-                            )
-                        unified_balance_service.algo_trading_balances[customer_id] = {
-                            'available': 0,
-                            'in_positions': 0,
-                            'total_pnl': 0
-                        }
-                        result['algo_reset'] = True
-                    
-                    if portfolio_tracker_enabled and customer_id in portfolio_tracker_service.algo_balances:
-                        portfolio_tracker_service.algo_balances[customer_id] = {
-                            'available': 0,
-                            'in_positions': 0,
-                            'total_pnl': 0
-                        }
+                    # 7. Reset algo trading balances. The customer's algo lock
+                    # is the one a trade holds from its ledger row to its
+                    # balance move, so the reset reads and replaces the
+                    # balance before that trade or after it, not in between.
+                    from services.savings_pipeline_service import algo_credit_lock
+                    with algo_credit_lock(customer_id):
+                        if unified_balance_enabled and customer_id in unified_balance_service.algo_trading_balances:
+                            old_balance = unified_balance_service.algo_trading_balances[customer_id].get('available', 0)
+                            old_positions = unified_balance_service.algo_trading_balances[customer_id].get('in_positions', 0)
+                            if old_balance > 0 or old_positions > 0:
+                                record_transaction(
+                                    customer_id=customer_id,
+                                    tx_type='algo_reset',
+                                    amount=-(old_balance + old_positions),
+                                    description=f'Algo trading account reset to $0',
+                                    metadata={
+                                        'old_available': old_balance,
+                                        'old_positions': old_positions,
+                                        'reason': 'customer_account_reset'
+                                    }
+                                )
+                            unified_balance_service.algo_trading_balances[customer_id] = {
+                                'available': 0,
+                                'in_positions': 0,
+                                'total_pnl': 0
+                            }
+                            result['algo_reset'] = True
+
+                        if portfolio_tracker_enabled and customer_id in portfolio_tracker_service.algo_balances:
+                            portfolio_tracker_service.algo_balances[customer_id] = {
+                                'available': 0,
+                                'in_positions': 0,
+                                'total_pnl': 0
+                            }
                     
                     # 7.5 Reset savings pipeline account if exists
                     if savings_pipeline_enabled and savings_pipeline_service:
@@ -67098,7 +67103,8 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps({'error': str(e), 'type': type(e).__name__}).encode('utf-8'))
             return
         
-        # Record algo trade on ledgers (called internally or by admin)
+        # Write the balance row for an executed order that does not have one
+        # yet. The owner names the order; the figures are the order list's.
         if path == '/api/balance/record-algo-trade':
             if not unified_balance_enabled:
                 self._set_json_headers(503)
@@ -67106,19 +67112,55 @@ For claims or questions, please contact:
                 return
             
             try:
+                from services.unified_balance_service import (
+                    AlgoOrderAlreadyRecorded, AlgoOrderListUnavailable, AlgoOrderNotListed,
+                )
                 data = json.loads(body)
+                if not isinstance(data, dict):
+                    data = {}
                 customer_id = data.get('customer_id')
-                order_data = data.get('order_data', {})
+                # ``order_data`` is read for the order id only. A symbol, side,
+                # quantity, price, status or P&L in the body is not read.
+                order_data = data.get('order_data')
+                order_id = data.get('order_id') or (
+                    order_data.get('order_id') if isinstance(order_data, dict) else None
+                )
                 
-                if not customer_id:
+                if not customer_id or not isinstance(customer_id, str):
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
                     return
-                
-                result = unified_balance_service.record_algo_trade(customer_id, order_data)
+
+                # SECURITY: only the owner records a trade on their algo balance.
+                # Checked before the order is looked at, so a caller who is not
+                # the owner learns nothing about the order.
+                if not self._enforce_customer_write(customer_id, 'algo balance', allow_staff=False):
+                    return
+
+                if not order_id or not isinstance(order_id, str):
+                    self._set_json_headers(400)
+                    self.wfile.write(json.dumps({'error': 'order_id required'}).encode('utf-8'))
+                    return
+
+                try:
+                    result = unified_balance_service.record_listed_algo_order(
+                        customer_id, order_id, account_owner=self._savings_account_owner,
+                    )
+                except AlgoOrderListUnavailable as unavailable:
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps({'error': str(unavailable)}).encode('utf-8'))
+                    return
+                except AlgoOrderNotListed as not_listed:
+                    self._set_json_headers(404)
+                    self.wfile.write(json.dumps({'error': str(not_listed)}).encode('utf-8'))
+                    return
+                except AlgoOrderAlreadyRecorded as recorded:
+                    self._set_json_headers(409)
+                    self.wfile.write(json.dumps({'error': str(recorded)}).encode('utf-8'))
+                    return
                 
                 self._set_json_headers()
-                self.wfile.write(json.dumps(result).encode('utf-8'))
+                self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
             except Exception as e:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
