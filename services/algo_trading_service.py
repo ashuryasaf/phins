@@ -21,11 +21,22 @@ import random
 import hashlib
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Tuple
+import dataclasses
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from collections import deque
 import json
 import threading
+
+from services.hydrated_store import from_jsonable
+from services.investment_portfolio_service import (
+    DOES_NOT_RESTORE,
+    keeps_record,
+    book_record,
+    restore_book_records,
+    seal_book_record,
+    writes_book,
+)
 
 # Import advanced market data service
 try:
@@ -197,6 +208,29 @@ class TradeOrder:
             self.created_at = datetime.now().isoformat()
 
 
+ALGO_ORDER_FORMAT = "phins-algo-order/1"
+
+
+_ORDER_FIELDS = tuple(order_field.name for order_field in dataclasses.fields(TradeOrder))
+_PLAIN_VALUES = (str, int, float, bool, type(None), Enum)
+
+
+def _order_values(order: TradeOrder) -> Optional[Tuple]:
+    """The order's values with their types, or ``None`` when one could change in place."""
+    values = tuple(getattr(order, name) for name in _ORDER_FIELDS)
+    if not all(isinstance(value, _PLAIN_VALUES) for value in values):
+        return None
+    return tuple((type(value), value) for value in values)
+
+
+def restore_trade_order(record: Dict[str, Any]) -> TradeOrder:
+    """The order a stored record holds. Raises when it would not be the same order."""
+    order = from_jsonable(TradeOrder, record)
+    if not isinstance(order, TradeOrder) or not keeps_record(record, book_record(order)):
+        raise ValueError(DOES_NOT_RESTORE)
+    return order
+
+
 @dataclass
 class TradingBot:
     """Automated trading bot configuration"""
@@ -361,9 +395,6 @@ class TradingBot:
             self.profit_factor = 99.99  # Cap at high value
 
 
-_ORDER_ID_LOCK = threading.Lock()
-
-
 class AlgoTradingService:
     """
     Core algorithmic trading service with strategies, signals, and execution.
@@ -373,6 +404,7 @@ class AlgoTradingService:
         self.portfolio_service = portfolio_service
         self.bots: Dict[str, TradingBot] = {}
         self.orders: Dict[str, TradeOrder] = {}
+        self._open_order_book()
         self.signals: Dict[str, List[TradingSignal]] = {}  # symbol -> signals
         self.price_history: Dict[str, deque] = {}  # symbol -> price history
         self.indicators_cache: Dict[str, TechnicalIndicators] = {}
@@ -1479,15 +1511,68 @@ class AlgoTradingService:
         
         return results
     
+    def _open_order_book(self) -> None:
+        # Stored orders that were not applied: id -> {"stored", "reason"}.
+        self.withheld_orders: Dict[str, Dict[str, Any]] = {}
+        self._own_book_lock = threading.RLock()
+        # The seal made for an order at its last export, with the values it
+        # was made from. An order whose values are the same is not sealed again.
+        self._sealed_orders: Dict[str, Tuple[Tuple, Dict[str, Any]]] = {}
+
+    @property
+    def book_lock(self):
+        """The savings book's lock, so an order and the position it moved are stored together.
+
+        Every writer and every export takes this lock first, so a service that
+        was built without ``__init__`` gets its order book here.
+        """
+        if "_own_book_lock" not in self.__dict__:
+            self._open_order_book()
+        shared = getattr(getattr(self, "portfolio_service", None), "book_lock", None)
+        return shared if isinstance(shared, type(self._own_book_lock)) else self._own_book_lock
+
+    def export_order_records(self) -> Dict[str, Any]:
+        """Every order as a sealed record. A withheld one is written as it was read."""
+        with self.book_lock:
+            sealed: Dict[str, Any] = {}
+            for order_id, order in list(self.orders.items()):
+                if not isinstance(order, TradeOrder):
+                    continue
+                values = _order_values(order)
+                kept = self._sealed_orders.get(order_id) if values is not None else None
+                if kept is not None and kept[0] == values:
+                    entry = kept[1]
+                else:
+                    entry = seal_book_record(ALGO_ORDER_FORMAT, book_record(order))
+                    if values is not None:
+                        self._sealed_orders[order_id] = (values, entry)
+                # A copy, so nothing done to a snapshot reaches the kept seal.
+                sealed[str(order_id)] = {**entry, "record": dict(entry["record"])}
+            if len(self._sealed_orders) > len(self.orders):
+                for order_id in set(self._sealed_orders) - set(self.orders):
+                    del self._sealed_orders[order_id]
+            for slot, entry in self.withheld_orders.items():
+                sealed[slot] = entry["stored"]
+            return sealed
+
+    def restore_order_records(self, stored_section: Any) -> Dict[str, Any]:
+        """Apply the stored orders. See ``restore_book_records``."""
+        with self.book_lock:
+            return restore_book_records(
+                stored_section, ALGO_ORDER_FORMAT, "order_id", restore_trade_order,
+                self.orders, self.withheld_orders,
+            )
+
     def _new_order_id(self) -> str:
-        """An id no listed order has, so a new order never takes the place of one."""
+        """An id no listed or withheld order has, so a new order never takes the place of one."""
         base = f"ORD-{datetime.now().strftime('%Y%m%d%H%M%S')}-{random.randint(1000,9999)}"
         order_id, attempt = base, 1
-        while order_id in self.orders:
+        while order_id in self.orders or order_id in self.withheld_orders:
             attempt += 1
             order_id = f"{base}-{attempt}"
         return order_id
 
+    @writes_book
     def create_order(self, account_id: str, symbol: str, side: str, amount: float,
                      order_type: OrderType = OrderType.MARKET, **kwargs) -> TradeOrder:
         """Create a new trade order"""
@@ -1524,23 +1609,23 @@ class AlgoTradingService:
             else:
                 take_profit = price * (1 - kwargs['take_profit_pct'] / 100)
         
-        # The id is chosen and the order is listed in one step, so two orders
-        # made in the same second cannot end up under one id.
-        with _ORDER_ID_LOCK:
-            order = TradeOrder(
-                order_id=self._new_order_id(),
-                account_id=account_id,
-                symbol=symbol,
-                order_type=order_type,
-                side=side,
-                quantity=quantity,
-                price=price,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-                strategy=kwargs.get('strategy'),
-                signal_id=kwargs.get('signal_id')
-            )
-            self.orders[order.order_id] = order
+        # This writer holds the book lock, so the id is chosen and the order
+        # is listed in one step.
+        order = TradeOrder(
+            order_id=self._new_order_id(),
+            account_id=account_id,
+            symbol=symbol,
+            order_type=order_type,
+            side=side,
+            quantity=quantity,
+            price=price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            strategy=kwargs.get('strategy'),
+            signal_id=kwargs.get('signal_id')
+        )
+        
+        self.orders[order.order_id] = order
         
         # Auto-execute market orders
         if order_type == OrderType.MARKET:
@@ -1548,6 +1633,7 @@ class AlgoTradingService:
         
         return order
     
+    @writes_book
     def execute_order(self, order_id: str, quote: Optional[Dict] = None) -> Dict:
         """Execute a trade order. ``quote`` prices a customer's manual trade; see ``create_order``."""
         order = self.orders.get(order_id)

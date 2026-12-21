@@ -20,15 +20,18 @@ This integrates with PHINS disability insurance to provide:
 - Investment allocation adjustments
 """
 
+import functools
 import math
 import random
 import hashlib
+import threading
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Callable, Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 import json
 
+from services.hydrated_store import from_jsonable, to_jsonable
 from services.market_data_service import no_live_price, quote_stamp
 
 # Asset class definitions
@@ -133,6 +136,163 @@ class InvestmentRecommendation:
             self.created_at = datetime.now().isoformat()
 
 
+# --------------------------------------------------------------------------
+# Sealed book records
+#
+# A savings account and an algo order are kept with the ledger snapshot as
+# one sealed record each: the plain JSON of the dataclass and the SHA-256 of
+# that JSON. A stored record that cannot be applied is kept as it was read.
+# --------------------------------------------------------------------------
+
+SAVINGS_ACCOUNT_FORMAT = "phins-savings-account/1"
+
+NOT_A_SEALED_RECORD = "not_a_sealed_record"
+UNKNOWN_FORMAT = "unknown_format"
+CHECKSUM_MISMATCH = "checksum_mismatch"
+STORED_UNDER_ANOTHER_ID = "stored_under_another_id"
+DOES_NOT_RESTORE = "does_not_restore_to_the_stored_record"
+# The slot of a stored section that is not a mapping of records.
+WHOLE_SECTION = "*"
+
+
+def book_record(value: Any) -> Any:
+    """``value`` as the plain JSON that is written. What is sealed is what is stored."""
+    return json.loads(json.dumps(to_jsonable(value), default=str))
+
+
+def seal_book_record(record_format: str, record: Dict[str, Any]) -> Dict[str, Any]:
+    body = {"format": record_format, "record": record}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return {**body, "sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()}
+
+
+def open_book_record(stored: Any, record_format: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """The record inside a sealed entry, or ``None`` and why it is not applied."""
+    if not isinstance(stored, dict) or set(stored) != {"format", "record", "sha256"}:
+        return None, NOT_A_SEALED_RECORD
+    record = stored["record"]
+    if not isinstance(record, dict):
+        return None, NOT_A_SEALED_RECORD
+    if stored["format"] != record_format:
+        return None, UNKNOWN_FORMAT
+    if stored["sha256"] != seal_book_record(record_format, record)["sha256"]:
+        return None, CHECKSUM_MISMATCH
+    return record, ""
+
+
+def keeps_record(stored: Any, restored: Any) -> bool:
+    """Whether ``restored`` holds every value ``stored`` does. A field added since may be extra."""
+    if isinstance(stored, dict):
+        return isinstance(restored, dict) and all(
+            key in restored and keeps_record(value, restored[key]) for key, value in stored.items()
+        )
+    if isinstance(stored, list):
+        return (
+            isinstance(restored, list)
+            and len(stored) == len(restored)
+            and all(keeps_record(a, b) for a, b in zip(stored, restored))
+        )
+    if type(stored) is not type(restored):
+        return False
+    if isinstance(stored, float) and stored != stored:
+        return restored != restored
+    return stored == restored
+
+
+def restore_book_records(
+    stored_section: Any,
+    record_format: str,
+    id_field: str,
+    decode: Callable[[Dict[str, Any]], Any],
+    live: Dict[str, Any],
+    withheld: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Apply a stored section to ``live``.
+
+    A record already in ``live`` is left as it is. A record whose seal does
+    not match, whose format is not this one, that sits under another id, or
+    that does not decode to the same values is not applied: it goes to
+    ``withheld`` as it was read, with the reason, and is written back
+    unchanged on the next save.
+    """
+    report: Dict[str, Any] = {"restored": 0, "kept_live": 0, "withheld": {}}
+    if stored_section is None:
+        return report
+    entries = stored_section if isinstance(stored_section, dict) else {WHOLE_SECTION: stored_section}
+    for key, stored in entries.items():
+        slot = str(key)
+        if slot in live:
+            report["kept_live"] += 1
+            continue
+        record, reason = open_book_record(stored, record_format)
+        restored = None
+        if record is not None and str(record.get(id_field) or "") != slot:
+            reason = STORED_UNDER_ANOTHER_ID
+        elif record is not None:
+            try:
+                restored = decode(record)
+            except Exception as exc:
+                reason = f"{DOES_NOT_RESTORE}:{type(exc).__name__}"
+        if restored is None:
+            withheld[slot] = {"stored": stored, "reason": reason}
+            report["withheld"][slot] = reason
+            continue
+        live[slot] = restored
+        withheld.pop(slot, None)
+        report["restored"] += 1
+    return report
+
+
+def savings_account_record(account: "SavingsAccount") -> Dict[str, Any]:
+    return book_record(account)
+
+
+def restore_savings_account(record: Dict[str, Any]) -> "SavingsAccount":
+    """The account a stored record holds. Raises when it would not be the same account."""
+    account = from_jsonable(SavingsAccount, record)
+    if not isinstance(account, SavingsAccount):
+        raise ValueError(DOES_NOT_RESTORE)
+    # ``__post_init__`` stamps the time of construction.
+    if "updated_at" in record:
+        account.updated_at = record["updated_at"]
+    if not keeps_record(record, savings_account_record(account)):
+        raise ValueError(DOES_NOT_RESTORE)
+    return account
+
+
+def savings_account_mark(stored: Any) -> str:
+    """What a stored account entry holds, apart from the price mark on each held asset.
+
+    Reading a portfolio refreshes ``current_price`` from the price book. That
+    alone is not a change to the customer's account, so the periodic save
+    does not write for it. Anything else in the entry counts.
+    """
+    record = stored.get("record") if isinstance(stored, dict) else None
+    assets = record.get("assets") if isinstance(record, dict) else None
+    if not isinstance(assets, list) or not all(isinstance(asset, dict) for asset in assets):
+        return json.dumps(stored, sort_keys=True, default=str)
+    unmarked = [{key: value for key, value in asset.items() if key != "current_price"} for asset in assets]
+    return json.dumps(
+        {**stored, "sha256": None, "record": {**record, "assets": unmarked}}, sort_keys=True, default=str,
+    )
+
+
+class SavingsAccountWithheld(Exception):
+    """A stored account with this id failed its check and was not applied."""
+
+
+def writes_book(method):
+    """Run a writer under the book lock.
+
+    The snapshot is read under the same lock, so it never holds half of a write.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.book_lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class InvestmentPortfolioService:
     """
     Core service for managing investment portfolios linked to insurance policies.
@@ -191,8 +351,34 @@ class InvestmentPortfolioService:
     
     def __init__(self):
         self.accounts: Dict[str, SavingsAccount] = {}
+        # Stored accounts that were not applied: id -> {"stored", "reason"}.
+        self.withheld_accounts: Dict[str, Dict[str, Any]] = {}
+        # Held by every writer of an account and by the snapshot. The algo
+        # order list shares it, so an order and its position are read together.
+        self.book_lock = threading.RLock()
         self.recommendations: Dict[str, List[InvestmentRecommendation]] = {}
         self._init_market_data()
+
+    def export_account_records(self) -> Dict[str, Any]:
+        """Every savings account as a sealed record. A withheld one is written as it was read."""
+        with self.book_lock:
+            sealed: Dict[str, Any] = {}
+            for account_id, account in list(self.accounts.items()):
+                if isinstance(account, SavingsAccount):
+                    sealed[str(account_id)] = seal_book_record(
+                        SAVINGS_ACCOUNT_FORMAT, savings_account_record(account),
+                    )
+            for slot, entry in self.withheld_accounts.items():
+                sealed[slot] = entry["stored"]
+            return sealed
+
+    def restore_account_records(self, stored_section: Any) -> Dict[str, Any]:
+        """Apply the stored accounts. See ``restore_book_records``."""
+        with self.book_lock:
+            return restore_book_records(
+                stored_section, SAVINGS_ACCOUNT_FORMAT, "account_id", restore_savings_account,
+                self.accounts, self.withheld_accounts,
+            )
     
     def _init_market_data(self):
         """Initialize market data with realistic values"""
@@ -246,6 +432,7 @@ class InvestmentPortfolioService:
                 if old_price > 0:
                     self.MARKET_DATA[symbol]["change_24h"] = ((price - old_price) / old_price) * 100
     
+    @writes_book
     def create_savings_account(self, customer_id: str, policy_id: str,
                                monthly_contribution: float, savings_rate_pct: float = 25.0,
                                risk_profile: RiskProfile = RiskProfile.MODERATE) -> SavingsAccount:
@@ -254,6 +441,9 @@ class InvestmentPortfolioService:
         cust_part = customer_id.replace('-', '').replace('_', '')[:8].upper()
         pol_part = policy_id.replace('-', '').replace('_', '')[-4:].upper()
         account_id = f"SAV-{cust_part}-{pol_part}"
+        # A new account here would take the place of the stored one.
+        if account_id in self.withheld_accounts:
+            raise SavingsAccountWithheld(account_id)
         
         account = SavingsAccount(
             account_id=account_id,
@@ -276,6 +466,7 @@ class InvestmentPortfolioService:
         """Get all savings accounts for a customer"""
         return [acc for acc in self.accounts.values() if acc.customer_id == customer_id]
     
+    @writes_book
     def deposit(self, account_id: str, amount: float, source: str = "premium_allocation") -> Dict:
         """Deposit funds into savings account"""
         account = self.accounts.get(account_id)
@@ -296,6 +487,7 @@ class InvestmentPortfolioService:
         
         return {"success": True, "transaction": transaction, "new_balance": account.balance}
     
+    @writes_book
     def withdraw(self, account_id: str, amount: float, reason: str = "withdrawal") -> Dict:
         """Withdraw funds from savings account"""
         account = self.accounts.get(account_id)
@@ -333,6 +525,7 @@ class InvestmentPortfolioService:
             self.MARKET_DATA[symbol]["price"] = price
         return price
 
+    @writes_book
     def invest(self, account_id: str, symbol: str, amount: float, *, spend_cash: bool = True,
                quote: Optional[Dict] = None) -> Dict:
         """Invest funds into a specific asset.
@@ -413,6 +606,7 @@ class InvestmentPortfolioService:
             **stamp,
         }
     
+    @writes_book
     def sell_asset(self, account_id: str, symbol: str, quantity: float, *,
                    quote: Optional[Dict] = None) -> Dict:
         """Sell asset from portfolio.
