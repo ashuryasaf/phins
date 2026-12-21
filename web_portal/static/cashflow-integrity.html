@@ -65,6 +65,21 @@
         #period-close-verdict.ok { color: #9fe7b8; }
         #period-close-verdict.warn { color: #e8d7a8; }
         #period-close-verdict.bad { color: #ffd9d2; }
+        #algo-order-trail { margin: 18px 0; padding: 16px 18px; border: 1px solid rgba(196,163,90,.45); border-radius: 14px; background: #102443; }
+        #algo-order-trail h2 { margin: 0 0 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+        #algo-trail-verdict.ok { color: #9fe7b8; }
+        #algo-trail-verdict.warn { color: #e8d7a8; }
+        #algo-trail-verdict.bad { color: #ffd9d2; }
+        #algo-trail-tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 12px 0; }
+        #algo-trail-tools label { color: #b7c3d6; font-size: 13px; }
+        #algo-trail-tools select { padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(196,163,90,.5); background: #0e1c33; color: #f4efe4; }
+        #algo-trail-tools button.quiet { background: transparent; color: #e8d7a8; border: 1px solid rgba(196,163,90,.5); }
+        #algo-order-trail td.amt, #algo-order-trail th.amt { text-align: right; font-variant-numeric: tabular-nums; }
+        #algo-order-trail td.wrap { white-space: normal; min-width: 150px; font-size: 13px; }
+        #algo-order-trail td.who { min-width: 170px; font-size: 12px; color: #b7c3d6; }
+        #algo-order-trail th { white-space: normal; }
+        #algo-order-trail td.who strong { font-size: 13px; }
+        #algo-order-trail td code { font-size: 12px; color: #d5dcea; }
     </style>
 </head>
 <body>
@@ -161,6 +176,27 @@
             <h3>Customers</h3>
             <div id="unified-customers"></div>
         </section>
+        <section id="algo-order-trail">
+            <h2>Algo order trail <span id="algo-trail-verdict"></span></h2>
+            <p class="note">Each algo order with the ledger rows it left and what those rows moved on the algo balance. An order that was not executed should have left nothing. This is a read of the books: no row, seal, or balance is changed here.</p>
+            <p class="note" id="algo-trail-basis"></p>
+            <p class="note" id="algo-trail-body">Reading the algo order trail…</p>
+            <div class="roster-wrap" id="algo-trail-customers"></div>
+            <div id="algo-trail-tools">
+                <label for="algo-trail-class">Show</label>
+                <select id="algo-trail-class">
+                    <option value="">All orders</option>
+                    <option value="failed_order">Not executed</option>
+                    <option value="unconfirmed">Unconfirmed</option>
+                    <option value="filled">Filled</option>
+                </select>
+                <button id="algo-trail-prev" type="button" class="quiet" disabled>Previous</button>
+                <button id="algo-trail-next" type="button" class="quiet" disabled>Next</button>
+                <button id="algo-trail-refresh" type="button" class="quiet">Refresh</button>
+                <span class="note" id="algo-trail-stamp"></span>
+            </div>
+            <div class="roster-wrap" id="algo-trail-orders"></div>
+        </section>
         <h2>Customers to monitor</h2>
         <p class="note">Asaf Assurance, Efrat PHINS, Asi PHINS, and Shosh PHINS are the standing list. Anyone else with a ledger, bill, claim, wallet, or NFT seal is added from the books.</p>
         <div class="roster-wrap">
@@ -195,6 +231,7 @@
     <script src="/remittance-badge.js"></script>
     <script src="/trust-badge.js"></script>
     <script src="/cashflow-unified-report.js"></script>
+    <script src="/algo-order-trail.js"></script>
     <script>
         const money = (value) => '$' + Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         const token = localStorage.getItem('phins_token') || '';

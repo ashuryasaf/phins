@@ -3420,8 +3420,9 @@ def _trade_body(path, payload, customer_id, account_id=None):
 def _trade_session(portal, token, role, customer_id=None):
     from datetime import datetime, timedelta
 
-    portal.SESSIONS[token] = {"username": token, "role": role,
-                              "expires": (datetime.now() + timedelta(hours=2)).isoformat()}
+    # Stamped like a login, so a crisis drop an earlier test left in effect does not close it.
+    portal.SESSIONS[token] = portal._stamp_session_payload({
+        "username": token, "role": role, "expires": (datetime.now() + timedelta(hours=2)).isoformat()})
     if customer_id:
         portal.SESSIONS[token]["customer_id"] = customer_id
     return {"Authorization": f"Bearer {token}"}
@@ -3712,3 +3713,374 @@ def test_a_bot_order_that_was_not_executed_is_not_recorded(monkeypatch):
         assert len(rows()) == len(recorded) + 1
     finally:
         service.algo_trading_balances.pop(owner, None)
+
+
+def _trail_row(transactions, nft, tx_id, owner, tx_type, amount, metadata, timestamp):
+    """A ledger row and its seal, as ``record_transaction`` leaves them."""
+    token = mint_token(nft, owner_id=owner, transaction_type=tx_type, transaction_id=tx_id,
+                       amount=amount, description=tx_type, metadata=metadata)
+    transactions[tx_id] = {"id": tx_id, "customer_id": owner, "type": tx_type, "amount": amount,
+                           "metadata": dict(metadata), "timestamp": timestamp, "status": "completed",
+                           "nft_token_id": token["token_id"]}
+
+
+def _trail_order(transactions, nft, owner, order_id, side, value, stamp, *, manual=True, trade=True, pnl=0.0):
+    quantity, price = value / 100.0, 100.0
+    if manual:
+        _trail_row(transactions, nft, f"TX-M-{order_id}", owner, "algo_manual_trade", 0.0,
+                   {"order_id": order_id, "symbol": "BTC", "side": side, "is_winner": False}, stamp + ".100")
+    if trade:
+        _trail_row(transactions, nft, f"TX-T-{order_id}", owner, f"algo_trade_{side}", value,
+                   {"order_id": order_id, "symbol": "BTC", "side": side, "quantity": quantity, "price": price,
+                    "total_value": value, "pnl": pnl}, stamp + ".200")
+    return {"order_id": order_id, "account_id": "SAV-1", "symbol": "BTC", "side": side,
+            "quantity": quantity, "price": price, "created_at": stamp}
+
+
+def test_the_algo_order_trail_classes_an_order_only_from_the_order_list_on_hand():
+    import copy
+    from services.algo_trading_service import OrderStatus
+    from services.unified_balance_service import algo_order_trail
+
+    owner, other = "CUST-TRAIL-1", "CUST-TRAIL-2"
+    transactions, nft, orders = {}, {}, {}
+    day = "2026-12-15T10:00:0"
+
+    def held(order, status, reason=""):
+        orders[order["order_id"]] = dict(order, status=status, failure_reason=reason)
+
+    # On the list as not executed: the rows should not be there.
+    held(_trail_order(transactions, nft, owner, "ORD-FAIL-BUY", "buy", 1000.0, day + "1"),
+         OrderStatus.FAILED, "Insufficient funds")
+    held(_trail_order(transactions, nft, owner, "ORD-FAIL-SELL", "sell", 30.0, day + "2", pnl=5.0),
+         "failed", "Asset BTC not in portfolio")
+    # Not executed, and only the manual row was written for it.
+    held(_trail_order(transactions, nft, owner, "ORD-FAIL-MANUAL", "buy", 70.0, day + "3", trade=False),
+         OrderStatus.FAILED, "Account not found")
+    # On the list as executed.
+    held(_trail_order(transactions, nft, owner, "ORD-DONE", "buy", 40.0, day + "4"), OrderStatus.EXECUTED)
+    # Not on the list: placed before the last restart.
+    _trail_order(transactions, nft, owner, "ORD-GONE", "buy", 25.0, day + "5")
+    # The id is on the list for another order.
+    reused = _trail_order(transactions, nft, owner, "ORD-REUSED", "buy", 15.0, day + "6", manual=False)
+    held(dict(reused, symbol="ETH"), OrderStatus.FAILED, "Insufficient funds")
+    # A row with no order id, another customer's order, and a row that is not an order row.
+    _trail_row(transactions, nft, "TX-T-BARE", owner, "algo_trade_buy", 5.0,
+               {"symbol": "BTC", "side": "buy", "quantity": 0.05, "price": 100.0, "total_value": 5.0},
+               day + "7.000")
+    held(_trail_order(transactions, nft, other, "ORD-OTHER", "buy", 9.0, day + "8"), OrderStatus.FAILED, "x")
+    _trail_row(transactions, nft, "TX-DEPOSIT", owner, "algo_trading_deposit", 300.0, {}, day + "9.000")
+    # A seal that no longer matches its row is reported, not repaired.
+    nft[transactions["TX-T-ORD-GONE"]["nft_token_id"]]["amount"] = 26.0
+
+    balances = {owner: {"available": -500.0, "in_positions": 1100.0, "total_pnl": 5.0, "transfers": []}}
+    books = (transactions, nft, balances, orders)
+    before = copy.deepcopy(books)
+
+    trail = algo_order_trail(*books, customer_id=owner)
+    assert copy.deepcopy(books) == before and trail["read_only"] is True
+    by_order = {item["order_id"] or item["rows"][0]["tx_id"]: item for item in trail["items"]}
+    assert {key: item["class"] for key, item in by_order.items()} == {
+        "ORD-FAIL-BUY": "failed_order", "ORD-FAIL-SELL": "failed_order", "ORD-FAIL-MANUAL": "failed_order",
+        "ORD-DONE": "filled", "ORD-GONE": "unconfirmed", "ORD-REUSED": "unconfirmed", "TX-T-BARE": "unconfirmed"}
+    assert [item["order_id"] for item in trail["items"]][-1] == "ORD-FAIL-BUY"  # newest first
+
+    failed = by_order["ORD-FAIL-BUY"]
+    assert failed["evidence"] == {"order_on_hand": True, "reason": "order_on_hand", "order_status": "failed",
+                                  "failure_reason": "Insufficient funds", "account_id": "SAV-1"}
+    assert [(row["tx_id"], row["type"], row["seal"]["valid"]) for row in failed["rows"]] == [
+        ("TX-M-ORD-FAIL-BUY", "algo_manual_trade", True), ("TX-T-ORD-FAIL-BUY", "algo_trade_buy", True)]
+    assert failed["balance_move"] == {"available": -1000.0, "in_positions": 1000.0, "total_pnl": 0.0}
+    assert by_order["ORD-FAIL-SELL"]["balance_move"] == {"available": 35.0, "in_positions": -30.0, "total_pnl": 5.0}
+    assert by_order["ORD-FAIL-MANUAL"]["flags"] == ["no_trade_row"]
+    assert by_order["ORD-FAIL-MANUAL"]["balance_move"] == {"available": 0.0, "in_positions": 0.0, "total_pnl": 0.0}
+    assert by_order["ORD-DONE"]["evidence"]["order_status"] == "executed"
+    assert by_order["ORD-GONE"]["evidence"] == {"order_on_hand": False, "reason": "order_not_on_hand"}
+    assert by_order["ORD-GONE"]["flags"] == ["broken_seal"]
+    assert [row["seal"]["reason"] for row in by_order["ORD-GONE"]["rows"]] == ["ok", "hash_mismatch"]
+    assert by_order["ORD-REUSED"]["evidence"] == {"order_on_hand": False, "reason": "order_on_hand_differs"}
+    assert by_order["TX-T-BARE"]["evidence"]["reason"] == "no_order_id"
+
+    summary = trail["summary"]
+    assert (summary["orders"], summary["rows"], summary["customers"], summary["broken_seals"]) == (7, 11, 1, 1)
+    assert summary["by_class"]["failed_order"] == {
+        "orders": 3, "rows": 5, "value": 1030.0, "available": -965.0, "in_positions": 970.0, "total_pnl": 5.0}
+    assert summary["by_class"]["filled"]["value"] == 40.0
+    assert summary["by_class"]["unconfirmed"] == {
+        "orders": 3, "rows": 4, "value": 45.0, "available": -45.0, "in_positions": 45.0, "total_pnl": 0.0}
+    (customer,) = trail["customers"]
+    assert customer["stored_balance"] == {"available": -500.0, "in_positions": 1100.0, "total_pnl": 5.0}
+    assert customer["available_below_zero"] is True
+    # The stored balance less what the orders that were not executed moved. A figure only.
+    assert customer["without_failed_orders"] == {"available": 465.0, "in_positions": 130.0, "total_pnl": 0.0}
+    assert balances[owner]["available"] == -500.0
+    assert trail["evidence"]["orders_on_hand"] == 6 and trail["evidence"]["order_list_available"] is True
+    assert trail["evidence"]["orders_on_hand_by_status"] == {"executed": 1, "failed": 5}
+
+    # Every customer, one class, one page.
+    everyone = algo_order_trail(*books, row_class="failed_order", page=2, page_size=3)
+    assert (everyone["total"], everyone["page"], everyone["page_size"]) == (4, 2, 3)
+    assert [item["order_id"] for item in everyone["items"]] == ["ORD-FAIL-BUY"]
+    assert [row["customer_id"] for row in everyone["customers"]] == [owner, other]
+    # A customer with no stored algo balance has no figure made up for them.
+    assert everyone["customers"][1]["stored_balance"] is None
+    assert everyone["customers"][1]["without_failed_orders"] is None
+
+    # With no order list at all, nothing is confirmed either way.
+    blind = algo_order_trail(transactions, nft, balances, None, customer_id=owner)
+    assert {item["class"] for item in blind["items"]} == {"unconfirmed"}
+    assert blind["evidence"]["order_list_available"] is False
+    assert blind["customers"][0]["without_failed_orders"] is None
+    with pytest.raises(ValueError, match="class must be one of"):
+        algo_order_trail(*books, row_class="paid")
+    assert copy.deepcopy(books) == before
+
+
+def _get_json(path, headers=None):
+    import json
+    import os
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    try:
+        with urlopen(Request(os.environ["TEST_BASE_URL"] + path, headers=headers or {})) as response:
+            return response.status, json.loads(response.read().decode())
+    except HTTPError as exc:
+        raw = exc.read().decode()
+        try:
+            return exc.code, json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            return exc.code, {"error": raw}
+
+
+def test_the_algo_order_trail_route_reads_the_books_and_writes_nothing(monkeypatch):
+    import copy
+    from dataclasses import asdict
+
+    import web_portal.server as portal
+    from services.algo_trading_service import OrderType, get_algo_trading_service, get_profit_engine
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    owner = "CUST-TRAIL-HTTP"
+    service = portal.unified_balance_service
+    balances = service.algo_trading_balances
+    balances[owner] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+    account = portal.portfolio_service.create_savings_account(owner, "POL-TRAIL-HTTP", 0.0)
+    account.balance = 50.0
+    algo = get_algo_trading_service()
+    orders = algo.orders
+    orders_before = set(orders)
+    engine = get_profit_engine()
+    history_before = len(engine.trade_history) if engine else 0
+    path = "/api/admin/cashflow/algo-order-trail"
+    staff = {role: _trade_session(portal, f"phins_trail_{role}", role) for role in ("admin", "accountant", "actuary")}
+    as_claims = _trade_session(portal, "phins_trail_claims", "claims")
+    as_customer = _trade_session(portal, "phins_trail_customer", "customer", owner)
+    try:
+        # An order that is executed, through the route.
+        status, body = _post_json("/api/algo/trade", {
+            "account_id": account.account_id, "customer_id": owner, "symbol": "BTC", "side": "buy", "amount": 40.0})
+        assert status == 200 and body["order"]["status"] == "executed", body
+        done_id = body["order"]["order_id"]
+
+        # An order that was not executed, with the rows the trade route used to write for it.
+        failed = algo.create_order(account_id=owner, symbol="BTC", side="buy", amount=100.0,
+                                   order_type=OrderType.MARKET)
+        assert (failed.status, failed.failure_reason) == ("failed", "Account not found")
+        old_rows = asdict(failed)
+        del old_rows["status"]
+        portal.record_transaction(customer_id=owner, tx_type="algo_manual_trade", amount=0.0,
+                                  description="Manual trade", metadata={
+                                      "order_id": failed.order_id, "symbol": "BTC", "side": "buy",
+                                      "is_winner": False})
+        assert service.record_algo_trade(owner, old_rows)["success"] is True
+        # And one whose order is no longer on the list.
+        gone = dict(old_rows, order_id="ORD-TRAIL-GONE")
+        assert service.record_algo_trade(owner, gone)["success"] is True
+        assert balances[owner] == {"available": 260.0, "in_positions": 240.0, "total_pnl": 0}
+
+        def books():
+            return copy.deepcopy({
+                "ledger": dict(portal.TRANSACTION_LEDGER),
+                "nft": {key: dict(row) for key, row in portal.NFT_LEDGER.items()},
+                "balances": {key: dict(row) for key, row in balances.items()},
+                "orders": {key: asdict(row) for key, row in orders.items()},
+                "savings": (account.balance, len(account.transactions), len(account.assets)),
+                "profit": len(engine.trade_history) if engine else 0,
+            })
+
+        before = books()
+        for role, headers in staff.items():
+            status, body = _get_json(f"{path}?customer_id={owner}", headers)
+            assert status == 200 and body["success"] is True and body["read_only"] is True, (role, body)
+            assert {item["order_id"]: item["class"] for item in body["items"]} == {
+                done_id: "filled", failed.order_id: "failed_order", "ORD-TRAIL-GONE": "unconfirmed"}, role
+        assert (body["page"], body["page_size"], body["total"]) == (1, 50, 3)
+        by_order = {item["order_id"]: item for item in body["items"]}
+        not_done = by_order[failed.order_id]
+        assert not_done["evidence"]["failure_reason"] == "Account not found"
+        assert [row["type"] for row in not_done["rows"]] == ["algo_manual_trade", "algo_trade_buy"]
+        assert all(row["seal"]["valid"] for row in not_done["rows"])
+        assert not_done["balance_move"] == {"available": -100.0, "in_positions": 100.0, "total_pnl": 0.0}
+        assert by_order[done_id]["evidence"]["account_id"] == account.account_id
+        (customer,) = body["customers"]
+        assert customer["stored_balance"] == {"available": 260.0, "in_positions": 240.0, "total_pnl": 0.0}
+        assert customer["without_failed_orders"] == {"available": 360.0, "in_positions": 140.0, "total_pnl": 0.0}
+        assert customer["moved"]["unconfirmed"]["value"] == 100.0 and customer["name"]
+        assert body["summary"]["broken_seals"] == 0 and "not stored" in body["evidence"]["basis"]
+
+        # One class, one page.
+        status, body = _get_json(f"{path}?customer_id={owner}&class=failed_order&page_size=1", staff["admin"])
+        assert status == 200 and [item["order_id"] for item in body["items"]] == [failed.order_id]
+        assert (body["total"], body["page_size"], body["filters"]["class"]) == (1, 1, "failed_order")
+        status, body = _get_json(f"{path}?class=paid", staff["admin"])
+        assert (status, body) == (400, {"error": "class must be one of: failed_order, filled, unconfirmed"})
+        # The whole book, every customer.
+        status, body = _get_json(path, staff["accountant"])
+        assert status == 200 and owner in {row["customer_id"] for row in body["customers"]}
+
+        # Only admin, accountant, and actuary read it.
+        for headers in (as_claims, as_customer):
+            status, body = _get_json(f"{path}?customer_id={owner}", headers)
+            assert status == 403 and set(body) == {"error"}, body
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        status, body = _get_json(f"{path}?customer_id={owner}")
+        assert status == 401 and set(body) == {"error"}, body
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", True)
+
+        # Nothing was written by any of those reads, and there is no write on this path.
+        assert books() == before
+        status, body = _post_json(path, {"customer_id": owner}, headers=staff["admin"])
+        assert status in (404, 405), body
+        assert books() == before
+    finally:
+        for token in ("admin", "accountant", "actuary", "claims", "customer"):
+            portal.SESSIONS.pop(f"phins_trail_{token}", None)
+        _drop_algo_test_rows(portal, engine, owner, account, balances, orders, orders_before, history_before)
+
+
+def test_algo_order_trail_includes_non_lowercase_trade_rows():
+    from services.algo_trading_service import OrderStatus
+    from services.unified_balance_service import algo_order_trail
+
+    owner = "CUST-TRAIL-CASE"
+    transactions, nft, orders = {}, {}, {}
+    day = "2026-12-15T11:00:0"
+
+    buy_order = _trail_order(transactions, nft, owner, "ORD-UP-BUY", "BUY", 100.0, day + "1")
+    sell_order = _trail_order(transactions, nft, owner, "ORD-UP-SELL", "SELL", 40.0, day + "2", pnl=5.0)
+    orders["ORD-UP-BUY"] = dict(buy_order, status=OrderStatus.FAILED, failure_reason="Insufficient funds")
+    orders["ORD-UP-SELL"] = dict(sell_order, status=OrderStatus.EXECUTED)
+    balances = {owner: {"available": 100.0, "in_positions": 60.0, "total_pnl": 5.0, "transfers": []}}
+
+    trail = algo_order_trail(transactions, nft, balances, orders, customer_id=owner)
+    by_order = {item["order_id"]: item for item in trail["items"]}
+
+    assert set(by_order) == {"ORD-UP-BUY", "ORD-UP-SELL"}
+    assert by_order["ORD-UP-BUY"]["class"] == "failed_order"
+    assert by_order["ORD-UP-BUY"]["side"] == "buy"
+    assert by_order["ORD-UP-BUY"]["flags"] == []
+    assert by_order["ORD-UP-BUY"]["balance_move"] == {"available": -100.0, "in_positions": 100.0, "total_pnl": 0.0}
+    assert [row["type"] for row in by_order["ORD-UP-BUY"]["rows"]] == ["algo_manual_trade", "algo_trade_BUY"]
+
+    assert by_order["ORD-UP-SELL"]["class"] == "filled"
+    assert by_order["ORD-UP-SELL"]["side"] == "sell"
+    assert by_order["ORD-UP-SELL"]["flags"] == []
+    assert by_order["ORD-UP-SELL"]["balance_move"] == {"available": 45.0, "in_positions": -40.0, "total_pnl": 5.0}
+    assert [row["type"] for row in by_order["ORD-UP-SELL"]["rows"]] == ["algo_manual_trade", "algo_trade_SELL"]
+
+    assert trail["summary"]["by_class"]["failed_order"] == {
+        "orders": 1, "rows": 2, "value": 100.0, "available": -100.0, "in_positions": 100.0, "total_pnl": 0.0}
+    assert trail["summary"]["by_class"]["filled"] == {
+        "orders": 1, "rows": 2, "value": 40.0, "available": 45.0, "in_positions": -40.0, "total_pnl": 5.0}
+    (customer,) = trail["customers"]
+    assert customer["without_failed_orders"] == {"available": 200.0, "in_positions": -40.0, "total_pnl": 5.0}
+
+
+def test_algo_order_trail_skips_balance_moves_when_balance_was_not_updated():
+    from services.algo_trading_service import OrderStatus
+    from services.unified_balance_service import UnifiedBalanceService, algo_order_trail
+
+    no_bal, later_bal, explicit_skip = "CUST-NO-BAL", "CUST-LATER-BAL", "CUST-SKIP-META"
+    transactions, nft, orders = {}, {}, {}
+
+    # Customer with no stored algo balance at all.
+    o1 = _trail_order(transactions, nft, no_bal, "ORD-NO-BAL", "buy", 80.0, "2026-12-15T10:00:01")
+    orders["ORD-NO-BAL"] = dict(o1, status=OrderStatus.FAILED, failure_reason="Account not found")
+
+    # Historical row written before the customer's algo balance was created later.
+    o2 = _trail_order(transactions, nft, later_bal, "ORD-BEFORE-BAL", "buy", 200.0, "2026-12-15T10:00:01")
+    orders["ORD-BEFORE-BAL"] = dict(o2, status=OrderStatus.FAILED, failure_reason="Account not found")
+    # Row written after the algo balance existed.
+    o3 = _trail_order(transactions, nft, later_bal, "ORD-AFTER-BAL", "buy", 50.0, "2026-12-15T12:00:01")
+    orders["ORD-AFTER-BAL"] = dict(o3, status=OrderStatus.FAILED, failure_reason="Insufficient funds")
+
+    # Row recorded by record_algo_trade when customer had no balance, then balance created later.
+    def _rec_tx(customer_id, tx_type, amount, description, metadata):
+        tx_id = f"TX-REC-{len(transactions) + 1}"
+        _trail_row(transactions, nft, tx_id, customer_id, tx_type, amount, metadata, "2026-12-15T13:00:00")
+        return transactions[tx_id]
+
+    svc = UnifiedBalanceService(
+        health_wallets={}, investment_accounts={}, transaction_ledger=transactions,
+        nft_ledger=nft, record_transaction_func=_rec_tx, generate_nft_token_func=None,
+    )
+    res = svc.record_algo_trade(explicit_skip, {
+        "order_id": "ORD-SKIP-META", "symbol": "BTC", "side": "SELL",
+        "quantity": 1.0, "price": 75.0, "pnl": 10.0,
+    })
+    assert res["transaction"]["type"] == "algo_trade_sell"
+    assert res["transaction"]["metadata"]["balance_updated"] is False
+    orders["ORD-SKIP-META"] = {
+        "order_id": "ORD-SKIP-META", "account_id": explicit_skip, "symbol": "BTC",
+        "side": "SELL", "quantity": 1.0, "price": 75.0, "status": OrderStatus.FAILED,
+        "failure_reason": "Asset BTC not in portfolio", "created_at": "2026-12-15T13:00:00",
+    }
+
+    balances = {
+        later_bal: {
+            "available": 450.0, "in_positions": 50.0, "total_pnl": 0.0,
+            "transfers": [], "created_at": "2026-12-15T11:00:00",
+        },
+        explicit_skip: {
+            "available": 300.0, "in_positions": 0.0, "total_pnl": 0.0,
+            "transfers": [],
+        },
+    }
+
+    trail = algo_order_trail(transactions, nft, balances, orders)
+    by_order = {item["order_id"]: item for item in trail["items"]}
+
+    assert by_order["ORD-NO-BAL"]["balance_move"] == {"available": 0.0, "in_positions": 0.0, "total_pnl": 0.0}
+    assert "balance_not_updated" in by_order["ORD-NO-BAL"]["flags"]
+
+    assert by_order["ORD-BEFORE-BAL"]["balance_move"] == {"available": 0.0, "in_positions": 0.0, "total_pnl": 0.0}
+    assert "balance_not_updated" in by_order["ORD-BEFORE-BAL"]["flags"]
+
+    assert by_order["ORD-AFTER-BAL"]["balance_move"] == {"available": -50.0, "in_positions": 50.0, "total_pnl": 0.0}
+    assert by_order["ORD-AFTER-BAL"]["flags"] == []
+
+    assert by_order["ORD-SKIP-META"]["balance_move"] == {"available": 0.0, "in_positions": 0.0, "total_pnl": 0.0}
+    assert "balance_not_updated" in by_order["ORD-SKIP-META"]["flags"]
+
+    # Class totals only reflect the one order that actually updated a balance.
+    assert trail["summary"]["by_class"]["failed_order"] == {
+        "orders": 4, "rows": 7, "value": 405.0, "available": -50.0, "in_positions": 50.0, "total_pnl": 0.0,
+    }
+
+    by_customer = {c["customer_id"]: c for c in trail["customers"]}
+    assert by_customer[no_bal]["stored_balance"] is None
+    assert by_customer[no_bal]["without_failed_orders"] is None
+    assert by_customer[no_bal]["moved"]["failed_order"]["available"] == 0.0
+
+    # Only ORD-AFTER-BAL (-50 / +50) is subtracted, not ORD-BEFORE-BAL.
+    assert by_customer[later_bal]["without_failed_orders"] == {
+        "available": 500.0, "in_positions": 0.0, "total_pnl": 0.0,
+    }
+    # ORD-SKIP-META never touched the balance, so without_failed_orders equals stored.
+    assert by_customer[explicit_skip]["without_failed_orders"] == {
+        "available": 300.0, "in_positions": 0.0, "total_pnl": 0.0,
+    }
+

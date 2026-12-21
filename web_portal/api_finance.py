@@ -1,7 +1,7 @@
 """Thin finance HTTP surface (ERP/MGA integrity U12 strangler).
 
-Cashflow integrity, period close, books-tied, scorecard, and kernel-pin
-routes. Handlers call ``services.erp.*`` / cashflow services. The unit of
+Cashflow integrity, period close, books-tied, scorecard, kernel-pin, and
+algo order trail routes. Handlers call ``services.erp.*`` / cashflow services. The unit of
 work (``services.erp.unit_of_work.money_uow``) is opened inside those
 services, after their own locks and checks, never around a whole route.
 """
@@ -20,6 +20,7 @@ API_PREFIXES = (
     '/api/admin/cashflow/integrity-scorecard',
     '/api/admin/cashflow/kernel-pins',
     '/api/admin/cashflow/restore-kernel-pins',
+    '/api/admin/cashflow/algo-order-trail',
 )
 
 FINANCE_ROLES = ('admin', 'accountant', 'actuary')
@@ -118,7 +119,48 @@ def dispatch_get(path: str, session: Optional[Dict[str, Any]], qs: Dict[str, Lis
         preview = restore(_actor(session), apply=False)
         return 200, {'success': True, 'kernel_pins': preview}
 
+    if path == '/api/admin/cashflow/algo-order-trail':
+        if not session:
+            return 401, {'error': 'Authentication required'}
+        denied = _staff(session)
+        if denied:
+            return denied
+        return _algo_order_trail(qs)
+
     return None
+
+
+def _first(qs: Dict[str, List[str]], name: str) -> str:
+    return str((qs.get(name) or [''])[0] or '').strip()
+
+
+def _whole(value: str, default: int) -> int:
+    try:
+        return int(value) if value else default
+    except ValueError:
+        return default
+
+
+def _algo_order_trail(qs: Dict[str, List[str]]) -> Result:
+    """Read-only: the rows algo orders left and what they moved. Writes nothing."""
+    portal = _portal()
+    service = getattr(portal, 'unified_balance_service', None)
+    if service is None:
+        return 503, {'error': 'Unified balance service unavailable'}
+    try:
+        trail = service.algo_order_trail(
+            customer_id=_first(qs, 'customer_id') or None,
+            row_class=_first(qs, 'class') or None,
+            page=_whole(_first(qs, 'page'), 1),
+            page_size=_whole(_first(qs, 'page_size'), 50),
+        )
+    except ValueError as refused:
+        return 400, {'error': str(refused)}
+    display_name = getattr(portal, 'get_customer_display_name', None)
+    if display_name is not None:
+        for row in trail['customers']:
+            row['name'] = display_name(row['customer_id'])
+    return 200, {'success': True, **trail}
 
 
 def dispatch_post(
