@@ -10006,6 +10006,14 @@ except (TypeError, ValueError):
 # These must exist even when load_ledger_data() is never called (e.g. unit tests importing this module).
 _loaded_algo_balances: Dict[str, Any] = {}
 _loaded_trading_bots: Dict[str, Any] = {}
+# Savings accounts and algo orders are kept in the snapshot as sealed records
+# (``investment_portfolio_service.seal_book_record``). A section read at boot
+# stays here until its service has taken it, and a save writes it back as it
+# was read until then.
+_TRADING_RECORD_KEYS = ('savings_accounts', 'algo_orders')
+_unapplied_trading_records: Dict[str, Any] = {}
+# Digest of those two sections in the snapshot last loaded or saved.
+_trading_records_stored_digest = hashlib.sha256().hexdigest()
 _persistence_lock = threading.RLock()
 _persistence_dirty = True
 _persistence_log_state = {
@@ -10042,6 +10050,149 @@ def _clear_ledger_dirty_after_restore() -> None:
     global _persistence_dirty
     with _persistence_lock:
         _persistence_dirty = False
+
+
+def _savings_book():
+    """The savings service that holds sealed account records, or ``None``."""
+    try:
+        from services.investment_portfolio_service import InvestmentPortfolioService
+    except Exception:
+        return None
+    service = globals().get('portfolio_service')
+    return service if isinstance(service, InvestmentPortfolioService) else None
+
+
+def _order_book():
+    """The algo service that holds sealed order records, or ``None``."""
+    try:
+        from services.algo_trading_service import AlgoTradingService
+    except Exception:
+        return None
+    service = globals().get('algo_trading_service')
+    return service if isinstance(service, AlgoTradingService) else None
+
+
+def _trading_records_digest(sections: Any) -> str:
+    """One digest over the savings-account and algo-order sections of a snapshot.
+
+    An order counts by its checksum, or by its content when it has none. A
+    savings account counts by its content apart from the price mark on each
+    held asset, which a portfolio read refreshes (``savings_account_mark``).
+    A section that is missing and one that is empty give the same digest.
+    """
+    from services.investment_portfolio_service import savings_account_mark
+
+    digest = hashlib.sha256()
+    for key in _TRADING_RECORD_KEYS:
+        section = sections.get(key) if isinstance(sections, dict) else None
+        if not section:
+            continue
+        entries = section if isinstance(section, dict) else {'*': section}
+        for slot in sorted(entries, key=str):
+            entry = entries[slot]
+            seal = entry.get('sha256') if isinstance(entry, dict) else None
+            if key == 'savings_accounts':
+                mark = savings_account_mark(entry)
+            elif isinstance(seal, str):
+                mark = seal
+            else:
+                mark = json.dumps(entry, sort_keys=True, default=str)
+            digest.update(json.dumps([key, str(slot), mark]).encode('utf-8'))
+    return digest.hexdigest()
+
+
+def _trading_records_changed() -> bool:
+    """Whether the savings accounts or the algo orders differ from the snapshot last loaded or saved.
+
+    The records themselves are read, so a change counts whoever made it: a
+    bot, a job, or a route that wrote an account without going through the
+    savings service. A portfolio read that only refreshed a price mark does
+    not count, so a process nobody wrote to does not save.
+    """
+    try:
+        return _trading_records_digest(_export_trading_records()) != _trading_records_stored_digest
+    except Exception:
+        return True
+
+
+def _export_trading_records() -> Dict[str, Any]:
+    """The savings accounts and algo orders for this snapshot, read in one step.
+
+    Both are read under the book lock every writer holds, so an order is not
+    stored without the position it moved. A section still waiting for its
+    service is written back as it was read.
+    """
+    savings, orders = _savings_book(), _order_book()
+    sources = (
+        ('savings_accounts', savings, 'export_account_records'),
+        ('algo_orders', orders, 'export_order_records'),
+    )
+    lock = getattr(savings, 'book_lock', None) or getattr(orders, 'book_lock', None) or threading.RLock()
+    sections: Dict[str, Any] = {}
+    with lock:
+        for key, book, export in sources:
+            if key in _unapplied_trading_records:
+                sections[key] = _unapplied_trading_records[key]
+            elif book is not None:
+                sections[key] = getattr(book, export)()
+            else:
+                sections[key] = {}
+    return sections
+
+
+def _apply_loaded_trading_records() -> None:
+    """Put the savings accounts and algo orders read at boot into their services.
+
+    A record already in the service is kept. A record that fails its check is
+    withheld by the service and is written back as it was read. A section
+    whose service is not there stays unapplied.
+    """
+    sources = (
+        ('savings_accounts', _savings_book(), 'restore_account_records', 'Savings accounts'),
+        ('algo_orders', _order_book(), 'restore_order_records', 'Algo orders'),
+    )
+    for key, book, restore, label in sources:
+        if key not in _unapplied_trading_records or book is None:
+            continue
+        try:
+            report = getattr(book, restore)(_unapplied_trading_records[key])
+        except Exception as exc:
+            print(f"[PERSISTENCE] {label}: not applied ({type(exc).__name__}); kept as stored")
+            continue
+        del _unapplied_trading_records[key]
+        if report.get('restored') or report.get('withheld'):
+            print(f"  - {label}: {report.get('restored', 0)} restored")
+        for record_id, reason in (report.get('withheld') or {}).items():
+            print(f"[PERSISTENCE] {label}: {record_id} not applied ({reason}); kept as stored")
+
+
+def _trading_records_health() -> Dict[str, Any]:
+    """Counts only: stored records that were not applied, and sections not yet applied."""
+    withheld = (
+        len(getattr(_savings_book(), 'withheld_accounts', None) or {})
+        + len(getattr(_order_book(), 'withheld_orders', None) or {})
+    )
+    unapplied = len(_unapplied_trading_records)
+    return {
+        'state': 'withheld' if withheld else 'unapplied' if unapplied else 'intact',
+        'withheld': withheld,
+        'unapplied_sections': unapplied,
+    }
+
+
+def _store_trading_records() -> bool:
+    """Save the snapshot after a savings account or an algo order changed.
+
+    The change is already in memory. A save that fails leaves the books
+    marked for the next save; it does not undo the change or fail the request.
+    """
+    try:
+        if save_ledger_data():
+            return True
+    except Exception as exc:
+        print(f"[PERSISTENCE] Savings and order records not stored: {type(exc).__name__}")
+    mark_ledger_dirty()
+    return False
 
 
 def verify_persistence_writable() -> bool:
@@ -10127,6 +10278,7 @@ def _persistence_health() -> Dict[str, Any]:
             'enabled': PERSISTENCE_ENABLED,
             'file_on_volume': persistence_file_on_volume(),
             'database_copy': store.status()['state'] if store is not None else 'unavailable',
+            'trading_records': _trading_records_health(),
         }
     except Exception:
         return {'enabled': PERSISTENCE_ENABLED}
@@ -10507,6 +10659,11 @@ class _HeldGate:
 
 def _save_ledger_data_gated(_periodic: bool = False, *, force_db: bool = False, gate=None):
     global _persistence_dirty
+    # A bot or a job writes an account or an order without a request that
+    # saves. The periodic save compares the records with the file and stores
+    # them when they differ.
+    if _periodic and PERSISTENCE_ENABLED and not _persistence_dirty and _trading_records_changed():
+        mark_ledger_dirty()
     frozen: list = []
     file_ok = False
     mode = 'off'
@@ -10576,7 +10733,7 @@ def _save_ledger_data_file(
     *,
     fiduciary_books: Optional[Dict[str, Any]] = None,
 ):
-    global _persistence_dirty
+    global _persistence_dirty, _trading_records_stored_digest
     # The design document has its own checksummed row. Seal it even when the
     # ledger file is disabled: that file is what a new deploy throws away.
     try:
@@ -10612,6 +10769,10 @@ def _save_ledger_data_file(
             except:
                 pass
             
+            # Savings accounts and algo orders, sealed one record each. A
+            # record that cannot be sealed fails this save; the file is kept.
+            trading_sections = _export_trading_records()
+
             # U2: when fiduciary tables are authoritative, keep empty
             # placeholders in the file snapshot so older readers stay stable,
             # and stamp fiduciary_books=db so dual rollback still hydrates.
@@ -10670,6 +10831,8 @@ def _save_ledger_data_file(
                 'auto_pay_run_reports': AUTO_PAY_RUN_REPORTS,
                 # v2.2 additions - sandbox pushed customers tracking
                 'sandbox_pushed_customers': list(SANDBOX_PUSHED_CUSTOMERS),
+                # Savings accounts and the algo order list (sealed records)
+                **trading_sections,
             }
             if _omit_fiduciary:
                 data[FIDUCIARY_BOOKS_MARKER] = FIDUCIARY_BOOKS_DB
@@ -10716,6 +10879,7 @@ def _save_ledger_data_file(
             # Atomic rename
             os.rename(temp_file, LEDGER_PERSISTENCE_FILE)
             _persistence_dirty = False
+            _trading_records_stored_digest = _trading_records_digest(trading_sections)
 
             # Emit a throttled summary line instead of one print per save. Each
             # API write path calls save_ledger_data(); printing every time
@@ -11040,6 +11204,7 @@ def load_ledger_data(allow_db_snapshot: bool = False):
     global MEDIA_ASSETS, DESIGN_SETTINGS, INVITATION_CODES, REGISTERED_CUSTOMERS
     global CUSTOMER_INVITATIONS, CUSTOMER_REFERRAL_STATS
     global POLICY_DOCUMENTS
+    global _trading_records_stored_digest
     global SANDBOX_PUSHED_CUSTOMERS
     global _loaded_algo_balances, _loaded_trading_bots
     global _LEDGER_LOAD_SOURCE
@@ -11131,6 +11296,14 @@ def load_ledger_data(allow_db_snapshot: bool = False):
         if data.get('version', '1.0') >= '1.2':
             _loaded_algo_balances = data.get('algo_trading_balances', {})
             _loaded_trading_bots = data.get('trading_bots', {})
+
+        # Savings accounts and algo orders. The services exist by the time a
+        # snapshot is loaded; a section with no service waits for the sync.
+        for _trading_key in _TRADING_RECORD_KEYS:
+            if _trading_key in data:
+                _unapplied_trading_records[_trading_key] = data[_trading_key]
+        _trading_records_stored_digest = _trading_records_digest(data)
+        _apply_loaded_trading_records()
         
         # Load PHINS Balance Sheet (v1.3+)
         if data.get('version', '1.0') >= '1.3':
@@ -11300,6 +11473,7 @@ def sync_loaded_algo_data():
             _loaded_trading_bots = {}
     except Exception as e:
         print(f"[PERSISTENCE] Error syncing algo data: {e}")
+    _apply_loaded_trading_records()
 
 def schedule_periodic_save():
     """Schedule periodic saves of ledger data"""
@@ -11328,7 +11502,7 @@ def _graceful_shutdown(signum, frame):
     try:
         with _persistence_lock:
             had_pending = bool(_persistence_dirty)
-        if had_pending:
+        if had_pending or _trading_records_changed():
             save_ledger_data(_periodic=False, force_db=True)
             print("[SHUTDOWN] Ledger data flushed to disk successfully")
         else:
@@ -64805,13 +64979,25 @@ For claims or questions, please contact:
                 }
                 risk_profile = risk_map.get(risk_profile_str.lower(), RiskProfile.MODERATE)
                 
-                account = portfolio_service.create_savings_account(
-                    customer_id=customer_id,
-                    policy_id=policy_id,
-                    monthly_contribution=monthly_contribution,
-                    savings_rate_pct=savings_rate_pct,
-                    risk_profile=risk_profile
-                )
+                from services.investment_portfolio_service import SavingsAccountWithheld
+                try:
+                    account = portfolio_service.create_savings_account(
+                        customer_id=customer_id,
+                        policy_id=policy_id,
+                        monthly_contribution=monthly_contribution,
+                        savings_rate_pct=savings_rate_pct,
+                        risk_profile=risk_profile
+                    )
+                except SavingsAccountWithheld:
+                    # The stored account failed its check and is kept as it
+                    # was read. A new one would take its place.
+                    self._set_json_headers(409)
+                    self.wfile.write(json.dumps({
+                        'error': 'This savings account is on file but did not pass its integrity check. '
+                                 'It has not been changed. Please contact support.'
+                    }).encode('utf-8'))
+                    return
+                _store_trading_records()
                 
                 if audit:
                     try:
@@ -65228,6 +65414,8 @@ For claims or questions, please contact:
                     finally:
                         if book_lock is not None:
                             book_lock.release()
+                if result.get('success'):
+                    _store_trading_records()
                 
                 if result.get('success') and audit:
                     try:
@@ -65429,6 +65617,10 @@ For claims or questions, please contact:
                 finally:
                     for savings_lock in reversed(savings_locks[:acquired_savings]):
                         savings_lock.release()
+                # The position, the cash reserved for it, and the account's
+                # cash are stored together.
+                if result.get('success'):
+                    _store_trading_records()
                 
                 if result.get('success') and audit:
                     try:
@@ -65498,6 +65690,8 @@ For claims or questions, please contact:
                             result = portfolio_service.sell_asset(account_id, symbol, quantity, quote=quote)
                     else:
                         result = no_live_price(quote, symbol)
+                if result.get('success'):
+                    _store_trading_records()
                 
                 if result.get('success') and audit:
                     try:
@@ -65553,8 +65747,12 @@ For claims or questions, please contact:
                 
                 # Update account
                 old_risk = account.risk_profile
-                account.risk_profile = new_risk
-                account.target_allocation = portfolio_service.RISK_ALLOCATIONS[new_risk]
+                # Both fields change in one step, so a snapshot does not hold
+                # the new profile with the old allocation.
+                with getattr(portfolio_service, 'book_lock', None) or threading.RLock():
+                    account.risk_profile = new_risk
+                    account.target_allocation = portfolio_service.RISK_ALLOCATIONS[new_risk]
+                _store_trading_records()
                 
                 if audit:
                     try:
@@ -65606,6 +65804,7 @@ For claims or questions, please contact:
                 
                 old_contribution = account.monthly_contribution
                 account.monthly_contribution = monthly_contribution
+                _store_trading_records()
                 
                 if audit:
                     try:
@@ -65867,6 +66066,9 @@ For claims or questions, please contact:
                                     result['ledger_recorded'] = True
                                 except Exception:
                                     result['ledger_recorded'] = False
+                # Each order of the cycle is on the order list, executed or not.
+                if any(isinstance(result, dict) and 'order' in result for result in results):
+                    _store_trading_records()
                 
                 self._set_json_headers()
                 self.wfile.write(json.dumps({
@@ -65886,6 +66088,7 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps({'error': 'Algo trading service unavailable'}).encode('utf-8'))
                 return
             
+            order = None
             try:
                 data = json.loads(body)
                 account_id = data.get('account_id')
@@ -65944,8 +66147,9 @@ For claims or questions, please contact:
 
                 # An order that was not executed moved nothing. It is answered
                 # as a failure and nothing is written for it; it stays on the
-                # order list as failed.
+                # order list as failed, and the list is stored.
                 if order_dict.get('status') != 'executed':
+                    _store_trading_records()
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({
                         'success': False,
@@ -66042,6 +66246,9 @@ For claims or questions, please contact:
                         order_dict['ledger_recorded'] = False
                         order_dict['ledger_error'] = str(ledger_err)
                 
+                # The order, the position it moved, its rows, and the algo
+                # balance are stored before the answer.
+                _store_trading_records()
                 self._set_json_headers()
                 self.wfile.write(json.dumps({
                     'success': True,
@@ -66049,6 +66256,9 @@ For claims or questions, please contact:
                     'profit_data': profit_data
                 }).encode('utf-8'))
             except Exception as e:
+                # An order made before the failure is on the list.
+                if order is not None:
+                    _store_trading_records()
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
             return
