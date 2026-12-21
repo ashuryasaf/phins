@@ -67098,7 +67098,8 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps({'error': str(e), 'type': type(e).__name__}).encode('utf-8'))
             return
         
-        # Record algo trade on ledgers (called internally or by admin)
+        # Write the balance row for an executed order that does not have one
+        # yet. The owner names the order; the figures are the order list's.
         if path == '/api/balance/record-algo-trade':
             if not unified_balance_enabled:
                 self._set_json_headers(503)
@@ -67106,19 +67107,49 @@ For claims or questions, please contact:
                 return
             
             try:
+                from services.unified_balance_service import (
+                    AlgoOrderAlreadyRecorded, AlgoOrderListUnavailable, AlgoOrderNotListed,
+                )
                 data = json.loads(body)
+                if not isinstance(data, dict):
+                    data = {}
                 customer_id = data.get('customer_id')
-                order_data = data.get('order_data', {})
+                # ``order_data`` is read for the order id only. A symbol, side,
+                # quantity, price, status or P&L in the body is not read.
+                order_data = data.get('order_data')
+                order_id = data.get('order_id') or (
+                    order_data.get('order_id') if isinstance(order_data, dict) else None
+                )
                 
-                if not customer_id:
+                if not customer_id or not isinstance(customer_id, str) \
+                        or not order_id or not isinstance(order_id, str):
                     self._set_json_headers(400)
-                    self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
+                    self.wfile.write(json.dumps({'error': 'customer_id and order_id required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: only the owner records a trade on their algo balance.
+                if not self._enforce_customer_write(customer_id, 'algo balance', allow_staff=False):
+                    return
+
+                try:
+                    result = unified_balance_service.record_listed_algo_order(
+                        customer_id, order_id, account_owner=self._savings_account_owner,
+                    )
+                except AlgoOrderListUnavailable as unavailable:
+                    self._set_json_headers(503)
+                    self.wfile.write(json.dumps({'error': str(unavailable)}).encode('utf-8'))
+                    return
+                except AlgoOrderNotListed as not_listed:
+                    self._set_json_headers(404)
+                    self.wfile.write(json.dumps({'error': str(not_listed)}).encode('utf-8'))
+                    return
+                except AlgoOrderAlreadyRecorded as recorded:
+                    self._set_json_headers(409)
+                    self.wfile.write(json.dumps({'error': str(recorded)}).encode('utf-8'))
                     return
                 
-                result = unified_balance_service.record_algo_trade(customer_id, order_data)
-                
                 self._set_json_headers()
-                self.wfile.write(json.dumps(result).encode('utf-8'))
+                self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
             except Exception as e:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
