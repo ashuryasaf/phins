@@ -57107,35 +57107,40 @@ For claims or questions, please contact:
                         }
                         result['wallet_reset'] = True
                     
-                    # 7. Reset algo trading balances
-                    if unified_balance_enabled and customer_id in unified_balance_service.algo_trading_balances:
-                        old_balance = unified_balance_service.algo_trading_balances[customer_id].get('available', 0)
-                        old_positions = unified_balance_service.algo_trading_balances[customer_id].get('in_positions', 0)
-                        if old_balance > 0 or old_positions > 0:
-                            record_transaction(
-                                customer_id=customer_id,
-                                tx_type='algo_reset',
-                                amount=-(old_balance + old_positions),
-                                description=f'Algo trading account reset to $0',
-                                metadata={
-                                    'old_available': old_balance,
-                                    'old_positions': old_positions,
-                                    'reason': 'customer_account_reset'
-                                }
-                            )
-                        unified_balance_service.algo_trading_balances[customer_id] = {
-                            'available': 0,
-                            'in_positions': 0,
-                            'total_pnl': 0
-                        }
-                        result['algo_reset'] = True
-                    
-                    if portfolio_tracker_enabled and customer_id in portfolio_tracker_service.algo_balances:
-                        portfolio_tracker_service.algo_balances[customer_id] = {
-                            'available': 0,
-                            'in_positions': 0,
-                            'total_pnl': 0
-                        }
+                    # 7. Reset algo trading balances. The customer's algo lock
+                    # is the one a trade holds from its ledger row to its
+                    # balance move, so the reset reads and replaces the
+                    # balance before that trade or after it, not in between.
+                    from services.savings_pipeline_service import algo_credit_lock
+                    with algo_credit_lock(customer_id):
+                        if unified_balance_enabled and customer_id in unified_balance_service.algo_trading_balances:
+                            old_balance = unified_balance_service.algo_trading_balances[customer_id].get('available', 0)
+                            old_positions = unified_balance_service.algo_trading_balances[customer_id].get('in_positions', 0)
+                            if old_balance > 0 or old_positions > 0:
+                                record_transaction(
+                                    customer_id=customer_id,
+                                    tx_type='algo_reset',
+                                    amount=-(old_balance + old_positions),
+                                    description=f'Algo trading account reset to $0',
+                                    metadata={
+                                        'old_available': old_balance,
+                                        'old_positions': old_positions,
+                                        'reason': 'customer_account_reset'
+                                    }
+                                )
+                            unified_balance_service.algo_trading_balances[customer_id] = {
+                                'available': 0,
+                                'in_positions': 0,
+                                'total_pnl': 0
+                            }
+                            result['algo_reset'] = True
+
+                        if portfolio_tracker_enabled and customer_id in portfolio_tracker_service.algo_balances:
+                            portfolio_tracker_service.algo_balances[customer_id] = {
+                                'available': 0,
+                                'in_positions': 0,
+                                'total_pnl': 0
+                            }
                     
                     # 7.5 Reset savings pipeline account if exists
                     if savings_pipeline_enabled and savings_pipeline_service:

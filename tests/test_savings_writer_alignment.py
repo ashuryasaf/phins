@@ -4519,6 +4519,63 @@ def test_the_algo_recorder_moves_the_balance_record_the_books_hold_after_the_row
     assert set(balances) == {owner} and list(transactions.values())[-1]["metadata"]["balance_updated"] is False
 
 
+def test_an_account_reset_waits_for_a_trade_that_has_its_row_and_not_yet_its_balance_move(monkeypatch):
+    """The reset reads and replaces the algo balance under the customer's algo lock, the one a trade holds."""
+    import threading
+    import web_portal.server as portal
+    from services.algo_trading_service import OrderStatus, OrderType, TradeOrder
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    owner, order_id = "CUST-RESET-TRADE-1", "ORD-RESET-TRADE-1"
+    service = portal.unified_balance_service
+    start = {"available": 500.0, "in_positions": 200.0, "total_pnl": 0.0}
+    portal.CUSTOMERS[owner] = {"id": owner, "name": "Reset Trade"}
+    monkeypatch.setitem(service.algo_trading_balances, owner, dict(start))
+    monkeypatch.setitem(service.algo_trading_service.orders, order_id, TradeOrder(
+        order_id=order_id, account_id=owner, symbol="BTC", order_type=OrderType.MARKET, side="sell",
+        quantity=0.5, price=100.0, status=OrderStatus.EXECUTED, pnl=7.0, executed_at="2026-12-21T09:00:00"))
+    as_admin = _trade_session(portal, "phins_reset_trade_admin", "admin")
+
+    write, in_row, release, outcome = service.record_transaction, threading.Event(), threading.Event(), {}
+
+    def row_that_waits(**kwargs):
+        in_row.set()
+        release.wait(15)
+        return write(**kwargs)
+
+    monkeypatch.setattr(service, "record_transaction", row_that_waits)
+    trade = threading.Thread(target=lambda: outcome.update(trade=service.record_listed_algo_order(owner, order_id)))
+    reset = threading.Thread(target=lambda: outcome.update(
+        reset=_post_json("/api/admin/reset-customer-account", {"customer_id": owner}, as_admin)))
+    try:
+        trade.start()
+        assert in_row.wait(10)
+        reset.start()
+        reset.join(1.5)
+        # The trade's row is being written and its move has not landed. The reset has not read the balance.
+        assert reset.is_alive() and service.algo_trading_balances[owner] == start
+    finally:
+        release.set()
+        trade.join(20)
+        if reset.ident:
+            reset.join(20)
+    assert not trade.is_alive() and not reset.is_alive()
+
+    assert outcome["trade"]["success"] is True
+    status, body = outcome["reset"]
+    assert status == 200 and body["algo_reset"] is True
+    assert service.algo_trading_balances[owner] == {"available": 0, "in_positions": 0, "total_pnl": 0}
+    rows = [row for row in portal.TRANSACTION_LEDGER.values() if row.get("customer_id") == owner]
+    resets = [row for row in rows if row["type"] == "algo_reset"]
+    # The sale put 57.00 into available and took 50.00 out of positions before the reset counted them.
+    assert [(row["amount"], row["metadata"]["old_available"], row["metadata"]["old_positions"]) for row in resets] \
+        == [(-707.0, 557.0, 150.0)]
+    trades = [row for row in rows if (row.get("metadata") or {}).get("order_id") == order_id]
+    assert [row["metadata"]["balance_updated"] for row in trades] == [True]
+
+
 def test_two_orders_made_in_the_same_second_do_not_share_an_id_and_each_gets_its_balance_row(monkeypatch):
     """An order id is a second and a four-digit draw. The same draw in the same second is not given out twice."""
     import datetime as real_datetime
