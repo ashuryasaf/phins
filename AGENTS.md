@@ -1943,18 +1943,31 @@ referenced files, commands, paths, and ports still exist.
   `POST /api/savings/update-contribution` make the same call for the
   holder of the savings account, before the account is looked up, so the
   answer does not say whether an account exists.
-  `POST /api/algo/bots/run-cycle` makes it for the holder of the bot's
-  account (the savings account's customer, else the account id itself),
-  never for the `customer_id` the bot was created with.
-  `GET /api/algo/orders` is a read: 401 with no session outside test mode,
-  a customer (or a role-switched agent or supplier) reads the orders on
-  their own customer id and their own savings accounts, and
-  `CUSTOMER_BOOK_READ_ROLES` read any account
-  (`authorize_customer_data`). With no `account_id` a customer gets their
-  own accounts' orders, not the whole list. The other bot routes (create,
-  start, stop, delete, update, list, performance), rebalance, the
-  profit-cycle routes, and the account-id reads under `/api/savings/`
-  (transactions, projections, recommendations) do not check this yet.
+  The bot routes that change a bot (`/api/algo/bots/{start,stop,delete,
+  update,simulate,run-cycle}`) make it for the holder of the bot's account
+  (`_trading_bot_holder`: the savings account's customer, else the account
+  id itself), never for the `customer_id` the bot was created with. The
+  routes that put a bot on an account (`/api/algo/bots/create`,
+  `/api/algo/smart-bots/create`) and `POST /api/algo/rebalance` make it for
+  the holder of the named account (`_trading_account_holder`);
+  `/api/algo/activate-demo`, `/api/algo/activate-profits`, and
+  `/api/algo/run-profit-cycle` make it for the named customer, and the
+  profit cycle also refuses an `account_id` that customer does not hold,
+  because the result is credited to them.
+  Reads go through `_authorize_trading_read`: 401 with no session outside
+  test mode, a customer (or a role-switched agent or supplier) reads their
+  own customer id and their own savings accounts, and
+  `CUSTOMER_BOOK_READ_ROLES` read any account (`authorize_customer_data`).
+  That covers `GET /api/algo/orders`, `/api/algo/bots`,
+  `/api/algo/bots/stats`, `/api/algo/bots/performance`,
+  `/api/savings/{transactions,projections,recommendations}`, and the two
+  POST reads `/api/algo/profits/{realtime,summary}`. With no `account_id` a
+  customer gets their own accounts' orders or bots, not the whole list,
+  and `/api/algo/dashboard` shows the same set. `GET /api/savings/portfolio`
+  by `account_id` is for the customer who holds the account and for
+  operational staff. A bot or account that is not there answers a customer
+  the same as someone else's. A new route keyed by an account, a bot, or a
+  customer id does the same.
 - A customer's personal ID number has exactly one writer:
   `services/customer_identity_service.py` (`set_identity` /
   `reconcile_pipeline_identity`). Records, responses, audit rows and ledger
