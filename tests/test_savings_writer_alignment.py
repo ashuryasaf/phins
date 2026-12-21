@@ -4472,24 +4472,26 @@ def test_the_algo_recorder_route_is_the_owners_and_reads_the_figures_from_the_or
 
         # Signed out, outside test mode: the route used to answer this caller.
         monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
-        for payload in ({"customer_id": owner, "order_id": "ORD-RECORD-SALE"},
-                        {"customer_id": owner, "order_data": lie}):
-            assert _post_json(path, payload) == (401, {"error": "Unauthorized"})
-        # Another customer, a customer session with no customer id, staff, and another role.
-        for headers in (as_other, as_blank):
-            status, body = _post_json(path, {"customer_id": owner, "order_id": "ORD-RECORD-SALE"}, headers=headers)
-            assert (status, body) == (403, {"error": "Access denied - you can only modify your own algo balance"})
-        for headers in (as_admin, as_agent):
-            status, body = _post_json(path, {"customer_id": owner, "order_id": "ORD-RECORD-SALE"}, headers=headers)
-            assert (status, body) == (403, {"error": "Access denied"})
-
         # No order named. An empty order used to be written as a sealed zero-value row.
-        for payload in ({"customer_id": owner}, {"customer_id": owner, "order_data": {}},
-                        {"customer_id": owner, "order": lie}, {"customer_id": owner, "order_data": "ORD-RECORD-SALE"},
-                        {"customer_id": owner, "order_id": ["ORD-RECORD-SALE"]}, {"order_id": "ORD-RECORD-SALE"},
+        unnamed = ({"customer_id": owner}, {"customer_id": owner, "order_data": {}},
+                   {"customer_id": owner, "order": lie}, {"customer_id": owner, "order_data": "ORD-RECORD-SALE"},
+                   {"customer_id": owner, "order_id": ["ORD-RECORD-SALE"]})
+        named = ({"customer_id": owner, "order_id": "ORD-RECORD-SALE"}, {"customer_id": owner, "order_data": lie})
+        # Who is asking is settled before the order is looked at.
+        for payload in named + unnamed:
+            assert _post_json(path, payload) == (401, {"error": "Unauthorized"}), payload
+            # Another customer, a customer session with no customer id, staff, and another role.
+            for headers in (as_other, as_blank):
+                assert _post_json(path, payload, headers=headers) == (
+                    403, {"error": "Access denied - you can only modify your own algo balance"}), payload
+            for headers in (as_admin, as_agent):
+                assert _post_json(path, payload, headers=headers) == (403, {"error": "Access denied"}), payload
+
+        for payload in unnamed:
+            assert _post_json(path, payload, headers=as_owner) == (400, {"error": "order_id required"}), payload
+        for payload in ({"order_id": "ORD-RECORD-SALE"}, {"customer_id": ["CUST"], "order_id": "ORD-RECORD-SALE"},
                         ["ORD-RECORD-SALE"]):
-            status, body = _post_json(path, payload, headers=as_owner)
-            assert (status, body) == (400, {"error": "customer_id and order_id required"}), payload
+            assert _post_json(path, payload, headers=as_owner) == (400, {"error": "customer_id required"}), payload
 
         # Not on the list, and on the list for somebody else, are one answer.
         answers = set()

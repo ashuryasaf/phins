@@ -1557,7 +1557,8 @@ Environment variables commonly used:
   (`_enforce_customer_write`, no staff; 401 signed out). The body names
   `customer_id` and `order_id` (or `order_data.order_id`); the symbol,
   side, quantity, price, status, and P&L are read from the order list
-  (`record_listed_algo_order`) and never from the body. 400 with no order
+  (`record_listed_algo_order`) and never from the body. The session is
+  checked before the order is looked at. 400 with no order
   id or for an order that was not executed, 404 when the order is not on
   the list or was placed on an account the caller does not hold (one
   answer for both), 409 when the order already has its row, 503 with no

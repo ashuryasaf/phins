@@ -67121,14 +67121,20 @@ For claims or questions, please contact:
                     order_data.get('order_id') if isinstance(order_data, dict) else None
                 )
                 
-                if not customer_id or not isinstance(customer_id, str) \
-                        or not order_id or not isinstance(order_id, str):
+                if not customer_id or not isinstance(customer_id, str):
                     self._set_json_headers(400)
-                    self.wfile.write(json.dumps({'error': 'customer_id and order_id required'}).encode('utf-8'))
+                    self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
                     return
 
                 # SECURITY: only the owner records a trade on their algo balance.
+                # Checked before the order is looked at, so a caller who is not
+                # the owner learns nothing about the order.
                 if not self._enforce_customer_write(customer_id, 'algo balance', allow_staff=False):
+                    return
+
+                if not order_id or not isinstance(order_id, str):
+                    self._set_json_headers(400)
+                    self.wfile.write(json.dumps({'error': 'order_id required'}).encode('utf-8'))
                     return
 
                 try:
