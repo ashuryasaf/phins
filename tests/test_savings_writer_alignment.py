@@ -4910,6 +4910,21 @@ _NOT_APPLIED = {
     # Applying it would drop the field, and the next save would store the account without it.
     "a field this version would drop": (_DOES_NOT_RESTORE + ":ValueError", lambda entry: _resealed(
         entry, pledged_to="LOAN-1")),
+    # Sealed and read back unchanged, but the first sum on the figure would fail.
+    "text where the cash is kept": (_DOES_NOT_RESTORE + ":TypeError", lambda entry: _resealed(
+        entry, balance="500.0")),
+    "a flag where a figure is kept": (_DOES_NOT_RESTORE + ":TypeError", lambda entry: _resealed(
+        entry, monthly_contribution=True)),
+    "a figure left empty": (_DOES_NOT_RESTORE + ":TypeError", lambda entry: _resealed(
+        entry, savings_rate_pct=None)),
+    "a position whose quantity is text": (_DOES_NOT_RESTORE + ":TypeError", lambda entry: _resealed(
+        entry, assets=[dict(entry["record"]["assets"][0], quantity="2.0")])),
+    "a share of the allocation that is text": (_DOES_NOT_RESTORE + ":TypeError", lambda entry: _resealed(
+        entry, target_allocation=dict(entry["record"]["target_allocation"], crypto_pct="5"))),
+    "transactions that are not a list": (_DOES_NOT_RESTORE + ":TypeError", lambda entry: _resealed(
+        entry, transactions={})),
+    "a number where the customer id is kept": (_DOES_NOT_RESTORE + ":TypeError", lambda entry: _resealed(
+        entry, customer_id=7)),
 }
 
 
@@ -4943,6 +4958,46 @@ def test_a_stored_savings_account_that_fails_its_check_is_not_applied_and_is_wri
 
     # The orders on that account are their own records and are still listed.
     assert algo.restore_order_records(stored["algo_orders"])["restored"] == 2
+
+
+def test_a_stored_record_must_hold_a_number_where_the_service_keeps_one():
+    """A sealed record is applied only when each field holds what the service computes with."""
+    import copy
+
+    _savings, listed, account, stored = _traded_books()
+    executed_id, failed_id = list(listed.orders)
+    reason = _DOES_NOT_RESTORE + ":TypeError"
+    for change in ({"quantity": "2.0"}, {"price": True}, {"pnl": None}, {"stop_loss": "45"},
+                   {"filled_quantity": [2.0]}, {"side": 1}, {"signal_id": 5}, {"created_at": 20261221}):
+        sections = copy.deepcopy(stored)
+        sections["algo_orders"][executed_id] = _resealed(sections["algo_orders"][executed_id], **change)
+        as_read = copy.deepcopy(sections["algo_orders"])
+        _books, algo = _trading_books()
+        assert algo.restore_order_records(sections["algo_orders"]) == {
+            "restored": 1, "kept_live": 0, "withheld": {executed_id: reason}}, change
+        assert set(algo.orders) == {failed_id} and algo.export_order_records() == as_read, change
+
+    # A whole number is a number, and an empty optional figure stays empty.
+    sections = copy.deepcopy(stored)
+    sections["algo_orders"][executed_id] = _resealed(
+        sections["algo_orders"][executed_id], quantity=2, price=50, stop_loss=45, take_profit=None)
+    sections["savings_accounts"][account.account_id] = _resealed(
+        sections["savings_accounts"][account.account_id], balance=400, monthly_contribution=120)
+    savings, algo = _trading_books()
+    assert savings.restore_account_records(sections["savings_accounts"])["withheld"] == {}
+    assert algo.restore_order_records(sections["algo_orders"])["withheld"] == {}
+    assert savings.accounts[account.account_id].balance == 400 and algo.orders[executed_id].quantity == 2
+    assert savings.export_account_records() == sections["savings_accounts"]
+    assert algo.export_order_records() == sections["algo_orders"]
+
+    # A signal a caller named with a number is listed as text, so the order it is on is read back.
+    quote = _live_quote("BTC", 50.0)
+    named = algo.create_order(account.account_id, "BTC", "buy", 50.0, quote=quote, signal_id=7)
+    unnamed = algo.create_order(account.account_id, "BTC", "buy", 50.0, quote=quote)
+    assert (named.signal_id, unnamed.signal_id) == ("7", None)
+    kept = copy.deepcopy(algo.export_order_records())
+    _books, again = _trading_books()
+    assert again.restore_order_records(kept)["withheld"] == {} and again.orders[named.order_id].signal_id == "7"
 
 
 def test_a_stored_order_that_fails_its_check_is_not_applied_and_its_id_is_not_given_out_again(monkeypatch):

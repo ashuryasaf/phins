@@ -25,6 +25,9 @@ import math
 import random
 import hashlib
 import threading
+import types
+import typing
+import dataclasses
 from datetime import datetime, timedelta
 from typing import Callable, Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field, asdict
@@ -199,6 +202,50 @@ def keeps_record(stored: Any, restored: Any) -> bool:
     return stored == restored
 
 
+def holds_declared_types(value: Any, declared: Any) -> bool:
+    """Whether ``value`` is what its field declares: a number where a number is kept, text where text is.
+
+    The codec passes a plain value through as it finds it, so a sealed record
+    can carry text or a flag in a money field. Such a record would be applied
+    and then fail the first time the figure is used. A whole number is a
+    number; a flag is not. A field declared ``Any``, and the inside of a
+    plain ``Dict`` or ``List``, is not looked into.
+    """
+    if declared is Any or isinstance(declared, (str, typing.TypeVar)):
+        return True
+    if declared is type(None):
+        return value is None
+    origin = typing.get_origin(declared)
+    if origin is typing.Union or origin is types.UnionType:
+        return any(holds_declared_types(value, option) for option in typing.get_args(declared))
+    if dataclasses.is_dataclass(declared):
+        if not isinstance(value, declared):
+            return False
+        hints = typing.get_type_hints(declared)
+        return all(
+            holds_declared_types(getattr(value, item.name), hints.get(item.name, Any))
+            for item in dataclasses.fields(declared)
+        )
+    if isinstance(declared, type) and issubclass(declared, Enum):
+        return isinstance(value, declared)
+    if declared is float:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if declared is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if declared is str or declared is bool:
+        return isinstance(value, declared)
+    container = origin or declared
+    if container is list:
+        inner = typing.get_args(declared)
+        return isinstance(value, list) and all(holds_declared_types(item, inner[0]) for item in value if inner)
+    if container is dict:
+        inner = typing.get_args(declared)
+        return isinstance(value, dict) and (
+            len(inner) != 2 or all(holds_declared_types(item, inner[1]) for item in value.values())
+        )
+    return True
+
+
 def restore_book_records(
     stored_section: Any,
     record_format: str,
@@ -252,6 +299,8 @@ def restore_savings_account(record: Dict[str, Any]) -> "SavingsAccount":
     account = from_jsonable(SavingsAccount, record)
     if not isinstance(account, SavingsAccount):
         raise ValueError(DOES_NOT_RESTORE)
+    if not holds_declared_types(account, SavingsAccount):
+        raise TypeError(DOES_NOT_RESTORE)
     # ``__post_init__`` stamps the time of construction.
     if "updated_at" in record:
         account.updated_at = record["updated_at"]

@@ -1583,9 +1583,10 @@ Environment variables commonly used:
   `algo_trading_service.orders` (`_apply_loaded_trading_records` in
   `load_ledger_data` and again in `sync_loaded_algo_data`). A record
   already in the service is kept. A record that is not a sealed record,
-  has another format, fails its checksum, sits under another id, or does
-  not decode to the same values (a field this version would drop counts)
-  is not applied: it is kept as read in `withheld_accounts` /
+  has another format, fails its checksum, sits under another id, does
+  not decode to the same values (a field this version would drop counts),
+  or holds text, a flag, or nothing where the dataclass declares a number
+  (`holds_declared_types`; a whole number is a number) is not applied: it is kept as read in `withheld_accounts` /
   `withheld_orders` and every save writes it back unchanged. A withheld
   account id is not opened again (`SavingsAccountWithheld`, 409 on
   `POST /api/savings/create-account`) and a new order never takes a
