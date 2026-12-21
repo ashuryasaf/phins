@@ -1588,6 +1588,9 @@ class AlgoTradingService:
         side = str(side or "").strip().lower()
         if side not in ("buy", "sell"):
             raise ValueError("side must be buy or sell")
+        signal_id = kwargs.get('signal_id')
+        if signal_id is not None and not isinstance(signal_id, str):
+            raise ValueError("signal_id must be a string")
         
         # ``quote`` is the dated live quote a customer's manual trade is priced
         # from. A bot order has none and reads the price book.
@@ -1627,7 +1630,7 @@ class AlgoTradingService:
             stop_loss=stop_loss,
             take_profit=take_profit,
             strategy=kwargs.get('strategy'),
-            signal_id=kwargs.get('signal_id')
+            signal_id=signal_id
         )
         
         self.orders[order.order_id] = order

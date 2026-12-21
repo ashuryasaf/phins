@@ -66128,6 +66128,11 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'side must be buy or sell'}).encode('utf-8'))
                     return
+                signal_id = data.get('signal_id')
+                if signal_id is not None and not isinstance(signal_id, str):
+                    self._set_json_headers(400)
+                    self.wfile.write(json.dumps({'error': 'signal_id must be a string'}).encode('utf-8'))
+                    return
 
                 # A manual trade is priced from a dated live quote and from
                 # nothing else. With none, no order is made.
@@ -66146,7 +66151,7 @@ For claims or questions, please contact:
                     order_type=OrderType.MARKET,
                     stop_loss_pct=float(data.get('stop_loss_pct', 5)),
                     take_profit_pct=float(data.get('take_profit_pct', 10)),
-                    signal_id=data.get('signal_id'),
+                    signal_id=signal_id,
                     quote=quote,
                 )
                 

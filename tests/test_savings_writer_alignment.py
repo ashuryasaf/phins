@@ -5541,3 +5541,81 @@ def test_invest_peel_and_deposit_undo_hold_book_lock(monkeypatch):
         portal.INVESTMENT_ACCOUNTS.pop(customer_id, None)
         for key in [key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == customer_id]:
             portal.TRANSACTION_LEDGER.pop(key, None)
+
+
+def test_non_string_signal_id_is_rejected_before_creating_an_order(monkeypatch):
+    import web_portal.server as portal
+    from services.algo_trading_service import OrderType
+
+    _keep_injected_portal_state()
+    customer_id = "CUST-SIGID-1"
+    token = "phins_sigid_token"
+    as_owner = _trade_session(portal, token, "customer", customer_id)
+    account = portal.portfolio_service.create_savings_account(customer_id, "POL-SIGID-1", 0.0)
+    account.balance = 500.0
+    orders_before = set(portal.algo_trading_service.orders)
+    monkeypatch.setattr(portal, "customer_trade_quote", lambda sym: _live_quote(sym, 50.0))
+
+    try:
+        for bad_signal_id in (123, 12.5, True, ["SIG-1"], {"id": "SIG-1"}):
+            with pytest.raises(ValueError, match="signal_id must be a string"):
+                portal.algo_trading_service.create_order(
+                    account_id=account.account_id,
+                    symbol="BTC",
+                    side="buy",
+                    amount=50.0,
+                    order_type=OrderType.MARKET,
+                    signal_id=bad_signal_id,
+                    quote=_live_quote("BTC", 50.0),
+                )
+
+            status, body = _post_json(
+                "/api/algo/trade",
+                {
+                    "account_id": account.account_id,
+                    "customer_id": customer_id,
+                    "symbol": "BTC",
+                    "side": "buy",
+                    "amount": 50.0,
+                    "signal_id": bad_signal_id,
+                },
+                headers=as_owner,
+            )
+            assert status == 400
+            assert "signal_id" in body.get("error", "")
+
+        assert set(portal.algo_trading_service.orders) == orders_before
+        assert account.balance == pytest.approx(500.0)
+        assert account.assets == []
+
+        status, body = _post_json(
+            "/api/algo/trade",
+            {
+                "account_id": account.account_id,
+                "customer_id": customer_id,
+                "symbol": "BTC",
+                "side": "buy",
+                "amount": 50.0,
+                "signal_id": "SIG-123",
+            },
+            headers=as_owner,
+        )
+        assert status == 200 and body.get("success") is True, body
+        order_id = body["order"]["order_id"]
+        exported = portal.algo_trading_service.export_order_records()
+        _, restarted_algo = _trading_books()
+        assert restarted_algo.restore_order_records({order_id: exported[order_id]}) == {
+            "restored": 1,
+            "kept_live": 0,
+            "withheld": {},
+        }
+        assert restarted_algo.orders[order_id].signal_id == "SIG-123"
+    finally:
+        portal.SESSIONS.pop(token, None)
+        portal.portfolio_service.accounts.pop(account.account_id, None)
+        for order_id in set(portal.algo_trading_service.orders) - orders_before:
+            portal.algo_trading_service.orders.pop(order_id, None)
+        portal.INVESTMENT_ACCOUNTS.pop(customer_id, None)
+        for key in [key for key, row in portal.TRANSACTION_LEDGER.items() if row.get("customer_id") == customer_id]:
+            portal.TRANSACTION_LEDGER.pop(key, None)
+
