@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 from collections import deque
 import json
+import threading
 
 # Import advanced market data service
 try:
@@ -358,6 +359,9 @@ class TradingBot:
             self.profit_factor = round(gross_profit / gross_loss, 2)
         elif gross_profit > 0:
             self.profit_factor = 99.99  # Cap at high value
+
+
+_ORDER_ID_LOCK = threading.Lock()
 
 
 class AlgoTradingService:
@@ -1475,6 +1479,15 @@ class AlgoTradingService:
         
         return results
     
+    def _new_order_id(self) -> str:
+        """An id no listed order has, so a new order never takes the place of one."""
+        base = f"ORD-{datetime.now().strftime('%Y%m%d%H%M%S')}-{random.randint(1000,9999)}"
+        order_id, attempt = base, 1
+        while order_id in self.orders:
+            attempt += 1
+            order_id = f"{base}-{attempt}"
+        return order_id
+
     def create_order(self, account_id: str, symbol: str, side: str, amount: float,
                      order_type: OrderType = OrderType.MARKET, **kwargs) -> TradeOrder:
         """Create a new trade order"""
@@ -1511,21 +1524,23 @@ class AlgoTradingService:
             else:
                 take_profit = price * (1 - kwargs['take_profit_pct'] / 100)
         
-        order = TradeOrder(
-            order_id=f"ORD-{datetime.now().strftime('%Y%m%d%H%M%S')}-{random.randint(1000,9999)}",
-            account_id=account_id,
-            symbol=symbol,
-            order_type=order_type,
-            side=side,
-            quantity=quantity,
-            price=price,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
-            strategy=kwargs.get('strategy'),
-            signal_id=kwargs.get('signal_id')
-        )
-        
-        self.orders[order.order_id] = order
+        # The id is chosen and the order is listed in one step, so two orders
+        # made in the same second cannot end up under one id.
+        with _ORDER_ID_LOCK:
+            order = TradeOrder(
+                order_id=self._new_order_id(),
+                account_id=account_id,
+                symbol=symbol,
+                order_type=order_type,
+                side=side,
+                quantity=quantity,
+                price=price,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                strategy=kwargs.get('strategy'),
+                signal_id=kwargs.get('signal_id')
+            )
+            self.orders[order.order_id] = order
         
         # Auto-execute market orders
         if order_type == OrderType.MARKET:

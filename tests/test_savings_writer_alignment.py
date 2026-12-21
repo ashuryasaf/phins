@@ -4519,6 +4519,76 @@ def test_the_algo_recorder_moves_the_balance_record_the_books_hold_after_the_row
     assert set(balances) == {owner} and list(transactions.values())[-1]["metadata"]["balance_updated"] is False
 
 
+def test_two_orders_made_in_the_same_second_do_not_share_an_id_and_each_gets_its_balance_row(monkeypatch):
+    """An order id is a second and a four-digit draw. The same draw in the same second is not given out twice."""
+    import datetime as real_datetime
+    import services.algo_trading_service as algo_module
+    from services.algo_trading_service import AlgoTradingService
+    from services.investment_portfolio_service import InvestmentPortfolioService
+
+    class OneSecond(real_datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 21, 9, 30, 0)
+
+    monkeypatch.setattr(algo_module, "datetime", OneSecond)
+    monkeypatch.setattr(algo_module.random, "randint", lambda low, high: 4321)
+    savings = InvestmentPortfolioService()
+    algo = AlgoTradingService(savings)
+    owner = "CUST-SAMEID-1"
+    account = savings.create_savings_account(owner, "POL-SAMEID-1", 0.0)
+    account.balance = 1000.0
+    quote = {"ok": True, "symbol": "BTC", "price": 50.0, "date": "2026-12-21", "time": "09:30:00",
+             "quoted_at": "2026-12-21T09:30:00+00:00", "as_of": "2026-12-21T09:30:01+00:00",
+             "source": "test", "asset_class": "crypto"}
+    placed = [algo.create_order(account.account_id, "BTC", "buy", amount, quote=quote) for amount in (100.0, 50.0, 25.0)]
+    base = "ORD-20261221093000-4321"
+    assert [order.order_id for order in placed] == [base, base + "-2", base + "-3"]
+    assert list(algo.orders) == [base, base + "-2", base + "-3"]
+    assert [algo.orders[order.order_id] is order for order in placed] == [True, True, True]
+    assert [order.status.value for order in placed] == ["executed"] * 3
+
+    # Each order gets its own balance row, so each one's move is on the algo balance.
+    from services.unified_balance_service import UnifiedBalanceService
+    transactions, nft = {}, {}
+
+    def record(customer_id, tx_type, amount, description, metadata=None):
+        tx_id = f"TX-{len(transactions) + 1}"
+        _trail_row(transactions, nft, tx_id, customer_id, tx_type, amount, metadata or {},
+                   f"2026-12-21T09:30:{len(transactions):02d}")
+        return transactions[tx_id]
+
+    service = UnifiedBalanceService({}, {}, transactions, nft, record, None, algo_trading_service=algo)
+    service.algo_trading_balances = {owner: {"available": 500.0, "in_positions": 0.0, "total_pnl": 0.0}}
+    for order in placed:
+        assert service.record_listed_algo_order(owner, order.order_id, {account.account_id: owner}.get)["success"] is True
+    assert [row["metadata"]["order_id"] for row in transactions.values()] == [base, base + "-2", base + "-3"]
+    assert service.algo_trading_balances[owner] == {"available": 325.0, "in_positions": 175.0, "total_pnl": 0.0}
+
+    # Orders made at the same moment on several threads still get an id each: the id is chosen and
+    # the order is listed in one step, however long the order takes to make.
+    import threading
+    import time
+    make_order = algo_module.TradeOrder
+
+    def slow_order(**fields):
+        time.sleep(0.01)
+        return make_order(**fields)
+
+    monkeypatch.setattr(algo_module, "TradeOrder", slow_order)
+    made = []
+
+    def place():
+        made.append(algo.create_order(account.account_id, "BTC", "buy", 1.0, quote=quote).order_id)
+
+    callers = [threading.Thread(target=place) for _ in range(12)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join()
+    assert len(set(made)) == 12 and len(algo.orders) == 15 and set(made) <= set(algo.orders)
+
+
 def test_the_algo_recorder_route_is_the_owners_and_reads_the_figures_from_the_order_list(monkeypatch):
     import copy
     import web_portal.server as portal
