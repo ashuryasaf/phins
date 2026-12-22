@@ -8223,3 +8223,215 @@ def test_a_query_figure_that_is_not_finite_is_read_as_absent(nan_books):
     for bad in NOT_FINITE_VALUES + (10 ** 400,):
         assert delivery._float(bad) is None and _money(bad) == 0.0
     assert delivery._float("12.5") == 12.5 and _money("12.345") == 12.35 and _money(None) == 0.0
+
+
+CLEANUP_ROUTE = "/api/admin/cleanup-customer-pipeline"
+ADMIN_ONLY = {"error": "Unauthorized. Admin access required."}
+NOT_YOUR_CREDIT = {"error": "Access denied - you can only modify your own billing credit"}
+
+
+def _cleanup_books(portal, keep, other):
+    """A customer to keep and another whose application, policy and claim are older than the cut-off."""
+    portal.INVESTMENT_ACCOUNTS[keep] = {"balance": 100.0, "deposits": [], "balance_is_unallocated_cash": True}
+    portal.UNDERWRITING_APPLICATIONS["UW-CLEAN-1"] = {
+        "id": "UW-CLEAN-1", "customer_id": other, "status": "pending", "submitted_date": "2000-06-01T10:00:00"}
+    portal.POLICIES["POL-CLEAN-1"] = {
+        "id": "POL-CLEAN-1", "customer_id": other, "status": "active", "created_at": "2000-06-01T10:00:00"}
+    portal.CLAIMS["CLM-CLEAN-1"] = {
+        "id": "CLM-CLEAN-1", "customer_id": other, "policy_id": "POL-CLEAN-1", "claimed_amount": 1200.0,
+        "status": "pending", "filed_date": "2000-06-01T10:00:00"}
+    portal.CLAIMS["CLM-CLEAN-2"] = {
+        "id": "CLM-CLEAN-2", "customer_id": keep, "claimed_amount": 300.0, "status": "pending",
+        "filed_date": "2000-06-01T10:00:00"}
+
+
+def _drop_cleanup_books(portal, keep, other):
+    portal.INVESTMENT_ACCOUNTS.pop(keep, None)
+    for store in (portal.UNDERWRITING_APPLICATIONS, portal.POLICIES, portal.CLAIMS, portal.TRANSACTION_LEDGER,
+                  portal.NFT_LEDGER):
+        for key in [key for key, row in list(store.items())
+                    if isinstance(row, dict) and row.get("customer_id") in (keep, other)]:
+            store.pop(key, None)
+
+
+def test_the_pipeline_cleanup_is_run_only_by_an_admin(monkeypatch):
+    """The /api/admin/ prefix lets staff and a caller with no session reach the route; the route asks for admin."""
+    import copy
+
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    keep, other = "CUST-CLEAN-1", "CUST-CLEAN-2"
+    _cleanup_books(portal, keep, other)
+    staff = ("claims", "claims_adjuster", "underwriter", "accountant", "actuary", "compliance", "founder", "media")
+    callers = {role: _trade_session(portal, f"phins_clean_{role}", role) for role in staff + ("admin", "agent")}
+    callers["customer"] = _trade_session(portal, "phins_clean_customer", "customer", keep)
+    saves = []
+    monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: saves.append(1))
+
+    def books():
+        return copy.deepcopy((
+            {key: dict(row) for key, row in portal.UNDERWRITING_APPLICATIONS.items()},
+            {key: dict(row) for key, row in portal.POLICIES.items()},
+            {key: dict(row) for key, row in portal.CLAIMS.items()},
+            dict(portal.INVESTMENT_ACCOUNTS[keep]),
+            sum(1 for row in portal.TRANSACTION_LEDGER.values() if row.get("customer_id") == keep)))
+
+    as_opened = books()
+    requests = (
+        {"customer_id": keep, "cutoff_date": "2001-01-01", "investment_adjustment": -40,
+         "create_new_application": True},
+        # The body the route runs with when the caller sends nothing.
+        {},
+    )
+    try:
+        for request in requests:
+            # No session: the prefix check leaves this caller to the route.
+            assert _post_json(CLEANUP_ROUTE, request) == (403, ADMIN_ONLY), request
+            for role in staff:
+                assert _post_json(CLEANUP_ROUTE, request, headers=callers[role]) == (403, ADMIN_ONLY), (role, request)
+            for role in ("customer", "agent"):
+                status, body = _post_json(CLEANUP_ROUTE, request, headers=callers[role])
+                assert (status, body.get("error")) == (403, "Access denied"), (role, request)
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for request in requests:
+            assert _post_json(CLEANUP_ROUTE, request) == (403, ADMIN_ONLY), request
+            assert _post_json(CLEANUP_ROUTE, request, headers=callers["claims"]) == (403, ADMIN_ONLY), request
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", True)
+        assert books() == as_opened and saves == []
+
+        # The admin still runs it, with the result it had.
+        status, body = _post_json(CLEANUP_ROUTE, dict(requests[0], create_new_application=False),
+                                  headers=callers["admin"])
+        assert status == 200 and body["success"] is True, body
+        assert body["removed"] == {"applications": 1, "claims": 2, "policies": 1, "customers": 0}
+        assert body["investment_adjustment"] == {"old_balance": 100.0, "adjustment": -40.0, "new_balance": 60.0}
+        assert portal.INVESTMENT_ACCOUNTS[keep]["balance"] == 60.0 and saves
+        assert not {"UW-CLEAN-1"} & set(portal.UNDERWRITING_APPLICATIONS)
+        assert not {"POL-CLEAN-1"} & set(portal.POLICIES)
+        assert not {"CLM-CLEAN-1", "CLM-CLEAN-2"} & set(portal.CLAIMS)
+    finally:
+        for token in [token for token in portal.SESSIONS if token.startswith("phins_clean_")]:
+            portal.SESSIONS.pop(token, None)
+        _drop_cleanup_books(portal, keep, other)
+
+
+def _credit_books(monkeypatch, portal, owner, other, credit=20.0):
+    """A billing credit and two outstanding bills for the owner, and one bill for another customer."""
+    from services.billing_credit_service import CreditType
+
+    service = portal.billing_credit_service
+    bills = {"first": "BILL-CREDIT-GATE-1", "second": "BILL-CREDIT-GATE-2", "theirs": "BILL-CREDIT-GATE-3"}
+    for name, bill_id in bills.items():
+        holder = other if name == "theirs" else owner
+        portal.BILLING[bill_id] = {"id": bill_id, "customer_id": holder, "amount": 15.0, "amount_due": 15.0,
+                                   "amount_paid": 0.0, "status": "outstanding"}
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    service.create_credit(owner, credit, CreditType.OVERPAYMENT, reason="Overpaid a bill")
+    return bills
+
+
+def _drop_credit_books(portal, customers, bills):
+    service = portal.billing_credit_service
+    for customer_id in customers:
+        for credit_id in service._customer_credits.pop(customer_id, []):
+            service._credits.pop(credit_id, None)
+    service._credit_transactions[:] = [row for row in service._credit_transactions
+                                       if row.get("customer_id") not in customers]
+    for bill_id in bills.values():
+        portal.BILLING.pop(bill_id, None)
+    for store in (portal.TRANSACTION_LEDGER, portal.NFT_LEDGER):
+        for key in [key for key, row in list(store.items())
+                    if isinstance(row, dict) and row.get("customer_id") in customers]:
+            store.pop(key, None)
+
+
+def test_a_billing_credit_is_applied_only_by_its_customer_or_by_staff(monkeypatch):
+    import copy
+
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-GATE-1", "CUST-CREDIT-GATE-2"
+    path = "/api/billing/credits/apply-to-bill"
+    service = portal.billing_credit_service
+    bills = _credit_books(monkeypatch, portal, owner, other)
+    callers = _payment_gate_sessions(portal, owner, other)
+    rows, record = [], portal.record_transaction
+
+    def _recorded(customer_id, tx_type, amount, *args, **kwargs):
+        rows.append((customer_id, tx_type, amount))
+        return record(customer_id, tx_type, amount, *args, **kwargs)
+
+    monkeypatch.setattr(portal, "record_transaction", _recorded)
+
+    def books():
+        return copy.deepcopy((
+            service.get_customer_credit_balance(owner)["total_with_interest"],
+            {bill_id: dict(portal.BILLING[bill_id]) for bill_id in bills.values()},
+            len(service._credit_transactions)))
+
+    as_opened = books()
+    assert as_opened[0] == 20.0
+    named = {"customer_id": owner, "bill_id": bills["first"]}
+    try:
+        for request in (named, dict(named, amount=5)):
+            for caller in ("other", "blank"):
+                assert _post_json(path, request, headers=callers[caller]) == (403, NOT_YOUR_CREDIT), (caller, request)
+            assert _post_json(path, request, headers=callers["agent"]) == (403, {"error": "Access denied"}), request
+        # A customer nobody holds is refused the same way, so the answer does not say who has a credit.
+        assert _post_json(path, dict(named, customer_id="CUST-NOT-THERE"), headers=callers["other"]) == (
+            403, NOT_YOUR_CREDIT)
+        # The caller's own customer is the one named when the request names none.
+        status, body = _post_json(path, {"bill_id": bills["first"]}, headers=callers["other"])
+        assert (status, body["error"]) == (400, "Bill does not belong to this customer"), body
+        assert books() == as_opened and rows == []
+
+        # Signed out, outside test mode.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for customer_id in (owner, "CUST-NOT-THERE"):
+            assert _post_json(path, dict(named, customer_id=customer_id)) == (401, {"error": "Unauthorized"})
+        # A request that names no customer or no bill is answered as before.
+        for request in ({"bill_id": bills["first"]}, {"customer_id": owner}):
+            assert _post_json(path, request) == (400, {"error": "customer_id and bill_id are required"}), request
+        assert books() == as_opened and rows == []
+
+        # The customer applies their own credit.
+        status, body = _post_json(path, dict(named, amount=5), headers=callers["owner"])
+        assert status == 200 and (body["amount_applied"], body["bill_status"], body["new_credit_balance"]) == (
+            5.0, "partial", 15.0), body
+        # Staff who work the billing book apply it for the customer, on that customer's bill.
+        status, body = _post_json(path, {"customer_id": owner, "bill_id": bills["second"], "amount": 10},
+                                  headers=callers["accountant"])
+        assert status == 200 and (body["amount_applied"], body["bill_status"], body["new_credit_balance"]) == (
+            10.0, "partial", 5.0), body
+        status, body = _post_json(path, named, headers=callers["admin"])
+        assert status == 200 and (body["amount_applied"], body["bill_status"], body["new_credit_balance"]) == (
+            5.0, "partial", 0.0), body
+        assert rows == [(owner, "credit_applied", 5.0), (owner, "credit_applied", 10.0),
+                        (owner, "credit_applied", 5.0)]
+        # A credit is not spent on another customer's bill, by anyone.
+        status, body = _post_json(path, {"customer_id": owner, "bill_id": bills["theirs"]}, headers=callers["admin"])
+        assert (status, body["error"]) == (400, "Bill does not belong to this customer"), body
+        assert portal.BILLING[bills["theirs"]] == as_opened[1][bills["theirs"]]
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_billing_credit_route_with_no_session_still_answers_in_test_mode(monkeypatch):
+    """The harness calls customer routes with no token; that stays open only while PHINS_TEST_MODE is on."""
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-CREDIT-PROBE-1", "CUST-CREDIT-PROBE-2"
+    bills = _credit_books(monkeypatch, portal, owner, other)
+    try:
+        assert portal.PHINS_TEST_MODE
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["first"]})
+        assert status == 200 and (body["amount_applied"], body["bill_status"]) == (15.0, "paid"), body
+    finally:
+        _drop_credit_books(portal, (owner, other), bills)
