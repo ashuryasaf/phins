@@ -7919,15 +7919,18 @@ def test_a_risk_upload_writes_no_score_or_cover_that_is_not_a_finite_number(nan_
         for literal in NOT_FINITE_TEXT:
             nan_books["reset"]()
             figure = json.loads(literal)
+            on_file = portal.UNDERWRITING_APPLICATIONS["UW-NAN-1"]
+            kept = (on_file.get("risk_score"), on_file.get("coverage_amount"))
             # The bulk sheet: an application that is on file keeps its figures, and a new row takes the defaults.
             status, body = _send_raw("/api/risk-dashboard/upload", json.dumps([
                 {"application_id": "UW-NAN-1", "risk_score": figure, "coverage_amount": figure},
                 {"application_id": "UW-NAN-NEW", "risk_score": figure, "coverage": figure}]), admin)
             assert status == 201 and body["errors"] == [], body
             on_file = portal.UNDERWRITING_APPLICATIONS["UW-NAN-1"]
-            assert "risk_score" not in on_file and on_file["coverage_amount"] == 100000
+            assert (on_file.get("risk_score"), on_file.get("coverage_amount")) == kept and kept[1] == 100000
             added = portal.UNDERWRITING_APPLICATIONS.pop("UW-NAN-NEW")
-            assert (added["risk_score"], added["coverage_amount"]) == (50, 0)
+            # The database keeps a score as text, so both are compared as numbers.
+            assert (float(added["risk_score"]), float(added["coverage_amount"])) == (50.0, 0.0)
 
             # The per-customer sheet names the row it does not take.
             status, body = _send_raw("/api/risk-assessment/upload", json.dumps({
@@ -7941,7 +7944,7 @@ def test_a_risk_upload_writes_no_score_or_cover_that_is_not_a_finite_number(nan_
             {"application_id": "UW-NAN-1", "risk_score": "72.5", "coverage_amount": "250000"}]), admin)
         assert status == 201, body
         on_file = portal.UNDERWRITING_APPLICATIONS["UW-NAN-1"]
-        assert (on_file["risk_score"], on_file["coverage_amount"]) == (72.5, 250000.0)
+        assert (float(on_file["risk_score"]), float(on_file["coverage_amount"])) == (72.5, 250000.0)
     finally:
         for key in set(portal.UNDERWRITING_APPLICATIONS) - applications - {"UW-NAN-1"}:
             portal.UNDERWRITING_APPLICATIONS.pop(key, None)
