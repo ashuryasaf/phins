@@ -772,6 +772,76 @@ class TestBillingCreditService:
         assert [actions[-1] for _free, actions in seen] == [
             'create', 'withdraw', 'transfer_to_wallet', 'apply_to_bill', 'create']
 
+    def test_the_credit_lock_is_not_held_while_waiting_for_a_bill_or_a_wallet(self, credit_service,
+                                                                              health_wallets):
+        """A bill or a wallet row is locked before the credit book, never after it.
+
+        A payment holds its bill (or a wallet row) while it saves, and the
+        save reads the credit book under the credit lock. A spend that held
+        the credit lock while it waited for that bill or wallet would stop
+        both.
+        """
+        import threading
+        from services.billing_credit_service import CreditType
+        from services.savings_pipeline_service import account_book_lock, named_row_lock
+
+        credit_service._notify_credit_available = lambda *args, **kwargs: None
+        credit_service.create_credit('CUST-001', 80.00, CreditType.OVERPAYMENT, 'Credit')
+        waits = (
+            (named_row_lock('bill:BILL-001'), lambda: credit_service.apply_to_bill('CUST-001', 'BILL-001', 10.00)),
+            (named_row_lock('bill:BILL-002'),
+             lambda: credit_service.validate_customer_billing('CUST-001', auto_create_credits=True)),
+            (account_book_lock(health_wallets['CUST-001']),
+             lambda: credit_service.transfer_to_wallet('CUST-001', 10.00)),
+        )
+        for held, spend in waits:
+            done = []
+            with held:
+                waiting = threading.Thread(target=lambda: done.append(spend()))
+                waiting.start()
+                waiting.join(0.5)
+                assert waiting.is_alive() and done == []
+                # The save's read of the book goes through.
+                assert credit_service._lock.acquire(timeout=5)
+                credit_service._lock.release()
+            waiting.join(20)
+            assert len(done) == 1
+
+    def test_a_bill_is_marked_under_its_lock(self, policies_data, customers_data):
+        import threading
+        from services.billing_credit_service import BillingCreditService
+        from services.savings_pipeline_service import named_row_lock
+
+        marks = []
+
+        class Billing(dict):
+            def __setitem__(self, key, row):
+                if isinstance(row, dict) and row.get('credit_issued'):
+                    free = []
+                    lock = named_row_lock(f'bill:{key}')
+
+                    def take():
+                        free.append(lock.acquire(timeout=0.5))
+                        if free[0]:
+                            lock.release()
+
+                    other = threading.Thread(target=take)
+                    other.start()
+                    other.join(20)
+                    marks.append((key, free[0]))
+                dict.__setitem__(self, key, row)
+
+        billing = Billing({'BILL-LOCKED': {
+            'bill_id': 'BILL-LOCKED', 'customer_id': 'CUST-001', 'policy_id': 'POL-001', 'amount': 150.00,
+            'amount_due': 150.00, 'amount_paid': 175.00, 'status': 'paid'}})
+        service = BillingCreditService(
+            billing_data=billing, policies_data=policies_data, customers_data=customers_data, health_wallets={})
+        service._notify_credit_available = lambda *args, **kwargs: None
+        service.validate_customer_billing('CUST-001', auto_create_credits=True)
+
+        assert billing['BILL-LOCKED']['credit_issued'] == {'overpayment': 25.0}
+        assert marks == [('BILL-LOCKED', False)]
+
     def test_a_bill_is_marked_only_after_its_credit_is_stored(self, credit_service, billing_data):
         """Marked first, a bill whose credit was then lost said credited for good."""
         from services.billing_credit_service import CreditType
