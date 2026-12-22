@@ -5,6 +5,7 @@ Handles payment processing, transaction logging, and fraud detection
 """
 import json
 import logging
+import math
 import uuid
 import hashlib
 import hmac
@@ -367,7 +368,18 @@ class BillingEngine:
         transaction_id = f"TXN-{datetime.now().strftime('%Y%m%d')}-{secrets.token_hex(8)}"
         
         try:
-            # Amount validation
+            # Amount validation. NaN is not below zero or above the limit,
+            # and it is refused before a transaction row is written for it.
+            try:
+                amount_is_finite = math.isfinite(amount)
+            except (TypeError, ValueError, OverflowError):
+                amount_is_finite = True  # not a number at all: refused below, as before
+            if not amount_is_finite:
+                return {
+                    'success': False,
+                    'transaction_id': transaction_id,
+                    'error': 'Amount must be a number',
+                }
             if amount <= 0:
                 raise ValueError("Amount must be positive")
             
@@ -491,6 +503,12 @@ class BillingEngine:
             return {'success': False, 'error': 'Cannot refund non-successful transaction'}
         
         refund_amount = amount or transaction['amount']
+        try:
+            refund_is_finite = math.isfinite(refund_amount)
+        except (TypeError, ValueError, OverflowError):
+            refund_is_finite = True  # not a number at all: the comparison below raises, as before
+        if not refund_is_finite:
+            return {'success': False, 'error': 'Refund amount must be a number'}
         
         if refund_amount > transaction['amount']:
             logger.debug(

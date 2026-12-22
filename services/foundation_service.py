@@ -28,7 +28,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 import uuid
 
+from services.agent_helpers import is_finite_number
+
 logger = logging.getLogger('phins.foundation')
+
+NOT_A_NUMBER = {"success": False, "error": "Amount must be a number"}
 
 # Import persistence and billing integration services
 try:
@@ -1407,6 +1411,8 @@ class FoundationService:
         if not fund or fund['foundation_id'] != foundation_id:
             return {"success": False, "error": "Fund not found"}
         
+        if not is_finite_number(amount):
+            return dict(NOT_A_NUMBER)
         if amount <= 0:
             return {"success": False, "error": "Contribution amount must be positive"}
         
@@ -2015,6 +2021,9 @@ and determine result with comprehensive decision record"""
         if not fund or fund['foundation_id'] != foundation_id:
             return {"success": False, "error": "Fund not found"}
         
+        if not is_finite_number(amount):
+            return dict(NOT_A_NUMBER)
+
         # Check claim amount vs fund balance
         max_claim_pct = fund.get('max_claim_percentage', 25.0)
         max_claim_amount = fund['balance'] * (max_claim_pct / 100)
@@ -2128,6 +2137,8 @@ and determine result with comprehensive decision record"""
         amount = approved_amount or claim['amount_requested']
         fund = self._funds.get(claim['fund_id'])
         
+        if not is_finite_number(amount):
+            return dict(NOT_A_NUMBER)
         if amount > fund['balance']:
             return {"success": False, "error": "Insufficient fund balance"}
         
@@ -2960,6 +2971,8 @@ and determine result with comprehensive decision record"""
         # Validate minimum contribution
         settings = foundation.get('settings', {})
         min_contribution = settings.get('contribution_rules', {}).get('min_amount', 1.0)
+        if not is_finite_number(amount):
+            return dict(NOT_A_NUMBER)
         if amount < min_contribution:
             return {"success": False, "error": f"Minimum contribution is ${min_contribution}"}
         
@@ -3239,6 +3252,8 @@ and determine result with comprehensive decision record"""
         Returns:
             Deposit result
         """
+        if not is_finite_number(amount):
+            return dict(NOT_A_NUMBER)
         if amount <= 0:
             return {"success": False, "error": "Amount must be positive"}
         

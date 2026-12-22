@@ -33,6 +33,7 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 import json
 
+from services.agent_helpers import is_finite_number
 from services.hydrated_store import from_jsonable, to_jsonable
 from services.market_data_service import no_live_price, quote_stamp
 
@@ -515,6 +516,8 @@ class InvestmentPortfolioService:
         account = self.accounts.get(account_id)
         if not account:
             return {"success": False, "error": "Account not found"}
+        if not is_finite_number(amount):
+            return {"success": False, "error": "Amount must be a number"}
         
         account.balance += amount
         transaction = {
@@ -536,6 +539,8 @@ class InvestmentPortfolioService:
         account = self.accounts.get(account_id)
         if not account:
             return {"success": False, "error": "Account not found"}
+        if not is_finite_number(amount):
+            return {"success": False, "error": "Amount must be a number"}
         
         if amount > account.balance:
             return {"success": False, "error": "Insufficient funds"}
@@ -585,6 +590,8 @@ class InvestmentPortfolioService:
         account = self.accounts.get(account_id)
         if not account:
             return {"success": False, "error": "Account not found"}
+        if not is_finite_number(amount):
+            return {"success": False, "error": "Amount must be a number"}
         
         if spend_cash and amount > account.balance:
             return {"success": False, "error": "Insufficient funds"}
@@ -664,6 +671,8 @@ class InvestmentPortfolioService:
         asset = next((a for a in account.assets if a.symbol == symbol), None)
         if not asset:
             return {"success": False, "error": f"Asset {symbol} not in portfolio"}
+        if not is_finite_number(quantity):
+            return {"success": False, "error": "Quantity must be a number"}
         
         if quantity > asset.quantity:
             return {"success": False, "error": "Insufficient quantity"}

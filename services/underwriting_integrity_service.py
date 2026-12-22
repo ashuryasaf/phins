@@ -20,6 +20,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import secrets
 from datetime import datetime, timezone
@@ -515,7 +516,11 @@ def apply_premium_adjustment(
     """
     try:
         adj = float(adjustment if adjustment is not None else 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        adj = 0.0
+    # NaN is not below 1 and not above the cap, so the clamp below would turn
+    # it into the largest loading. It is no adjustment, as other junk is.
+    if not math.isfinite(adj):
         adj = 0.0
     if abs(adj) >= 1.0:
         adj = adj / 100.0

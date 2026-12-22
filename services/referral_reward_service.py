@@ -42,6 +42,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -4363,9 +4364,10 @@ def supplier_access(customer_id: str) -> Optional[Dict[str, Any]]:
 
 def _money(value: Any) -> float:
     try:
-        return round(float(value or 0), 2)
-    except (TypeError, ValueError):
+        number = float(value or 0)
+    except (TypeError, ValueError, OverflowError):
         return 0.0
+    return round(number, 2) if math.isfinite(number) else 0.0
 
 
 def _order_sales_fee(order: Dict[str, Any]) -> float:

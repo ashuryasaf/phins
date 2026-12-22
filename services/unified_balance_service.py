@@ -25,6 +25,8 @@ import random
 import hashlib
 import threading
 
+from services.agent_helpers import is_finite_number
+
 
 class UnifiedBalanceService:
     """
@@ -164,6 +166,8 @@ class UnifiedBalanceService:
         Returns:
             Transfer result with transaction details and NFT token
         """
+        if not is_finite_number(amount):
+            return {'success': False, 'error': 'Amount must be a number'}
         if source == 'health_wallet':
             wallet = self.health_wallets.get(customer_id)
             if not isinstance(wallet, dict):
@@ -374,6 +378,8 @@ class UnifiedBalanceService:
         Returns:
             Withdrawal result with transaction details
         """
+        if not is_finite_number(amount):
+            return {'success': False, 'error': 'Amount must be a number'}
         algo_balance = self.algo_trading_balances.get(customer_id)
         if not algo_balance:
             return {'success': False, 'error': 'Algo trading account not found'}

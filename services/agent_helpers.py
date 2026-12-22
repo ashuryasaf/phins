@@ -49,6 +49,20 @@ def safe_float(value: Any, default: float = 0.0, *,
         return default
 
 
+def is_finite_number(value: Any) -> bool:
+    """True when ``value`` is a number that is neither NaN nor an infinity.
+
+    A money check such as ``amount <= 0`` or ``amount > balance`` is false for
+    NaN, so NaN passes it and the balance it is then added to or taken from
+    stops being a number. An infinity passes every limit on one side. Text
+    and ``None`` are not numbers here either.
+    """
+    try:
+        return math.isfinite(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def safe_int(value: Any, default: int = 0, *, via_float: bool = True) -> int:
     """Convert arbitrary values to int without raising.
 

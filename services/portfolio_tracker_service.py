@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 import json
 
+from services.agent_helpers import is_finite_number
 from services.market_data_service import no_live_price, quote_stamp
 
 
@@ -326,6 +327,8 @@ class PortfolioTrackerService:
         left on that row. A flagged ``balance`` is only the unallocated cash,
         so it is not used as the post-transfer total.
         """
+        if not is_finite_number(amount):
+            return {'success': False, 'error': 'Amount must be a number'}
         # The books move only after the ledger call returns, so a failed
         # seal does not leave a credit behind. A debiting call holds the
         # source row lock across the check, the seal, and the credit.
@@ -477,6 +480,8 @@ class PortfolioTrackerService:
         """
         if trade_type not in (TradeType.BUY, TradeType.SELL):
             return {'success': False, 'error': 'Invalid trade type'}
+        if not is_finite_number(amount):
+            return {'success': False, 'error': 'Amount must be a number'}
 
         # Initialize customer data if needed
         if customer_id not in self.positions:
