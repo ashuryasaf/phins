@@ -44,6 +44,8 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 import json
 
+from services.agent_helpers import is_finite_number
+
 
 class AllocationStrategy(str, Enum):
     """AI allocation strategies"""
@@ -289,15 +291,22 @@ def debit_account_balance(account: Dict[str, Any], amount: float) -> Optional[fl
 
     Returns the new balance. Returns None when the row is missing or the
     live balance cannot cover the debit, and leaves that row unchanged.
-    The balance is not taken below zero.
+    The balance is not taken below zero. An amount that is not a finite
+    number is not a debit, and a balance that is not one covers nothing.
     """
     if not isinstance(account, dict):
         return None
-    needed = round(float(amount or 0), 2)
+    needed = float(amount or 0)
+    if not math.isfinite(needed):
+        return None
+    needed = round(needed, 2)
     if needed <= 0:
         return None
     with account_book_lock(account):
-        live = round(float(account.get('balance', 0) or 0), 2)
+        live = float(account.get('balance', 0) or 0)
+        if not math.isfinite(live):
+            return None
+        live = round(live, 2)
         if live + 1e-9 < needed:
             return None
         account['balance'] = round(live - needed, 2)
@@ -308,11 +317,15 @@ def credit_account_balance(account: Dict[str, Any], amount: float) -> Optional[f
     """Add ``amount`` back to a row under its lock.
 
     Used when a debit already landed and a later step in the same request
-    did not. The add is applied to the live balance.
+    did not. The add is applied to the live balance. An amount that is not a
+    finite number is not a credit: the row is left as it is.
     """
     if not isinstance(account, dict):
         return None
-    credit = round(float(amount or 0), 2)
+    credit = float(amount or 0)
+    if not math.isfinite(credit):
+        return None
+    credit = round(credit, 2)
     if credit <= 0:
         return None
     with account_book_lock(account):
@@ -714,6 +727,8 @@ class SavingsPipelineService:
         - If auto_allocate: cash_balance + allocated_amounts == amount
         """
         # Validate deposit
+        if not is_finite_number(amount):
+            return {'success': False, 'error': 'Deposit amount must be a number'}
         if amount <= 0:
             return {'success': False, 'error': 'Deposit amount must be positive'}
         if amount > 1000000:

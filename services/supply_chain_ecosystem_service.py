@@ -480,13 +480,14 @@ class SupplyChainEcosystemService:
 
     @staticmethod
     def _safe_float(value: Any, default: float = 0.0) -> float:
-        """Safely cast a value to float."""
+        """Safely cast a value to float; NaN and the infinities are not a price or an amount."""
         if value is None:
             return default
         try:
-            return float(value)
-        except (TypeError, ValueError):
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
             return default
+        return number if math.isfinite(number) else default
 
     @staticmethod
     def _safe_int(value: Any, default: int = 0) -> int:

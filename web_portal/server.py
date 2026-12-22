@@ -27,6 +27,7 @@ import threading
 import time
 import csv
 import io
+import math
 import tempfile
 import re
 import shutil
@@ -82,7 +83,7 @@ def get_status_lower(item: Dict) -> str:
 # ==============================================================================
 # DATA INTEGRITY: Safe numeric conversion for consistent calculations
 # ==============================================================================
-def safe_float(val, default: float = 0.0) -> float:
+def safe_float(val, default: float = 0.0, *, finite_only: bool = False) -> float:
     """
     Safely convert value to float, handling None, empty strings, and invalid types.
     
@@ -102,13 +103,20 @@ def safe_float(val, default: float = 0.0) -> float:
         safe_float("100.50") -> 100.5
         safe_float(None) -> 0.0
         safe_float("invalid") -> 0.0
+
+    ``finite_only`` is for a number a request sent: ``NaN`` and the
+    infinities then return the default, as text that is not a number does.
+    A stored figure is read without it, so a bad stored value stays visible.
     """
     if val is None:
         return default
     try:
-        return float(val)
-    except (TypeError, ValueError):
+        number = float(val)
+    except (TypeError, ValueError, OverflowError):
         return default
+    if finite_only and not math.isfinite(number):
+        return default
+    return number
 
 
 def safe_int(val, default: int = 0) -> int:
@@ -126,7 +134,7 @@ def safe_int(val, default: int = 0) -> int:
         return default
     try:
         return int(float(val))  # Handle "100.0" string -> 100
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -12116,6 +12124,12 @@ def update_customer_allocation(customer_id: str, allocations: Dict[str, float]) 
     savings_pct = 0.0
     risk_pct = 100.0
     
+    # A percent that is not a finite number passes every sum and limit check
+    # below, because no comparison with NaN is true.
+    for _name, _value in allocations.items():
+        if isinstance(_value, bool) or not isinstance(_value, (int, float)) or not math.isfinite(_value):
+            raise ValueError(f"{_name} must be a number")
+
     # Savings distribution validation
     wallet_pct = allocations.get('wallet_pct', current['wallet_pct'])
     investment_pct = allocations.get('investment_pct', current['investment_pct'])
@@ -19100,6 +19114,7 @@ import base64
 
 from security import auth_tokens as _auth_tokens
 from security.auth_tokens import TokenSecretError
+from security.request_sanitizer import finite_float, non_finite_json_number
 
 # Confidential-document access gate. Static files are served with path-traversal
 # protection only, so the investor plans under /internal/ and the corporate
@@ -26889,6 +26904,58 @@ class PortalHandler(BaseHTTPRequestHandler):
         self._set_json_headers(403)
         self.wfile.write(json.dumps({'error': message}).encode('utf-8'))
         return True
+
+    def _refuse_non_finite_number(self, body: Any) -> bool:
+        """Answer 400 when a JSON body carries a number that is not finite.
+
+        Python reads ``NaN``, ``Infinity`` and ``1e999`` as numbers. A NaN is
+        neither below nor above any limit, so an amount check passes it, and
+        the balance it is added to or taken from is no longer a number.
+        Returns True when the request was answered.
+        """
+        if non_finite_json_number(body) is None:
+            return False
+        self._set_json_headers(400)
+        self.wfile.write(json.dumps(
+            {'error': 'A number in the request is not a finite number'}).encode('utf-8'))
+        return True
+
+    def _finite_number(self, value: Any, key: str) -> Optional[float]:
+        """``value`` as a finite number, for a figure a request sent under ``key``.
+
+        Answers 400 and returns None when it is not one, so the caller returns
+        before it reads or writes a balance.
+        """
+        try:
+            return finite_float(value)
+        except (TypeError, ValueError):
+            self._set_json_headers(400)
+            self.wfile.write(json.dumps({'error': f'{key} must be a number'}).encode('utf-8'))
+            return None
+
+    def _request_number(self, data: Any, key: str, default: Any = 0) -> Optional[float]:
+        """The finite number a request sent under ``key``; 400 and None otherwise."""
+        return self._finite_number(data.get(key, default), key)
+
+    def _order_numbers(self, data: Any, required: Dict[str, Any],
+                       optional: Tuple[str, ...] = ()) -> Optional[Dict[str, Optional[float]]]:
+        """The figures of a broker order, or None once 400 is answered for one that is not a number.
+
+        ``required`` maps each figure to the value used when the request
+        leaves it out; an ``optional`` figure that is absent or empty is None.
+        """
+        numbers: Dict[str, Optional[float]] = {}
+        for key, default in required.items():
+            numbers[key] = self._request_number(data, key, default)
+            if numbers[key] is None:
+                return None
+        for key in optional:
+            numbers[key] = None
+            if data.get(key):
+                numbers[key] = self._finite_number(data[key], key)
+                if numbers[key] is None:
+                    return None
+        return numbers
 
     def _enforce_customer_write(self, target_customer_id: Any, resource: str = 'account',
                                 allow_staff: bool = True) -> bool:
@@ -45715,6 +45782,8 @@ For claims or questions, please contact:
             except (TypeError, ValueError):
                 length = 0
             raw_body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(raw_body):
+                return
             try:
                 factors_body = json.loads(raw_body) if raw_body else {}
             except json.JSONDecodeError:
@@ -45788,6 +45857,8 @@ For claims or questions, please contact:
             except (TypeError, ValueError):
                 length = 0
             raw_body = self.rfile.read(length).decode('utf-8') if length else ''
+            if self._refuse_non_finite_number(raw_body):
+                return
             try:
                 dlv_body = json.loads(raw_body) if raw_body else {}
             except json.JSONDecodeError:
@@ -45817,6 +45888,8 @@ For claims or questions, please contact:
             except (TypeError, ValueError):
                 length = 0
             raw_body = self.rfile.read(length).decode('utf-8') if length else ''
+            if self._refuse_non_finite_number(raw_body):
+                return
             try:
                 agt_body = json.loads(raw_body) if raw_body else {}
             except json.JSONDecodeError:
@@ -45996,6 +46069,8 @@ For claims or questions, please contact:
                     # Parse JSON body
                     length = int(self.headers.get('Content-Length', 0))
                     body = self.rfile.read(length).decode('utf-8') if length else '{}'
+                    if self._refuse_non_finite_number(body):
+                        return
                     try:
                         body_data = json.loads(body)
                     except json.JSONDecodeError:
@@ -46029,6 +46104,8 @@ For claims or questions, please contact:
 
                 length = int(self.headers.get('Content-Length', 0))
                 body = self.rfile.read(length).decode('utf-8') if length else '{}'
+                if self._refuse_non_finite_number(body):
+                    return
                 try:
                     body_data = json.loads(body)
                 except json.JSONDecodeError:
@@ -46060,6 +46137,8 @@ For claims or questions, please contact:
                 user_agent = self.headers.get('User-Agent', '')
                 length = int(self.headers.get('Content-Length', 0))
                 body = self.rfile.read(length).decode('utf-8') if length else '{}'
+                if self._refuse_non_finite_number(body):
+                    return
                 try:
                     body_data = json.loads(body)
                 except json.JSONDecodeError:
@@ -46746,6 +46825,8 @@ For claims or questions, please contact:
             
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             
             try:
                 data = json.loads(body)
@@ -46789,6 +46870,8 @@ For claims or questions, please contact:
             
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             
             try:
                 data = json.loads(body)
@@ -46831,6 +46914,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -46862,6 +46947,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -46914,6 +47001,8 @@ For claims or questions, please contact:
             
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             
             try:
                 data = json.loads(body)
@@ -47013,6 +47102,8 @@ For claims or questions, please contact:
             
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             
             try:
                 data = json.loads(body)
@@ -47070,6 +47161,8 @@ For claims or questions, please contact:
 
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
 
             try:
                 data = json.loads(body)
@@ -47150,6 +47243,8 @@ For claims or questions, please contact:
             
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             
             try:
                 data = json.loads(body)
@@ -47161,20 +47256,20 @@ For claims or questions, please contact:
                     age_min=int(data.get('age_min', 3)),
                     age_max=int(data.get('age_max', 55)),
                     age_distribution=data.get('age_distribution', 'normal'),
-                    age_mean=float(data.get('age_mean', 35.0)),
-                    age_std=float(data.get('age_std', 12.0)),
-                    coverage_min=float(data.get('coverage_min', 50000)),
-                    coverage_max=float(data.get('coverage_max', 2000000)),
+                    age_mean=finite_float(data.get('age_mean', 35.0)),
+                    age_std=finite_float(data.get('age_std', 12.0)),
+                    coverage_min=finite_float(data.get('coverage_min', 50000)),
+                    coverage_max=finite_float(data.get('coverage_max', 2000000)),
                     coverage_distribution=data.get('coverage_distribution', 'log_normal'),
-                    coverage_median=float(data.get('coverage_median', 250000)),
+                    coverage_median=finite_float(data.get('coverage_median', 250000)),
                     policy_term_mode=data.get('policy_term_mode', 'random'),
                     policy_term_fixed=int(data.get('policy_term_fixed', 20)),
                     policy_term_min=int(data.get('policy_term_min', 5)),
                     policy_term_max=int(data.get('policy_term_max', 30)),
-                    male_pct=float(data.get('male_pct', 49.0)),
-                    female_pct=float(data.get('female_pct', 51.0)),
-                    smoker_pct=float(data.get('smoker_pct', 15.0)),
-                    former_smoker_pct=float(data.get('former_smoker_pct', 10.0)),
+                    male_pct=finite_float(data.get('male_pct', 49.0)),
+                    female_pct=finite_float(data.get('female_pct', 51.0)),
+                    smoker_pct=finite_float(data.get('smoker_pct', 15.0)),
+                    former_smoker_pct=finite_float(data.get('former_smoker_pct', 10.0)),
                     ethnicity=data.get('ethnicity', {
                         'caucasian': 60, 'african': 13, 'hispanic': 18, 'asian': 6, 'other': 3
                     })
@@ -47189,7 +47284,7 @@ For claims or questions, please contact:
                 if 'savings_allocation_pct' in data:
                     try:
                         from services.actuarial_service import _pct_auto
-                        raw_pct = float(data.get('savings_allocation_pct') or 0.0)
+                        raw_pct = finite_float(data.get('savings_allocation_pct') or 0.0)
                         params.savings_allocation_pct = _pct_auto(raw_pct)
                     except (TypeError, ValueError):
                         params.savings_allocation_pct = 0.0
@@ -47211,7 +47306,7 @@ For claims or questions, please contact:
                     params.age_curve_id = str(data.get('age_curve_id'))
                 if 'savings_rate' in data:
                     try:
-                        params.savings_rate = max(0.0, float(data.get('savings_rate') or 0.0))
+                        params.savings_rate = max(0.0, finite_float(data.get('savings_rate') or 0.0))
                     except (TypeError, ValueError):
                         params.savings_rate = 0.0
                 elif 'savings_allocation_pct' in data:
@@ -47225,13 +47320,13 @@ For claims or questions, please contact:
                     # actually price savings without changing the new
                     # dashboard's behaviour.
                     try:
-                        raw = float(data.get('savings_allocation_pct') or 0.0)
+                        raw = finite_float(data.get('savings_allocation_pct') or 0.0)
                         params.savings_rate = max(0.0, raw / 100.0 if raw > 1.0 else raw)
                     except (TypeError, ValueError):
                         params.savings_rate = 0.0
                 if 'savings_yield_pct' in data:
                     try:
-                        raw_yield = float(data.get('savings_yield_pct') or 0.0)
+                        raw_yield = finite_float(data.get('savings_yield_pct') or 0.0)
                         # savings_yield_pct IS a percentage knob (0..1 or 0..100),
                         # so the auto-scale is appropriate here.
                         from services.actuarial_service import _pct_auto as _pa
@@ -47288,6 +47383,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0) or 0)
             raw_body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(raw_body):
+                return
             try:
                 payload = json.loads(raw_body or '{}')
             except json.JSONDecodeError:
@@ -47479,6 +47576,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -47551,6 +47650,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -47609,6 +47710,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -47646,6 +47749,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -47686,6 +47791,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -47700,7 +47807,7 @@ For claims or questions, please contact:
                 return
             try:
                 from services.actuarial_service import apply_savings_allocation, _pct_auto
-                raw_pct = float(payload.get('savings_allocation_pct') or 0.0)
+                raw_pct = finite_float(payload.get('savings_allocation_pct') or 0.0)
                 share = _pct_auto(raw_pct)
                 allocation = apply_savings_allocation(simulation, share)
                 self._set_json_headers(200)
@@ -47726,6 +47833,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -47931,6 +48040,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -47970,6 +48081,8 @@ For claims or questions, please contact:
                 return
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length).decode('utf-8') if length else '{}'
+            if self._refuse_non_finite_number(body):
+                return
             try:
                 payload = json.loads(body or '{}')
             except json.JSONDecodeError:
@@ -48000,7 +48113,7 @@ For claims or questions, please contact:
                 # Surface the AUM accumulation also on the risk reference
                 # forecast (matching savings inputs from reserve config).
                 reference = build_risk_reference(
-                    savings_rate=float(payload.get('reference_savings_rate', 0.0) or 0.0) or None,
+                    savings_rate=finite_float(payload.get('reference_savings_rate', 0.0) or 0.0) or None,
                     savings_yield_pct=reserve_cfg.savings_yield_pct,
                     management_fee_pct_of_aum=reserve_cfg.management_fee_pct_of_aum,
                 )
@@ -49984,6 +50097,9 @@ For claims or questions, please contact:
         else:
             body = body_bytes.decode('utf-8') if body_bytes else ''
 
+        if self._refuse_non_finite_number(body):
+            return
+
         # Bind the caller once. do_POST assigns ``session`` in many branches,
         # so a later route that only reads it (customer action, AI log,
         # investment deposit) otherwise raises UnboundLocalError and never
@@ -50206,13 +50322,14 @@ For claims or questions, please contact:
                 self._set_json_headers(401)
                 self.wfile.write(json.dumps({'error': 'Invalid access key'}).encode('utf-8'))
                 return
+            order_numbers = self._order_numbers(
+                body_data, {'qty': 1, 'take_profit_price': 0, 'stop_loss_price': 0}, ('limit_price',))
+            if order_numbers is None:
+                return
             result = _trading_platform.submit_bracket_order(
                 symbol=body_data.get('symbol', ''),
                 side=body_data.get('side', 'buy'),
-                qty=float(body_data.get('qty', 1)),
-                take_profit_price=float(body_data.get('take_profit_price', 0)),
-                stop_loss_price=float(body_data.get('stop_loss_price', 0)),
-                limit_price=float(body_data['limit_price']) if body_data.get('limit_price') else None,
+                **order_numbers,
             )
             self._set_json_headers()
             self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
@@ -50234,11 +50351,13 @@ For claims or questions, please contact:
                 self._set_json_headers(401)
                 self.wfile.write(json.dumps({'error': 'Invalid access key'}).encode('utf-8'))
                 return
+            order_numbers = self._order_numbers(
+                body_data, {'qty': 1, 'take_profit_price': 0, 'stop_loss_price': 0})
+            if order_numbers is None:
+                return
             result = _trading_platform.submit_oco_order(
                 symbol=body_data.get('symbol', ''),
-                qty=float(body_data.get('qty', 1)),
-                take_profit_price=float(body_data.get('take_profit_price', 0)),
-                stop_loss_price=float(body_data.get('stop_loss_price', 0)),
+                **order_numbers,
             )
             self._set_json_headers()
             self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
@@ -50332,12 +50451,14 @@ For claims or questions, please contact:
                 self._set_json_headers(401)
                 self.wfile.write(json.dumps({'error': 'Invalid access key'}).encode('utf-8'))
                 return
+            order_numbers = self._order_numbers(body_data, {'qty': 1}, ('limit_price',))
+            if order_numbers is None:
+                return
             result = _trading_platform.place_option_order(
                 symbol=body_data.get('symbol', ''),
                 side=body_data.get('side', 'buy'),
-                qty=float(body_data.get('qty', 1)),
                 order_type=body_data.get('order_type', 'market'),
-                limit_price=float(body_data['limit_price']) if body_data.get('limit_price') else None,
+                **order_numbers,
             )
             self._set_json_headers()
             self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
@@ -52459,7 +52580,7 @@ For claims or questions, please contact:
                         
                         # Validate risk_score is numeric and in range 0-100
                         try:
-                            risk_score = float(risk_score)
+                            risk_score = finite_float(risk_score)
                             if risk_score < 0 or risk_score > 100:
                                 errors.append(f"Row {idx + 1}: risk_score must be between 0 and 100")
                                 continue
@@ -53520,7 +53641,7 @@ For claims or questions, please contact:
                     item_type = str(payload.get('item_type') or 'product').strip().lower()
                     currency = str(payload.get('currency') or 'USD').strip().upper()
                     active = bool(payload.get('active', True))
-                    price = safe_float(payload.get('price'), -1)
+                    price = safe_float(payload.get('price'), -1, finite_only=True)
                     if not category:
                         self._set_json_headers(400)
                         self.wfile.write(json.dumps({'error': 'Missing category'}).encode('utf-8'))
@@ -53588,14 +53709,14 @@ For claims or questions, please contact:
                         'delivery_config': payload.get('delivery_config') or {
                             'mode': payload.get('delivery_mode', 'delivery'),
                             'eta_days': safe_int(payload.get('delivery_eta_days', 0), 0),
-                            'fee': round(max(0.0, safe_float(payload.get('delivery_fee'), 0.0)), 2),
+                            'fee': round(max(0.0, safe_float(payload.get('delivery_fee'), 0.0, finite_only=True)), 2),
                             'notes': payload.get('delivery_notes')
                         },
                         'billing_config': payload.get('billing_config') or {
                             'billing_cycle': payload.get('billing_cycle', 'one_time'),
                             'billing_terms': payload.get('billing_terms'),
                             'invoice_supported': bool(payload.get('invoice_supported', True)),
-                            'tax_rate_pct': safe_float(payload.get('tax_rate_pct', 0.0), 0.0)
+                            'tax_rate_pct': safe_float(payload.get('tax_rate_pct', 0.0), 0.0, finite_only=True)
                         },
                         'active': active,
                         'created_at': created_at,
@@ -53625,7 +53746,7 @@ For claims or questions, please contact:
                             'offer_id': offer_id,
                             'supplier_id': supplier_id,
                             'category': (payload.get('category') or ''),
-                            'price': safe_float(payload.get('price'), 0.0),
+                            'price': safe_float(payload.get('price'), 0.0, finite_only=True),
                             'currency': (payload.get('currency') or 'USD'),
                             'active': bool(payload.get('active', True)),
                             'delivery_config': payload.get('delivery_config'),
@@ -53640,7 +53761,7 @@ For claims or questions, please contact:
                         audit.log(actor, 'upsert', 'supplier_offer', offer_id, {
                             'supplier_id': supplier_id,
                             'category': payload.get('category'),
-                            'price': safe_float(payload.get('price'), 0.0)
+                            'price': safe_float(payload.get('price'), 0.0, finite_only=True)
                         })
                     except Exception:
                         pass
@@ -55672,7 +55793,7 @@ For claims or questions, please contact:
                             risk_score = None
                             if risk_score_raw is not None:
                                 try:
-                                    risk_score = float(risk_score_raw)
+                                    risk_score = finite_float(risk_score_raw)
                                 except (ValueError, TypeError):
                                     risk_str = str(risk_score_raw).lower()
                                     if 'low' in risk_str:
@@ -55708,7 +55829,7 @@ For claims or questions, please contact:
                                     existing_app['policy_type'] = str(r.get('policy_type')).strip()
                                 if r.get('coverage_amount'):
                                     try:
-                                        existing_app['coverage_amount'] = float(r.get('coverage_amount'))
+                                        existing_app['coverage_amount'] = finite_float(r.get('coverage_amount'))
                                     except (ValueError, TypeError):
                                         pass
                                 if r.get('status'):
@@ -55722,7 +55843,7 @@ For claims or questions, please contact:
                                 policy_type = str(r.get('policy_type') or r.get('type') or 'general').strip()
                                 coverage = 0
                                 try:
-                                    coverage = float(r.get('coverage_amount') or r.get('coverage') or 0)
+                                    coverage = finite_float(r.get('coverage_amount') or r.get('coverage') or 0)
                                 except (ValueError, TypeError):
                                     pass
                                 status = str(r.get('status') or 'pending').strip().lower()
@@ -56863,7 +56984,7 @@ For claims or questions, please contact:
                 customer_email = data.get('customer_email', 'asaf@assurance.co.il')
                 customer_id = data.get('customer_id', 'CUST-ASAF-001')
                 cutoff_date_str = data.get('cutoff_date', '2025-12-30')
-                investment_adjustment = float(data.get('investment_adjustment', 0))
+                investment_adjustment = finite_float(data.get('investment_adjustment', 0))
                 create_new_application = data.get('create_new_application', True)
                 
                 # Parse cutoff date
@@ -57897,7 +58018,7 @@ For claims or questions, please contact:
             
             try:
                 data = json.loads(body or '{}')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 reserve_type = data.get('reserve_type', 'claims_reserve')  # claims_reserve, operating_reserve, supplier_reserve, investment_reserve
                 description = data.get('description', 'Capital deposit')
                 actor = data.get('actor', session.get('username', 'admin'))
@@ -57978,7 +58099,7 @@ For claims or questions, please contact:
             
             try:
                 data = json.loads(body or '{}')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 from_reserve = data.get('from_reserve')
                 to_reserve = data.get('to_reserve')
                 description = data.get('description', 'Internal transfer')
@@ -58080,7 +58201,7 @@ For claims or questions, please contact:
             
             try:
                 data = json.loads(body or '{}')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 category = data.get('category', 'other_income')
                 description = data.get('description', 'Revenue entry')
                 customer_id = data.get('customer_id')
@@ -58133,7 +58254,7 @@ For claims or questions, please contact:
             
             try:
                 data = json.loads(body or '{}')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 category = data.get('category', 'other_expenses')
                 description = data.get('description', 'Expense entry')
                 supplier_id = data.get('supplier_id')
@@ -59710,7 +59831,7 @@ For claims or questions, please contact:
                     policy['policy_type'] = data['type']
                 
                 if 'coverage_amount' in data:
-                    new_amount = float(data['coverage_amount'])
+                    new_amount = finite_float(data['coverage_amount'])
                     if validate_amount(new_amount):
                         changes['coverage_amount'] = {'old': policy.get('coverage_amount'), 'new': new_amount}
                         policy['coverage_amount'] = new_amount
@@ -59735,7 +59856,7 @@ For claims or questions, please contact:
                             print(f"[KERNEL_PIN] Repin skipped for {policy_id}: {_repin_err}")
                 
                 if 'monthly_premium' in data:
-                    new_premium = float(data['monthly_premium'])
+                    new_premium = finite_float(data['monthly_premium'])
                     if new_premium > 0:
                         new_premium = round(new_premium, 2)
                         changes['monthly_premium'] = {'old': policy.get('monthly_premium'), 'new': new_premium}
@@ -59828,7 +59949,7 @@ For claims or questions, please contact:
                     return
                 
                 policy_type = data.get('type', 'standard')
-                coverage_amount = float(data.get('coverage_amount', 100000))
+                coverage_amount = finite_float(data.get('coverage_amount', 100000))
                 
                 if not validate_amount(coverage_amount):
                     self._set_json_headers(400)
@@ -59857,7 +59978,7 @@ For claims or questions, please contact:
                 # Keep monthly/annual as one identity: a caller-supplied monthly
                 # premium annualizes (same rule as /api/policy/update); otherwise
                 # both come from the actuarial calculation.
-                monthly_premium = safe_float(data.get('monthly_premium'), 0.0)
+                monthly_premium = safe_float(data.get('monthly_premium'), 0.0, finite_only=True)
                 if monthly_premium > 0:
                     monthly_premium = round(monthly_premium, 2)
                     annual_premium = round(monthly_premium * 12, 2)
@@ -61053,7 +61174,7 @@ For claims or questions, please contact:
                         return
                 
                 # Extract all claim data
-                claimed_amount = float(data.get('claimed_amount', 0))
+                claimed_amount = finite_float(data.get('claimed_amount', 0))
                 claim_type = data.get('type', 'general')
                 description = data.get('description', '')
                 policy_id = data.get('policy_id')
@@ -61271,7 +61392,7 @@ For claims or questions, please contact:
                         }).encode('utf-8'))
                         return
 
-                    approved_amount = float(data.get('approved_amount', claim['claimed_amount']) or 0)
+                    approved_amount = finite_float(data.get('approved_amount', claim['claimed_amount']) or 0)
                     claimed_amount = safe_float(claim.get('claimed_amount'), 0.0)
                     if approved_amount <= 0:
                         self._set_json_headers(400)
@@ -62039,10 +62160,15 @@ For claims or questions, please contact:
             
             if claim:
                 data = json.loads(body) if body else {}
-                approved_amount = data.get('approved_amount', claim.get('claimed_amount', claim.get('amount', 0)))
+                approved_amount = self._finite_number(
+                    data.get('approved_amount', claim.get('claimed_amount', claim.get('amount', 0))),
+                    'approved_amount',
+                )
+                if approved_amount is None:
+                    return
                 
                 claim['status'] = 'approved'
-                claim['approved_amount'] = float(approved_amount)
+                claim['approved_amount'] = approved_amount
                 claim['approved_date'] = datetime.now().isoformat()
                 CLAIMS[claim_id] = claim
                 save_ledger_data()
@@ -62455,7 +62581,9 @@ For claims or questions, please contact:
                 try:
                     data = json.loads(body)
                     customer_id = data.get('customer_id')
-                    amount = float(data.get('amount', 0))
+                    amount = self._request_number(data, 'amount')
+                    if amount is None:
+                        return
                     policy_id = data.get('policy_id')
                     payment_token = data.get('payment_token')
                     currency = str(data.get('currency') or 'USD').upper()
@@ -62503,7 +62631,7 @@ For claims or questions, please contact:
                         # If crypto_amount is provided, compute USD amount; otherwise treat `amount` as USD-equivalent already
                         if crypto_amount is not None:
                             try:
-                                crypto_amount_f = float(crypto_amount)
+                                crypto_amount_f = finite_float(crypto_amount)
                             except Exception:
                                 self._set_json_headers(400)
                                 self.wfile.write(json.dumps({'error': 'crypto_amount must be numeric'}).encode('utf-8'))
@@ -62642,7 +62770,10 @@ For claims or questions, please contact:
                         return
 
                     if refund_amount_req is not None:
-                        refund_amount = round(float(refund_amount_req), 2)
+                        refund_amount = self._finite_number(refund_amount_req, 'amount')
+                        if refund_amount is None:
+                            return
+                        refund_amount = round(refund_amount, 2)
                         if refund_amount <= 0 or refund_amount > refundable:
                             self._set_json_headers(400)
                             self.wfile.write(json.dumps({'error': f'Refund amount must be between $0.01 and ${refundable:.2f}', 'refundable': refundable}).encode('utf-8'))
@@ -62947,7 +63078,9 @@ For claims or questions, please contact:
                 try:
                     data = json.loads(body)
                     method = data.get('method', 'credit_card')
-                    amount = float(data.get('amount', 0))
+                    amount = self._request_number(data, 'amount')
+                    if amount is None:
+                        return
                     currency = data.get('currency', 'USD')
                     customer_id = data.get('customer_id')
                     policy_id = data.get('policy_id')
@@ -63061,7 +63194,9 @@ For claims or questions, please contact:
             if path == '/api/payment/paypal/create':
                 try:
                     data = json.loads(body)
-                    amount = float(data.get('amount', 0))
+                    amount = self._request_number(data, 'amount')
+                    if amount is None:
+                        return
                     result = payment_gateway.paypal.create_order(
                         amount=amount,
                         currency=data.get('currency', 'USD'),
@@ -63089,8 +63224,11 @@ For claims or questions, please contact:
             if path == '/api/payment/apple-pay/session':
                 try:
                     data = json.loads(body)
+                    amount = self._request_number(data, 'amount')
+                    if amount is None:
+                        return
                     result = payment_gateway.stripe.create_apple_pay_session(
-                        amount=float(data.get('amount', 0)),
+                        amount=amount,
                         currency=data.get('currency', 'USD')
                     )
                     self._set_json_headers()
@@ -63104,8 +63242,11 @@ For claims or questions, please contact:
             if path == '/api/payment/google-pay/session':
                 try:
                     data = json.loads(body)
+                    amount = self._request_number(data, 'amount')
+                    if amount is None:
+                        return
                     result = payment_gateway.stripe.create_google_pay_session(
-                        amount=float(data.get('amount', 0)),
+                        amount=amount,
                         currency=data.get('currency', 'USD')
                     )
                     self._set_json_headers()
@@ -63119,7 +63260,9 @@ For claims or questions, please contact:
             if path == '/api/payment/crypto/create':
                 try:
                     data = json.loads(body)
-                    amount = float(data.get('amount', 0))
+                    amount = self._request_number(data, 'amount')
+                    if amount is None:
+                        return
                     crypto = data.get('crypto', 'BTC').upper()
                     
                     result = payment_gateway.crypto.create_payment_request(
@@ -63205,7 +63348,9 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                amount = float(data.get('amount', 0))
+                amount = self._request_number(data, 'amount')
+                if amount is None:
+                    return
                 destination = data.get('destination', 'health_wallet')  # health_wallet, investment, algo_trading
                 payment_method = data.get('payment_method', 'credit_card')  # credit_card, apple_pay, paypal, crypto, internal_transfer
                 source_account = data.get('source_account')  # For internal transfers: health_wallet, investment, algo_trading
@@ -63875,7 +64020,9 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                amount = float(data.get('amount', 0))
+                amount = self._request_number(data, 'amount')
+                if amount is None:
+                    return
                 destination = data.get('destination')
                 payment_method = data.get('payment_method')
                 source_account = data.get('source_account')
@@ -64014,7 +64161,9 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id', 'CUST001')
-                amount = float(data.get('amount', 0))
+                amount = self._request_number(data, 'amount')
+                if amount is None:
+                    return
                 payment_method = data.get('payment_method', 'card_on_file')
 
                 # SECURITY: a customer may only deposit into their own wallet.
@@ -64098,7 +64247,7 @@ For claims or questions, please contact:
                 product_id = data.get('offer_id') or data.get('product_id')
                 product_name = data.get('product_name')
                 quantity = max(1, safe_int(data.get('quantity', 1), 1))
-                amount = safe_float(data.get('amount'), 0.0)
+                amount = safe_float(data.get('amount'), 0.0, finite_only=True)
                 category = data.get('category', 'general')
                 provider = data.get('provider', '')
                 payment_method = normalize_payment_method(
@@ -64646,9 +64795,9 @@ For claims or questions, please contact:
                 try:
                     data = json.loads(body) if body else {}
                     category = data.get('category', 'consultation')
-                    lat = float(data.get('latitude', 40.7128))  # Default NYC
-                    lng = float(data.get('longitude', -74.0060))
-                    radius = float(data.get('radius_km', 25.0))
+                    lat = finite_float(data.get('latitude', 40.7128))  # Default NYC
+                    lng = finite_float(data.get('longitude', -74.0060))
+                    radius = finite_float(data.get('radius_km', 25.0))
                     limit = int(data.get('limit', 20))
                     
                     providers = marketplace.search_providers(
@@ -64741,7 +64890,9 @@ For claims or questions, please contact:
                 try:
                     data = json.loads(body)
                     customer_id = data.get('customer_id')
-                    amount = float(data.get('amount', 0))
+                    amount = self._request_number(data, 'amount')
+                    if amount is None:
+                        return
                     source = data.get('source', 'card_payment')
                     policy_id = data.get('policy_id')
                     
@@ -65122,7 +65273,9 @@ For claims or questions, please contact:
                     claim_id = data.get('claim_id')
                     customer_id = data.get('customer_id')
                     policy_id = data.get('policy_id')
-                    amount = float(data.get('amount', 0))
+                    amount = self._request_number(data, 'amount')
+                    if amount is None:
+                        return
                     payment_type_str = data.get('payment_type', 'lump_sum')
                     destination = data.get('destination', 'wallet')
                     
@@ -65209,8 +65362,8 @@ For claims or questions, please contact:
                 data = json.loads(body)
                 requested_customer_id = data.get('customer_id')
                 policy_id = data.get('policy_id')
-                monthly_contribution = float(data.get('monthly_contribution', 500))
-                savings_rate_pct = float(data.get('savings_rate_pct', 25))
+                monthly_contribution = finite_float(data.get('monthly_contribution', 500))
+                savings_rate_pct = finite_float(data.get('savings_rate_pct', 25))
                 risk_profile_str = data.get('risk_profile', 'moderate')
                 
                 # SECURITY: Enforce customer data isolation
@@ -65468,7 +65621,7 @@ For claims or questions, please contact:
                 
                 data = json.loads(body)
                 account_id = data.get('account_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 source = data.get('source', 'manual_deposit')
                 requested_customer_id = data.get('customer_id')
                 
@@ -65633,7 +65786,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 account_id = data.get('account_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 reason = data.get('reason', 'withdrawal')
                 
                 if not account_id or amount <= 0:
@@ -65703,7 +65856,7 @@ For claims or questions, please contact:
                 data = json.loads(body)
                 account_id = data.get('account_id')
                 symbol = data.get('symbol', '').upper()
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 
                 if not account_id or not symbol or amount <= 0:
                     self._set_json_headers(400)
@@ -65919,7 +66072,7 @@ For claims or questions, please contact:
                 data = json.loads(body)
                 account_id = data.get('account_id')
                 symbol = data.get('symbol', '').upper()
-                quantity = float(data.get('quantity', 0))
+                quantity = finite_float(data.get('quantity', 0))
                 
                 if not account_id or not symbol or quantity <= 0:
                     self._set_json_headers(400)
@@ -66063,7 +66216,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 account_id = data.get('account_id')
-                monthly_contribution = float(data.get('monthly_contribution', 0))
+                monthly_contribution = finite_float(data.get('monthly_contribution', 0))
                 
                 if not account_id or monthly_contribution < 0:
                     self._set_json_headers(400)
@@ -66232,12 +66385,12 @@ For claims or questions, please contact:
                     name=name,
                     strategy=strategy_enum,
                     symbols=symbols,
-                    max_position_size=float(data.get('max_position_size', 1000)),
+                    max_position_size=finite_float(data.get('max_position_size', 1000)),
                     max_daily_trades=int(data.get('max_daily_trades', 10)),
-                    stop_loss_pct=float(data.get('stop_loss_pct', 5)),
-                    take_profit_pct=float(data.get('take_profit_pct', 10)),
+                    stop_loss_pct=finite_float(data.get('stop_loss_pct', 5)),
+                    take_profit_pct=finite_float(data.get('take_profit_pct', 10)),
                     dca_interval_hours=int(data.get('dca_interval_hours', 24)),
-                    dca_amount=float(data.get('dca_amount', 100))
+                    dca_amount=finite_float(data.get('dca_amount', 100))
                 )
                 
                 # Tracked under the holder of the account, not under an id the
@@ -66408,7 +66561,7 @@ For claims or questions, please contact:
                 # Settled once here: the order, both ledger rows, and the
                 # algo balance all read this one value.
                 side = str(data.get('side') or '').strip().lower()  # buy or sell
-                amount = float(data.get('amount', 100))
+                amount = finite_float(data.get('amount', 100))
                 
                 if not all([account_id, symbol, side]):
                     self._set_json_headers(400)
@@ -66450,8 +66603,8 @@ For claims or questions, please contact:
                     side=side,
                     amount=amount,
                     order_type=OrderType.MARKET,
-                    stop_loss_pct=float(data.get('stop_loss_pct', 5)),
-                    take_profit_pct=float(data.get('take_profit_pct', 10)),
+                    stop_loss_pct=finite_float(data.get('stop_loss_pct', 5)),
+                    take_profit_pct=finite_float(data.get('take_profit_pct', 10)),
                     signal_id=signal_id,
                     quote=quote,
                 )
@@ -66588,7 +66741,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 account_id = data.get('account_id')
-                tolerance_pct = float(data.get('tolerance_pct', 5.0))
+                tolerance_pct = finite_float(data.get('tolerance_pct', 5.0))
 
                 # SECURITY: the answer is worked from the account's holdings
                 # and cash, so only the holder of the account asks for it.
@@ -66805,15 +66958,15 @@ For claims or questions, please contact:
                 if 'name' in data:
                     bot.name = data['name']
                 if 'max_position_size' in data:
-                    bot.max_position_size = float(data['max_position_size'])
+                    bot.max_position_size = finite_float(data['max_position_size'])
                 if 'max_daily_trades' in data:
                     bot.max_daily_trades = int(data['max_daily_trades'])
                 if 'stop_loss_pct' in data:
-                    bot.stop_loss_pct = float(data['stop_loss_pct'])
+                    bot.stop_loss_pct = finite_float(data['stop_loss_pct'])
                 if 'take_profit_pct' in data:
-                    bot.take_profit_pct = float(data['take_profit_pct'])
+                    bot.take_profit_pct = finite_float(data['take_profit_pct'])
                 if 'trailing_stop_pct' in data:
-                    bot.trailing_stop_pct = float(data['trailing_stop_pct'])
+                    bot.trailing_stop_pct = finite_float(data['trailing_stop_pct'])
                 if 'symbols' in data:
                     bot.symbols = data['symbols']
                 if 'asset_allocation' in data:
@@ -67007,7 +67160,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                initial_capital = float(data.get('initial_capital', 1000))
+                initial_capital = finite_float(data.get('initial_capital', 1000))
                 risk_level = data.get('risk_level', 'medium')
                 
                 if not customer_id:
@@ -67352,7 +67505,7 @@ For claims or questions, please contact:
                 carried_savings = []
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 source = data.get('source', 'investment_account')
                 bot_id = data.get('bot_id')
                 
@@ -67610,7 +67763,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 destination = data.get('destination', 'investment_account')
                 
                 if not customer_id or amount <= 0:
@@ -67767,7 +67920,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 source = data.get('source', 'investment')  # investment or health_wallet
                 
                 if not customer_id or amount <= 0:
@@ -67906,7 +68059,7 @@ For claims or questions, please contact:
                 customer_id = data.get('customer_id')
                 symbol = data.get('symbol', '').upper()
                 trade_type = data.get('type', 'buy').lower()  # buy or sell
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 portfolio_type = data.get('portfolio_type', 'algo_trading')  # algo_trading or investment
                 bot_id = data.get('bot_id')
                 strategy = data.get('strategy')
@@ -67979,7 +68132,7 @@ For claims or questions, please contact:
                 # Forward to trade endpoint
                 customer_id = data.get('customer_id')
                 symbol = data.get('symbol', '').upper()
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 portfolio_type = data.get('portfolio_type', 'algo_trading')
                 
                 if not customer_id or not symbol or amount <= 0:
@@ -68036,7 +68189,7 @@ For claims or questions, please contact:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
                 symbol = data.get('symbol', '').upper()
-                amount = float(data.get('amount', 0))  # Amount in USD to sell
+                amount = finite_float(data.get('amount', 0))  # Amount in USD to sell
                 portfolio_type = data.get('portfolio_type', 'algo_trading')
                 
                 if not customer_id or not symbol or amount <= 0:
@@ -68098,7 +68251,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 from_account = data.get('from', 'investment')  # investment, algo_trading, health_wallet
                 to_account = data.get('to', 'algo_trading')
                 
@@ -68157,7 +68310,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 source = data.get('source', 'premium_payment')
                 auto_allocate = data.get('auto_allocate', True)
                 
@@ -68216,7 +68369,7 @@ For claims or questions, please contact:
                 
                 result = savings_pipeline_service.allocate_cash_balance(
                     customer_id=customer_id,
-                    amount=float(amount) if amount else None,
+                    amount=finite_float(amount) if amount else None,
                     use_ai=use_ai
                 )
                 
@@ -68278,12 +68431,12 @@ For claims or questions, please contact:
                     from services.savings_pipeline_service import AllocationConfig
                     config_data = data['allocation_config']
                     account.allocation_config = AllocationConfig(
-                        wallet_pct=float(config_data.get('wallet_pct', 15)),
-                        investment_pct=float(config_data.get('investment_pct', 60)),
-                        algo_trading_pct=float(config_data.get('algo_trading_pct', 25)),
-                        index_pct=float(config_data.get('index_pct', 50)),
-                        bonds_pct=float(config_data.get('bonds_pct', 30)),
-                        crypto_pct=float(config_data.get('crypto_pct', 20))
+                        wallet_pct=finite_float(config_data.get('wallet_pct', 15)),
+                        investment_pct=finite_float(config_data.get('investment_pct', 60)),
+                        algo_trading_pct=finite_float(config_data.get('algo_trading_pct', 25)),
+                        index_pct=finite_float(config_data.get('index_pct', 50)),
+                        bonds_pct=finite_float(config_data.get('bonds_pct', 30)),
+                        crypto_pct=finite_float(config_data.get('crypto_pct', 20))
                     )
                 
                 from dataclasses import asdict
@@ -68319,8 +68472,8 @@ For claims or questions, please contact:
                 volatility = data.get('volatility')
                 
                 savings_pipeline_service.update_market_conditions(
-                    sentiment=float(sentiment) if sentiment is not None else None,
-                    volatility=float(volatility) if volatility is not None else None
+                    sentiment=finite_float(sentiment) if sentiment is not None else None,
+                    volatility=finite_float(volatility) if volatility is not None else None
                 )
                 
                 self._set_json_headers()
@@ -68385,7 +68538,7 @@ For claims or questions, please contact:
                         phone=data.get('phone'),
                         preferred_channel=channel,
                         operation_data=data.get('operation_data', {}),
-                        amount=float(data['amount']) if data.get('amount') else None,
+                        amount=finite_float(data['amount']) if data.get('amount') else None,
                         ip_address=self.client_address[0],
                         user_agent=self.headers.get('User-Agent'),
                         device_fingerprint=data.get('device_fingerprint'),
@@ -68781,7 +68934,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 policy_id = data.get('policy_id')
-                amount_due = float(data.get('amount_due', 0))
+                amount_due = finite_float(data.get('amount_due', 0))
                 due_days = int(data.get('due_days', 30))
                 if not policy_id or not validate_amount(amount_due):
                     self._set_json_headers(400)
@@ -68825,7 +68978,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 bill_id = data.get('bill_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 payment_method = data.get('payment_method', 'card')
 
                 # SECURITY (premortem risk #1 - cross-tenant writes): a bill may
@@ -69425,6 +69578,10 @@ For claims or questions, please contact:
                 # Premiums are collected on the 1st. A caller-supplied day is not stored.
                 billing_day = 1
                 max_amount = data.get('max_amount')
+                # The limit is compared with the amount due on every run. One
+                # that is not a number would switch that comparison off.
+                if max_amount not in (None, '') and self._finite_number(max_amount, 'max_amount') is None:
+                    return
                 notify_before = int(data.get('notify_before', 3))
                 ai_optimization = data.get('ai_optimization', True)
 
@@ -70086,6 +70243,9 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'customer_id and amount are required'}).encode('utf-8'))
                 return
+            amount = self._finite_number(amount, 'amount')
+            if amount is None:
+                return
 
             # SECURITY: a customer may only withdraw their own credit (and never to
             # another customer's account / attacker-supplied bank details).
@@ -70100,7 +70260,7 @@ For claims or questions, please contact:
             try:
                 result = billing_credit_service.withdraw_credit(
                     customer_id=customer_id,
-                    amount=float(amount),
+                    amount=amount,
                     withdrawal_method=withdrawal_method,
                     bank_details=bank_details
                 )
@@ -70110,7 +70270,7 @@ For claims or questions, please contact:
                     record_transaction(
                         customer_id=customer_id,
                         tx_type='credit_withdrawal',
-                        amount=float(amount),
+                        amount=amount,
                         description=f"Credit withdrawal via {withdrawal_method}",
                         metadata={'withdrawal_id': result.get('withdrawal_id')}
                     )
@@ -70142,6 +70302,9 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'customer_id and amount are required'}).encode('utf-8'))
                 return
+            amount = self._finite_number(amount, 'amount')
+            if amount is None:
+                return
 
             # SECURITY: a customer may only move their own credit to their wallet.
             if not self._enforce_customer_write(customer_id, 'billing credit', allow_staff=False):
@@ -70155,7 +70318,7 @@ For claims or questions, please contact:
             try:
                 result = billing_credit_service.transfer_to_wallet(
                     customer_id=customer_id,
-                    amount=float(amount),
+                    amount=amount,
                     wallet_type=wallet_type
                 )
                 
@@ -70164,7 +70327,7 @@ For claims or questions, please contact:
                     record_transaction(
                         customer_id=customer_id,
                         tx_type='credit_transfer',
-                        amount=float(amount),
+                        amount=amount,
                         description=f"Credit transferred to {wallet_type}",
                         metadata={'transfer_id': result.get('transfer_id'), 'wallet_type': wallet_type}
                     )
@@ -70196,6 +70359,10 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'customer_id and bill_id are required'}).encode('utf-8'))
                 return
+            if amount:
+                amount = self._finite_number(amount, 'amount')
+                if amount is None:
+                    return
             
             if not billing_credit_enabled or not billing_credit_service:
                 self._set_json_headers(503)
@@ -70206,7 +70373,7 @@ For claims or questions, please contact:
                 result = billing_credit_service.apply_to_bill(
                     customer_id=customer_id,
                     bill_id=bill_id,
-                    amount=float(amount) if amount else None
+                    amount=amount if amount else None
                 )
                 
                 # Record on ledger
@@ -70353,7 +70520,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 requested_customer_id = data.get('customer_id')
-                amount = safe_float(data.get('amount', 0), 0.0)
+                amount = safe_float(data.get('amount', 0), 0.0, finite_only=True)
                 payment_method = data.get('payment_method', 'card')
                 # Checkout uses the same pipeline path as auto-pay. An explicit
                 # use_pipeline=false is the only way off that path.
@@ -70419,9 +70586,9 @@ For claims or questions, please contact:
                     allocation_data = {
                         'savings_pct': 0.0,
                         'risk_pct': 100.0,
-                        'index_pct': float(data.get('index_pct', DEFAULT_CUSTOMER_ALLOCATION['index_pct'])),
-                        'bonds_pct': float(data.get('bonds_pct', DEFAULT_CUSTOMER_ALLOCATION['bonds_pct'])),
-                        'crypto_pct': float(data.get('crypto_pct', DEFAULT_CUSTOMER_ALLOCATION['crypto_pct'])),
+                        'index_pct': finite_float(data.get('index_pct', DEFAULT_CUSTOMER_ALLOCATION['index_pct'])),
+                        'bonds_pct': finite_float(data.get('bonds_pct', DEFAULT_CUSTOMER_ALLOCATION['bonds_pct'])),
+                        'crypto_pct': finite_float(data.get('crypto_pct', DEFAULT_CUSTOMER_ALLOCATION['crypto_pct'])),
                     }
                     
                     try:
@@ -70464,7 +70631,7 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 requested_customer_id = data.get('customer_id')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 deposit_type = data.get('deposit_type', 'additional_savings')
                 
                 # SECURITY: Enforce customer data isolation
@@ -70793,7 +70960,7 @@ For claims or questions, please contact:
                 data = json.loads(body)
                 requested_customer_id = data.get('customer_id')
                 action_type = data.get('action_type')
-                amount = float(data.get('amount', 0))
+                amount = finite_float(data.get('amount', 0))
                 description = data.get('description', '')
                 
                 # SECURITY: Enforce customer data isolation
@@ -71528,6 +71695,8 @@ For claims or questions, please contact:
                     # Parse JSON body
                     length = int(self.headers.get('Content-Length', 0))
                     body = self.rfile.read(length).decode('utf-8') if length else '{}'
+                    if self._refuse_non_finite_number(body):
+                        return
                     try:
                         body_data = json.loads(body)
                     except json.JSONDecodeError:

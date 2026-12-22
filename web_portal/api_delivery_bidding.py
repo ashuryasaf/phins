@@ -32,6 +32,7 @@ eligible to bid on; admins are unrestricted.
 
 from typing import Any, Dict, Optional, Tuple
 
+from security.request_sanitizer import finite_float
 from services.delivery_bidding_service import DeliveryStatus, get_delivery_bidding_service
 
 Response = Tuple[int, Dict[str, Any]]
@@ -52,8 +53,9 @@ def _session_supplier_id(ctx: Dict[str, Any]) -> str:
 
 
 def _float(value: Any, default: Optional[float] = None) -> Optional[float]:
+    """A price or coordinate a request sent; one that is not a finite number is absent."""
     try:
-        return float(value)
+        return finite_float(value)
     except (TypeError, ValueError):
         return default
 

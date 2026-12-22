@@ -971,9 +971,19 @@ def test_a_transfer_the_investment_row_cannot_take_goes_back_to_the_wallet(monke
     {"destination": "investment", "payment_method": "credit_card"},
     {"destination": "health_wallet", "payment_method": "credit_card"},
 ])
-@pytest.mark.parametrize("amount", [float("nan"), float("inf"), float("-inf"), 0.99, 1000000.01])
-def test_a_payment_whose_amount_is_not_from_1_to_1000000_moves_nothing(monkeypatch, request_fields, amount):
-    """NaN is neither below 1 nor above the cap. It was debited, and left the wallet balance as NaN."""
+@pytest.mark.parametrize("amount, refusal", [
+    (float("nan"), "A number in the request is not a finite number"),
+    (float("inf"), "A number in the request is not a finite number"),
+    (float("-inf"), "A number in the request is not a finite number"),
+    ("nan", "amount must be a number"), ("inf", "amount must be a number"), ("-inf", "amount must be a number"),
+    (0.99, "Amount must be between $1 and $1,000,000"), (1000000.01, "Amount must be between $1 and $1,000,000"),
+])
+def test_a_payment_whose_amount_is_not_from_1_to_1000000_moves_nothing(monkeypatch, request_fields, amount,
+                                                                       refusal):
+    """NaN is neither below 1 nor above the cap. It was debited, and left the wallet balance as NaN.
+
+    A number that is not finite is now refused when the request is read, before the route's own range check.
+    """
     import web_portal.server as portal
 
     customer_id = "CUST-INVDEP-9"
@@ -989,7 +999,7 @@ def test_a_payment_whose_amount_is_not_from_1_to_1000000_moves_nothing(monkeypat
     status, body = _post_json("/api/unified-payment/deposit",
                               dict(request_fields, customer_id=customer_id, amount=amount), as_owner)
 
-    assert status == 400 and body == {"error": "Amount must be between $1 and $1,000,000"}, body
+    assert status == 400 and body == {"error": refusal}, body
     assert row == row_before and wallet == wallet_before and rows == []
 
 
@@ -7123,3 +7133,1093 @@ def test_a_savings_account_is_read_by_its_holder_and_by_staff_who_read_the_book(
         assert read == []
     finally:
         _close_gate_books(portal, sessions, (account, theirs), (owner, other), bots_before)
+
+
+# --- An amount that is not a finite number -----------------------------------------------------------------
+
+NOT_FINITE_JSON = ("NaN", "Infinity", "-Infinity", "1e999", "-1e999")
+NOT_FINITE_TEXT = ('"nan"', '"inf"', '"-inf"', '"Infinity"', '"1e999"')
+NOT_FINITE_VALUES = (float("nan"), float("inf"), float("-inf"))
+NOT_FINITE_REFUSAL = {"error": "A number in the request is not a finite number"}
+NAN_CUSTOMER = "CUST-NAN-1"
+
+# Each body carries "@" where the figure goes and "$SAV" where the customer's savings account id goes.
+NOT_FINITE_ROUTES = [
+    ("/api/admin/balance-sheet/deposit", {"amount": "@", "reserve_type": "claims_reserve"}),
+    ("/api/admin/balance-sheet/transfer", {"amount": "@", "from_reserve": "operating_reserve",
+                                           "to_reserve": "claims_reserve"}),
+    ("/api/admin/balance-sheet/record-revenue", {"amount": "@", "category": "other_income"}),
+    ("/api/admin/balance-sheet/record-expense", {"amount": "@", "category": "other_expenses"}),
+    ("/api/billing/charge", {"customer_id": NAN_CUSTOMER, "amount": "@", "policy_id": "POL-NAN-1",
+                             "payment_token": "tok_test"}),
+    ("/api/payment/process", {"method": "credit_card", "amount": "@", "customer_id": NAN_CUSTOMER,
+                              "card_number": "4242424242424242", "expiry_month": "12", "expiry_year": "2030",
+                              "cvv": "123"}),
+    ("/api/payment/paypal/create", {"amount": "@"}),
+    ("/api/payment/apple-pay/session", {"amount": "@"}),
+    ("/api/payment/google-pay/session", {"amount": "@"}),
+    ("/api/payment/crypto/create", {"amount": "@", "crypto": "BTC", "customer_id": NAN_CUSTOMER}),
+    ("/api/unified-payment/deposit", {"customer_id": NAN_CUSTOMER, "amount": "@", "destination": "investment",
+                                      "payment_method": "internal_transfer", "source_account": "health_wallet"}),
+    ("/api/unified-payment/validate", {"customer_id": NAN_CUSTOMER, "amount": "@", "destination": "investment",
+                                       "payment_method": "internal_transfer", "source_account": "health_wallet"}),
+    ("/api/health-wallet/deposit", {"customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/health-wallet/purchase", {"customer_id": NAN_CUSTOMER, "product_name": "Checkup", "quantity": 1,
+                                     "amount": "@"}),
+    ("/api/health-wallet/purchase", {"customer_id": NAN_CUSTOMER, "product_name": "Checkup", "quantity": "@",
+                                     "amount": 10}),
+    ("/api/marketplace/wallet/deposit", {"customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/marketplace/claim/pay", {"claim_id": "CLM-NAN-1", "customer_id": NAN_CUSTOMER, "policy_id": "POL-NAN-1",
+                                    "amount": "@"}),
+    ("/api/savings/deposit", {"account_id": "$SAV", "amount": "@", "customer_id": NAN_CUSTOMER}),
+    ("/api/savings/withdraw", {"account_id": "$SAV", "amount": "@"}),
+    ("/api/savings/invest", {"account_id": "$SAV", "symbol": "BTC", "amount": "@"}),
+    ("/api/savings/sell", {"account_id": "$SAV", "symbol": "BTC", "quantity": "@"}),
+    ("/api/savings/update-contribution", {"account_id": "$SAV", "monthly_contribution": "@"}),
+    ("/api/savings/create-account", {"customer_id": NAN_CUSTOMER, "policy_id": "POL-NAN-2",
+                                     "monthly_contribution": "@"}),
+    ("/api/savings/create-account", {"customer_id": NAN_CUSTOMER, "policy_id": "POL-NAN-2",
+                                     "savings_rate_pct": "@"}),
+    ("/api/algo/trade", {"account_id": "$SAV", "customer_id": NAN_CUSTOMER, "symbol": "BTC", "side": "buy",
+                         "amount": "@"}),
+    ("/api/algo/trade", {"account_id": "$SAV", "customer_id": NAN_CUSTOMER, "symbol": "BTC", "side": "buy",
+                         "amount": 10, "stop_loss_pct": "@"}),
+    ("/api/algo/trade", {"account_id": "$SAV", "customer_id": NAN_CUSTOMER, "symbol": "BTC", "side": "buy",
+                         "amount": 10, "take_profit_pct": "@"}),
+    ("/api/algo/bots/create", {"account_id": "$SAV", "customer_id": NAN_CUSTOMER, "max_position_size": "@"}),
+    ("/api/algo/bots/create", {"account_id": "$SAV", "customer_id": NAN_CUSTOMER, "stop_loss_pct": "@"}),
+    ("/api/algo/bots/create", {"account_id": "$SAV", "customer_id": NAN_CUSTOMER, "take_profit_pct": "@"}),
+    ("/api/algo/bots/create", {"account_id": "$SAV", "customer_id": NAN_CUSTOMER, "dca_amount": "@"}),
+    ("/api/algo/activate-profits", {"customer_id": NAN_CUSTOMER, "initial_capital": "@"}),
+    ("/api/algo/rebalance", {"account_id": "$SAV", "tolerance_pct": "@"}),
+    ("/api/balance/transfer-to-algo", {"customer_id": NAN_CUSTOMER, "amount": "@", "source": "investment_account"}),
+    ("/api/balance/transfer-to-algo", {"customer_id": NAN_CUSTOMER, "amount": "@", "source": "health_wallet"}),
+    ("/api/balance/withdraw-from-algo", {"customer_id": NAN_CUSTOMER, "amount": "@",
+                                         "destination": "investment_account"}),
+    ("/api/portfolio/deposit-to-algo", {"customer_id": NAN_CUSTOMER, "amount": "@", "source": "investment"}),
+    ("/api/portfolio/trade", {"customer_id": NAN_CUSTOMER, "symbol": "BTC", "type": "buy", "amount": "@"}),
+    ("/api/portfolio/buy", {"customer_id": NAN_CUSTOMER, "symbol": "BTC", "amount": "@"}),
+    ("/api/portfolio/sell", {"customer_id": NAN_CUSTOMER, "symbol": "BTC", "amount": "@"}),
+    ("/api/portfolio/transfer", {"customer_id": NAN_CUSTOMER, "amount": "@", "from": "investment",
+                                 "to": "algo_trading"}),
+    ("/api/pipeline/deposit", {"customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/pipeline/allocate", {"customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/billing/create", {"policy_id": "POL-NAN-1", "amount_due": "@"}),
+    ("/api/billing/pay", {"bill_id": "BILL-NAN-1", "amount": "@"}),
+    ("/api/billing/customer-refund", {"bill_id": "BILL-NAN-2", "customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/billing/credits/withdraw", {"customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/billing/credits/transfer-to-wallet", {"customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/billing/credits/apply-to-bill", {"customer_id": NAN_CUSTOMER, "bill_id": "BILL-NAN-1", "amount": "@"}),
+    ("/api/billing/auto-pay/configure", {"customer_id": NAN_CUSTOMER, "policy_id": "POL-NAN-1", "enabled": True,
+                                         "max_amount": "@"}),
+    ("/api/customer/payment", {"customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/customer/allocation", {"customer_id": NAN_CUSTOMER, "index_pct": "@", "bonds_pct": 30, "crypto_pct": 10}),
+    ("/api/customer/allocation", {"customer_id": NAN_CUSTOMER, "wallet_pct": "@", "investment_pct": 65,
+                                  "algo_pct": 5}),
+    ("/api/customer/investment/deposit", {"customer_id": NAN_CUSTOMER, "amount": "@"}),
+    ("/api/customer/action", {"customer_id": NAN_CUSTOMER, "action_type": "deposit", "amount": "@"}),
+    ("/api/claims/create", {"policy_id": "POL-NAN-1", "customer_id": NAN_CUSTOMER, "claimed_amount": "@",
+                            "description": "x"}),
+    ("/api/claims/approve", {"id": "CLM-NAN-1", "approved_amount": "@"}),
+    ("/api/claim/CLM-NAN-1/approve", {"approved_amount": "@"}),
+    ("/api/policy/create", {"customer_id": NAN_CUSTOMER, "coverage_amount": "@"}),
+    ("/api/policy/create", {"customer_id": NAN_CUSTOMER, "coverage_amount": 100000, "monthly_premium": "@"}),
+    ("/api/policy/update", {"policy_id": "POL-NAN-1", "monthly_premium": "@"}),
+    ("/api/policy/update", {"policy_id": "POL-NAN-1", "coverage_amount": "@"}),
+    ("/api/policies/quote", {"coverage_amount": "@", "age": 40}),
+    ("/api/policies/create_simple", {"customer_id": NAN_CUSTOMER, "coverage_amount": "@", "age": 40}),
+    ("/api/underwriting/approve", {"id": "UW-NAN-1", "premium_adjustment": "@"}),
+    ("/api/admin/cleanup-customer-pipeline", {"customer_id": NAN_CUSTOMER, "investment_adjustment": "@",
+                                              "create_new_application": False}),
+]
+
+# Text here is junk the route already ignores: the policy is priced from the tables, as it is for "abc".
+NOT_FINITE_TEXT_IGNORED = {("/api/policy/create", "monthly_premium")}
+
+
+def _send_raw(path, text, headers=None, method="POST"):
+    """Send ``text`` as the body unchanged, so a JSON number ``json.dumps`` cannot write can be sent."""
+    import json
+    import os
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    hdrs = {"Content-Type": "application/json"}
+    hdrs.update(headers or {})
+    request = Request(os.environ["TEST_BASE_URL"] + path, data=text.encode(), headers=hdrs, method=method)
+    try:
+        with urlopen(request, timeout=60) as response:
+            raw, status = response.read().decode(), response.status
+    except HTTPError as exc:
+        raw, status = exc.read().decode(), exc.code
+    try:
+        return status, json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        return status, {"error": raw}
+
+
+_PORTAL_RUNTIME_ONLY = {"RATE_LIMIT", "BULK_RATE_LIMIT", "SESSIONS", "FAILED_LOGINS", "_REPEAT_LOG_STATE",
+                        "MALICIOUS_ATTEMPTS", "SUSPICIOUS_PATTERNS", "BLOCKED_IPS", "_MEDIA_WEBHOOK_SEEN",
+                        "BUSINESS_INQUIRY_NOTIFY_HITS"}
+
+
+def _collect_not_finite(value, path, found, seen, depth=0):
+    import math
+
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            found.add(path)
+        return
+    if depth > 9 or isinstance(value, (str, bytes, int, bool, type(None))) or id(value) in seen:
+        return
+    seen.add(id(value))
+    if hasattr(value, "items") and hasattr(value, "keys"):
+        try:
+            items = list(value.items())
+        except Exception:
+            return
+        for key, item in items:
+            _collect_not_finite(item, f"{path}.{key}", found, seen, depth + 1)
+    elif isinstance(value, (list, tuple, set)):
+        for index, item in enumerate(list(value)):
+            _collect_not_finite(item, f"{path}[{index}]", found, seen, depth + 1)
+    elif hasattr(value, "__dict__") and type(value).__module__.split(".")[0] in (
+            "services", "billing_engine", "accounting_engine", "web_portal"):
+        for key, item in list(vars(value).items()):
+            _collect_not_finite(item, f"{path}.{key}", found, seen, depth + 1)
+
+
+def _not_finite_stored(portal):
+    """Where a number that is not finite sits in the portal's stores and in the services it holds."""
+    found, seen = set(), set()
+    for name, value in list(vars(portal).items()):
+        if name in _PORTAL_RUNTIME_ONLY or name.startswith("__") or isinstance(value, type):
+            continue
+        if type(value).__name__ in ("module", "function", "builtin_function_or_method"):
+            continue
+        _collect_not_finite(value, name, found, seen)
+    return found
+
+
+def _nan_books(portal, account, balances):
+    """The customer's money, the records that price it, and the company sheet, as one comparable text."""
+    import json
+
+    customer_id = NAN_CUSTOMER
+    sheet = {key: value for key, value in portal.PHINS_BALANCE_SHEET.items() if key != "transactions"}
+    return json.dumps({
+        "wallet": portal.HEALTH_WALLETS.get(customer_id),
+        "investment": portal.INVESTMENT_ACCOUNTS.get(customer_id),
+        "algo": balances.get(customer_id),
+        "tracker_algo": portal.portfolio_tracker_service.algo_balances.get(customer_id),
+        "marketplace_wallet": portal.marketplace.wallet_balances.get(customer_id) if portal.marketplace else None,
+        "policy": portal.POLICIES.get("POL-NAN-1"),
+        "bills": [portal.BILLING.get(bill_id) for bill_id in ("BILL-NAN-1", "BILL-NAN-2")],
+        "bill_count": sum(1 for row in portal.BILLING.values() if row.get("customer_id") == customer_id),
+        "claim": portal.CLAIMS.get("CLM-NAN-1"),
+        "application": portal.UNDERWRITING_APPLICATIONS.get("UW-NAN-1"),
+        "allocation": portal.CUSTOMER_ALLOCATIONS.get(customer_id),
+        "savings_cash": account.balance,
+        "savings_contribution": account.monthly_contribution,
+        "savings_assets": [(asset.symbol, asset.quantity) for asset in account.assets],
+        "savings_transactions": len(account.transactions),
+        "sheet": sheet,
+        "sheet_rows": len(portal.PHINS_BALANCE_SHEET.get("transactions") or []),
+        "ledger_rows": sum(1 for row in portal.TRANSACTION_LEDGER.values()
+                           if row.get("customer_id") == customer_id),
+    }, sort_keys=True, default=str)
+
+
+@pytest.fixture
+def nan_books(monkeypatch):
+    """One customer with a funded wallet, investment row, algo balance, savings account, policy, bills and claim."""
+    import copy
+
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 1_000_000)
+    customer_id = NAN_CUSTOMER
+    balances = (portal.unified_balance_service.algo_trading_balances if portal.unified_balance_enabled
+                else portal.portfolio_tracker_service.algo_balances)
+    sessions = {
+        "owner": _trade_session(portal, "phins_nan_owner", "customer", customer_id),
+        "admin": _trade_session(portal, "phins_nan_admin", "admin"),
+    }
+    sheet_before = copy.deepcopy(dict(portal.PHINS_BALANCE_SHEET))
+    bots_before = set(portal.algo_trading_service.bots) if portal.algo_trading_service else set()
+
+    def seed():
+        portal.CUSTOMERS[customer_id] = {"id": customer_id, "name": "Nan Books", "email": "nan@example.com"}
+        portal.HEALTH_WALLETS[customer_id] = {"balance": 300.0, "transactions": []}
+        portal.INVESTMENT_ACCOUNTS[customer_id] = {
+            "balance": 200.0, "deposits": [], "balance_is_unallocated_cash": True,
+            "index_value": 50.0, "bonds_value": 30.0, "crypto_value": 20.0}
+        portal.POLICIES["POL-NAN-1"] = {
+            "id": "POL-NAN-1", "customer_id": customer_id, "status": "active", "annual_premium": 1200.0,
+            "monthly_premium": 100.0, "coverage_amount": 100000}
+        portal.BILLING["BILL-NAN-1"] = {
+            "id": "BILL-NAN-1", "customer_id": customer_id, "policy_id": "POL-NAN-1", "amount": 40.0,
+            "amount_due": 40.0, "amount_paid": 0, "status": "outstanding"}
+        portal.BILLING["BILL-NAN-2"] = {
+            "id": "BILL-NAN-2", "customer_id": customer_id, "policy_id": "POL-NAN-1", "amount": 40.0,
+            "amount_due": 40.0, "amount_paid": 40.0, "status": "paid", "paid_date": "2026-12-20T10:00:00"}
+        portal.UNDERWRITING_APPLICATIONS["UW-NAN-1"] = {
+            "id": "UW-NAN-1", "customer_id": customer_id, "policy_id": "POL-NAN-1", "status": "pending",
+            "coverage_amount": 100000, "age": 40}
+        portal.CLAIMS["CLM-NAN-1"] = {
+            "id": "CLM-NAN-1", "customer_id": customer_id, "policy_id": "POL-NAN-1", "claimed_amount": 500.0,
+            "status": "pending", "type": "general"}
+        balances[customer_id] = {"available": 500.0, "in_positions": 0, "total_pnl": 0}
+        portal.portfolio_tracker_service.algo_balances[customer_id] = {
+            "available": 500.0, "in_positions": 0, "total_pnl": 0}
+        portal.CUSTOMER_ALLOCATIONS.pop(customer_id, None)
+
+    seed()
+    account = portal.portfolio_service.create_savings_account(customer_id, "POL-NAN-1", 500.0)
+
+    def reset():
+        seed()
+        account.balance, account.monthly_contribution = 500.0, 0.0
+        del account.assets[:]
+
+    yield {"portal": portal, "sessions": sessions, "account": account, "balances": balances, "reset": reset,
+           "books": lambda: _nan_books(portal, account, balances)}
+
+    portal.portfolio_service.accounts.pop(account.account_id, None)
+    for store in (portal.CUSTOMERS, portal.HEALTH_WALLETS, portal.INVESTMENT_ACCOUNTS, balances,
+                  portal.portfolio_tracker_service.algo_balances, portal.CUSTOMER_ALLOCATIONS):
+        store.pop(customer_id, None)
+    for store in (portal.POLICIES, portal.BILLING, portal.CLAIMS, portal.UNDERWRITING_APPLICATIONS,
+                  portal.TRANSACTION_LEDGER, portal.NFT_LEDGER):
+        for key in [key for key, row in list(store.items())
+                    if isinstance(row, dict) and row.get("customer_id") == customer_id]:
+            store.pop(key, None)
+    if portal.marketplace:
+        portal.marketplace.wallet_balances.pop(customer_id, None)
+    if portal.algo_trading_service:
+        for bot_id in set(portal.algo_trading_service.bots) - bots_before:
+            portal.algo_trading_service.bots.pop(bot_id, None)
+    portal.PHINS_BALANCE_SHEET.clear()
+    portal.PHINS_BALANCE_SHEET.update(sheet_before)
+    for token in ("phins_nan_owner", "phins_nan_admin"):
+        portal.SESSIONS.pop(token, None)
+
+
+def _nan_route_id(route):
+    path, template = route
+    return f"{path}[{next(key for key, value in template.items() if value == '@')}]"
+
+
+def _nan_body(template, account, literal):
+    import json
+
+    filled = {key: (account.account_id if value == "$SAV" else value) for key, value in template.items()}
+    return json.dumps(filled).replace('"@"', literal)
+
+
+@pytest.mark.parametrize("route", NOT_FINITE_ROUTES, ids=_nan_route_id)
+def test_a_json_number_that_is_not_finite_is_refused_and_no_book_moves(nan_books, route):
+    """``NaN`` passes ``amount <= 0`` and ``amount > balance``; an infinity passes one side of every limit."""
+    path, template = route
+    portal = nan_books["portal"]
+    already = _not_finite_stored(portal)
+    for literal in NOT_FINITE_JSON:
+        refused_as_not_finite = 0
+        for who, headers in nan_books["sessions"].items():
+            nan_books["reset"]()
+            before = nan_books["books"]()
+            status, body = _send_raw(path, _nan_body(template, nan_books["account"], literal), headers)
+            if status != 403:  # the dashboard hierarchy turns this role away before the body is read
+                assert (status, body) == (400, NOT_FINITE_REFUSAL), (path, literal, who)
+                refused_as_not_finite += 1
+            assert nan_books["books"]() == before, (path, literal, who)
+        assert refused_as_not_finite, (path, literal)
+    assert _not_finite_stored(portal) - already == set(), path
+
+
+@pytest.mark.parametrize("route", NOT_FINITE_ROUTES, ids=_nan_route_id)
+def test_text_that_reads_as_not_finite_is_answered_as_other_text_that_is_not_a_number(nan_books, route):
+    """``float("nan")`` and ``float("inf")`` succeed, so a route that only calls ``float`` took them as amounts."""
+    path, template = route
+    field = next(key for key, value in template.items() if value == "@")
+    portal = nan_books["portal"]
+    already = _not_finite_stored(portal)
+    for literal in NOT_FINITE_TEXT:
+        for who, headers in nan_books["sessions"].items():
+            nan_books["reset"]()
+            before = nan_books["books"]()
+            status, body = _send_raw(path, _nan_body(template, nan_books["account"], literal), headers)
+            assert _not_finite_stored(portal) - already == set(), (path, literal, who, status, body)
+            if (path, field) in NOT_FINITE_TEXT_IGNORED:
+                continue
+            assert status >= 400, (path, literal, who, body)
+            assert nan_books["books"]() == before, (path, literal, who, status, body)
+
+
+@pytest.mark.parametrize("path, payload, key", [
+    ("/api/billing/charge", {"customer_id": NAN_CUSTOMER, "amount": "@", "policy_id": "POL-NAN-1",
+                             "payment_token": "tok_test"}, "amount"),
+    ("/api/payment/process", {"method": "credit_card", "amount": "@", "customer_id": NAN_CUSTOMER}, "amount"),
+    ("/api/payment/paypal/create", {"amount": "@"}, "amount"),
+    ("/api/payment/apple-pay/session", {"amount": "@"}, "amount"),
+    ("/api/payment/google-pay/session", {"amount": "@"}, "amount"),
+    ("/api/payment/crypto/create", {"amount": "@", "crypto": "BTC", "customer_id": NAN_CUSTOMER}, "amount"),
+    ("/api/unified-payment/validate", {"customer_id": NAN_CUSTOMER, "amount": "@", "destination": "investment",
+                                       "payment_method": "internal_transfer",
+                                       "source_account": "health_wallet"}, "amount"),
+    ("/api/marketplace/claim/pay", {"claim_id": "CLM-NAN-1", "customer_id": NAN_CUSTOMER,
+                                    "policy_id": "POL-NAN-1", "amount": "@"}, "amount"),
+    ("/api/billing/credits/withdraw", {"customer_id": NAN_CUSTOMER, "amount": "@"}, "amount"),
+    ("/api/billing/credits/transfer-to-wallet", {"customer_id": NAN_CUSTOMER, "amount": "@"}, "amount"),
+    ("/api/billing/credits/apply-to-bill", {"customer_id": NAN_CUSTOMER, "bill_id": "BILL-NAN-1",
+                                            "amount": "@"}, "amount"),
+    ("/api/billing/customer-refund", {"bill_id": "BILL-NAN-2", "customer_id": NAN_CUSTOMER,
+                                      "amount": "@"}, "amount"),
+    ("/api/billing/auto-pay/configure", {"customer_id": NAN_CUSTOMER, "policy_id": "POL-NAN-1", "enabled": True,
+                                         "max_amount": "@"}, "max_amount"),
+    ("/api/claim/CLM-NAN-1/approve", {"approved_amount": "@"}, "approved_amount"),
+    ("/api/customer/allocation", {"customer_id": NAN_CUSTOMER, "index_pct": "@", "bonds_pct": 30,
+                                  "crypto_pct": 10}, "index_pct"),
+])
+def test_an_amount_that_is_text_is_a_400_that_names_the_field(nan_books, path, payload, key):
+    """These routes answered 500, or took the text as a figure; text that is not a number is the caller's error."""
+    answers = []
+    for literal in NOT_FINITE_TEXT + ('"abc"',):
+        for who, headers in nan_books["sessions"].items():
+            nan_books["reset"]()
+            before = nan_books["books"]()
+            status, body = _send_raw(path, _nan_body(payload, nan_books["account"], literal), headers)
+            assert nan_books["books"]() == before, (path, literal, who)
+            if status != 403:
+                answers.append((literal, who, status, body))
+    assert answers
+    assert [row for row in answers if row[2:] != (400, {"error": f"{key} must be a number"})] == []
+
+
+def test_a_claim_is_not_left_approved_when_its_approved_amount_is_not_a_number(nan_books):
+    """The route marked the claim approved and then failed on the figure."""
+    portal = nan_books["portal"]
+    for literal in NOT_FINITE_JSON + NOT_FINITE_TEXT + ('"abc"',):
+        nan_books["reset"]()
+        status, _body = _send_raw("/api/claim/CLM-NAN-1/approve", '{"approved_amount": %s}' % literal,
+                                  nan_books["sessions"]["admin"])
+        claim = portal.CLAIMS["CLM-NAN-1"]
+        assert (status, claim["status"], claim.get("approved_amount")) == (400, "pending", None), literal
+
+
+def test_a_finite_number_still_reaches_the_route(nan_books):
+    """The refusal is for the figure, not for the request: the same bodies with a number in them are served."""
+    portal = nan_books["portal"]
+    owner, admin = nan_books["sessions"]["owner"], nan_books["sessions"]["admin"]
+    nan_books["reset"]()
+
+    status, body = _send_raw("/api/health-wallet/deposit", '{"customer_id": "%s", "amount": 25.5}' % NAN_CUSTOMER,
+                             owner)
+    assert status == 200 and body.get("success") is True, body
+    assert portal.HEALTH_WALLETS[NAN_CUSTOMER]["balance"] == 325.5
+
+    status, body = _send_raw("/api/savings/withdraw",
+                             '{"account_id": "%s", "amount": 1e2}' % nan_books["account"].account_id, owner)
+    assert status == 200 and body.get("success") is True, body
+    assert nan_books["account"].balance == 400.0
+
+    status, body = _send_raw("/api/admin/balance-sheet/deposit", '{"amount": "75", "reserve_type": "claims_reserve"}',
+                             admin)
+    assert status == 200 and body.get("success") is True, body
+
+    status, body = _send_raw("/api/billing/auto-pay/configure", json_text({
+        "customer_id": NAN_CUSTOMER, "policy_id": "POL-NAN-1", "enabled": True, "max_amount": None}), owner)
+    assert status != 400 or "must be a number" not in str(body.get("error")), body
+
+    # A word that only looks like one of the refused numbers is text, and is served as text.
+    status, body = _send_raw("/api/health-wallet/deposit", json_text({
+        "customer_id": NAN_CUSTOMER, "amount": 1, "note": "NaN Infinity -Infinity 1e999"}), owner)
+    assert status == 200 and body.get("success") is True, body
+
+
+def json_text(value):
+    import json
+
+    return json.dumps(value)
+
+
+# Early body reads: each of these sections reads the request before the shared reader does. The last value is
+# the status a body of finite numbers gets where that answer writes nothing, as proof the route is still reached.
+NOT_FINITE_EARLY_READS = [
+    ("POST", "/api/delivery/request", "owner", None),
+    ("POST", "/api/delivery/bid", "owner", None),
+    ("POST", "/api/agent/invitations", "owner", 403),
+    ("POST", "/api/admin/agents/commissions/clawback", "admin", None),
+    ("POST", "/api/foundations", "owner", 400),
+    ("POST", "/api/admin/ai-agents/thresholds/promote", "admin", 400),
+    ("POST", "/api/admin/ai-bi/query", "admin", 400),
+    ("POST", "/api/security/autopilot", "admin", 400),
+    ("POST", "/api/chat-application/start", "owner", None),
+    ("POST", "/api/claims-chat/start", "owner", None),
+    ("POST", "/api/business-plan/factors", "admin", None),
+    ("POST", "/api/actuarial/config", "admin", None),
+    ("POST", "/api/actuarial/tables", "admin", 400),
+    ("POST", "/api/actuarial/table-update", "admin", 400),
+    ("POST", "/api/actuarial/simulate", "admin", None),
+    ("POST", "/api/actuarial/reserves/project", "admin", 400),
+    ("POST", "/api/actuarial/annuity-reserve/forecast", "admin", None),
+    ("POST", "/api/actuarial/valuation", "admin", 404),
+    ("POST", "/api/actuarial/savings-allocation", "admin", 404),
+    ("POST", "/api/actuarial/phinsafe/bind", "admin", 409),
+    ("POST", "/api/actuarial/ltc-life-research/stage", "admin", None),
+    ("POST", "/api/actuarial/ltc-life-research/promote", "admin", None),
+    ("POST", "/api/actuarial/reset-table", "admin", None),
+    ("POST", "/api/actuarial/versions/restore", "admin", None),
+    ("POST", "/api/actuarial/reconcile", "admin", None),
+    ("POST", "/api/actuarial/uploaded-tables/use", "admin", None),
+    ("POST", "/api/actuarial/uploaded-tables/cohort/remove", "admin", None),
+    ("POST", "/api/actuarial/reports/export", "admin", None),
+    ("POST", "/api/terminal/bracket-order", "admin", None),
+    ("POST", "/api/terminal/oco-order", "admin", None),
+    ("POST", "/api/terminal/options/order", "admin", None),
+    ("POST", "/api/customer/wallet-withdrawals", "owner", None),
+    ("POST", "/api/admin/referral-rewards/plan", "admin", 400),
+    ("POST", "/api/admin/cashflow/post-claim-transfers", "admin", None),
+    ("PUT", "/api/admin/foundations/FND-NAN-1/members/MEM-NAN-1", "admin", None),
+]
+
+
+@pytest.mark.parametrize("method, path, who, served", NOT_FINITE_EARLY_READS,
+                         ids=[f"{row[0]} {row[1]}" for row in NOT_FINITE_EARLY_READS])
+def test_a_section_that_reads_the_body_itself_refuses_a_number_that_is_not_finite(nan_books, method, path, who,
+                                                                                  served):
+    portal = nan_books["portal"]
+    already = _not_finite_stored(portal)
+    headers = nan_books["sessions"][who]
+    before = nan_books["books"]()
+    for literal in NOT_FINITE_JSON:
+        for body in ('{"amount": %s}' % literal, '{"rows": [{"a": 1}, {"rate": [0.5, %s]}]}' % literal):
+            answer = _send_raw(path, body, headers, method=method)
+            assert answer == (400, NOT_FINITE_REFUSAL), (path, body)
+    if served is not None:
+        status, body = _send_raw(path, '{"amount": 5, "rows": [{"rate": [0.5, 1e3]}]}', headers, method=method)
+        assert status == served and body != NOT_FINITE_REFUSAL, (path, status, body)
+    assert nan_books["books"]() == before
+    assert _not_finite_stored(portal) - already == set()
+
+
+# --- The movers refuse it themselves, whoever calls them -------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES, ids=["nan", "inf", "-inf"])
+def test_the_shared_debit_and_credit_leave_the_row_alone_for_an_amount_that_is_not_finite(bad):
+    from services.savings_pipeline_service import credit_account_balance, debit_account_balance
+
+    row = {"balance": 100.0}
+    assert debit_account_balance(row, bad) is None
+    assert credit_account_balance(row, bad) is None
+    assert row == {"balance": 100.0}
+    for text in ("nan", "inf", "-inf", "Infinity", "1e999"):
+        assert debit_account_balance(row, text) is None and credit_account_balance(row, text) is None
+        assert row == {"balance": 100.0}
+    assert debit_account_balance(row, 40) == 60.0 and credit_account_balance(row, 15.5) == 75.5
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES, ids=["nan", "inf", "-inf"])
+def test_a_balance_that_is_not_finite_covers_no_debit(bad):
+    """``inf`` covered any debit and stayed ``inf``; ``nan`` was written back as the new balance."""
+    import math
+
+    from services.savings_pipeline_service import debit_account_balance
+
+    row = {"balance": bad}
+    assert debit_account_balance(row, 10) is None
+    assert row["balance"] is bad or (math.isnan(bad) and math.isnan(row["balance"]))
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES + ("nan", None), ids=["nan", "inf", "-inf", "text", "none"])
+def test_unified_balance_moves_nothing_for_an_amount_that_is_not_finite(bad):
+    accounts = {"CUST-1": {"balance": 100.0, "balance_is_unallocated_cash": True}}
+    service, recorded = _balance_service(accounts)
+    service.health_wallets["CUST-1"] = {"balance": 80.0, "transactions": []}
+    service.algo_trading_balances["CUST-1"] = {"available": 50.0, "in_positions": 0, "total_pnl": 0}
+    refused = {"success": False, "error": "Amount must be a number"}
+
+    for source in ("investment_account", "health_wallet"):
+        assert service.transfer_to_algo_trading("CUST-1", bad, source=source) == refused
+    for destination in ("investment_account", "health_wallet"):
+        assert service.withdraw_from_algo_trading("CUST-1", bad, destination=destination) == refused
+    assert accounts["CUST-1"] == {"balance": 100.0, "balance_is_unallocated_cash": True}
+    assert service.health_wallets["CUST-1"] == {"balance": 80.0, "transactions": []}
+    assert service.algo_trading_balances["CUST-1"] == {"available": 50.0, "in_positions": 0, "total_pnl": 0}
+    assert recorded == [] and service.transaction_ledger == {} and service.nft_ledger == {}
+
+    assert service.transfer_to_algo_trading("CUST-1", 30.0, source="investment_account")["success"] is True
+    assert (accounts["CUST-1"]["balance"], service.algo_trading_balances["CUST-1"]["available"]) == (70.0, 80.0)
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES + ("nan",), ids=["nan", "inf", "-inf", "text"])
+def test_the_tracker_moves_nothing_for_an_amount_that_is_not_finite(bad):
+    from services.portfolio_tracker_service import PortfolioType, TradeType
+
+    tracker, recorded = _tracker(lambda symbols: {symbol: {"price": 10.0} for symbol in symbols})
+    refused = {"success": False, "error": "Amount must be a number"}
+    for debit_source in (True, False):
+        assert tracker.deposit_to_algo("CUST-T", bad, "investment", debit_source=debit_source) == refused
+    assert tracker.deposit_to_algo("CUST-T", bad, "health_wallet") == refused
+    for trade_type in (TradeType.BUY, TradeType.SELL):
+        for book in (PortfolioType.INVESTMENT, PortfolioType.ALGO_TRADING):
+            assert tracker.execute_trade("CUST-T", "BTC", trade_type, bad, book) == refused
+    assert tracker.investment_accounts == {"CUST-T": {"balance": 500.0}}
+    assert tracker.algo_balances.get("CUST-T") in (None, {"available": 0, "in_positions": 0, "total_pnl": 0})
+    assert not tracker.positions.get("CUST-T") and not tracker.trades.get("CUST-T") and recorded == []
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES + ("nan",), ids=["nan", "inf", "-inf", "text"])
+def test_the_savings_account_moves_nothing_for_an_amount_that_is_not_finite(bad):
+    from services.investment_portfolio_service import InvestmentPortfolioService
+
+    service = InvestmentPortfolioService()
+    account = service.create_savings_account("CUST-NF", "POL-NF", 0.0)
+    service.deposit(account.account_id, 200.0)
+    quote = _live_quote("BTC", 10.0)
+    bought = service.invest(account.account_id, "BTC", 50.0, quote=quote)
+    assert bought["success"] is True, bought
+    held = [(asset.symbol, asset.quantity) for asset in account.assets]
+    rows = len(account.transactions)
+    refused = {"success": False, "error": "Amount must be a number"}
+
+    assert service.deposit(account.account_id, bad) == refused
+    assert service.withdraw(account.account_id, bad) == refused
+    for spend_cash in (True, False):
+        assert service.invest(account.account_id, "BTC", bad, spend_cash=spend_cash, quote=quote) == refused
+    assert service.sell_asset(account.account_id, "BTC", bad, quote=quote) == {
+        "success": False, "error": "Quantity must be a number"}
+    assert account.balance == 150.0
+    assert [(asset.symbol, asset.quantity) for asset in account.assets] == held
+    assert len(account.transactions) == rows
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES + ("nan",), ids=["nan", "inf", "-inf", "text"])
+def test_the_pipeline_and_the_marketplace_wallet_take_no_deposit_that_is_not_finite(bad):
+    from services.marketplace_service import MarketplaceService
+
+    pipeline = SavingsPipelineService()
+    pipeline.create_pipeline_account("CUST-NF")
+    before = repr(vars(pipeline.accounts["CUST-NF"]))
+    assert pipeline.deposit_to_pipeline("CUST-NF", bad) == {
+        "success": False, "error": "Deposit amount must be a number"}
+    assert repr(vars(pipeline.accounts["CUST-NF"])) == before and pipeline.transactions == []
+
+    marketplace = MarketplaceService()
+    marketplace.wallet_balances["CUST-NF"] = 40.0
+    assert marketplace.add_funds_to_wallet("CUST-NF", bad) == {"success": False, "error": "Invalid amount"}
+    assert marketplace.wallet_balances == {"CUST-NF": 40.0} and marketplace.nft_registry == {}
+    assert marketplace.add_funds_to_wallet("CUST-NF", 10.0)["success"] is True
+    assert marketplace.wallet_balances["CUST-NF"] == 50.0
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES, ids=["nan", "inf", "-inf"])
+def test_the_billing_engine_writes_no_payment_or_refund_for_an_amount_that_is_not_finite(monkeypatch, bad):
+    from billing_engine import BillingEngine
+
+    import billing_engine
+
+    monkeypatch.setattr(billing_engine.random, "random", lambda: 0.0)  # the demo gateway declines 1 in 20
+    engine = BillingEngine()
+    paid = engine.process_payment("CUST-NF", 100.0, "POL-NF")
+    assert paid["success"] is True, paid
+    rows = copy_of(engine.transactions)
+    history = copy_of(engine.billing_history)
+
+    refused = engine.process_payment("CUST-NF", bad, "POL-NF")
+    assert (refused["success"], refused["error"]) == (False, "Amount must be a number")
+    assert engine.refund_payment(paid["transaction_id"], bad) == {
+        "success": False, "error": "Refund amount must be a number"}
+    assert engine.transactions == rows and engine.billing_history == history
+
+
+def copy_of(value):
+    import copy
+
+    return copy.deepcopy(value)
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES + ("nan", "inf", "-inf", "1e999", 10 ** 400),
+                         ids=["nan", "inf", "-inf", "text-nan", "text-inf", "text--inf", "text-1e999", "huge"])
+def test_a_premium_adjustment_that_is_not_finite_is_no_adjustment(bad):
+    """``max(-0.5, min(2.0, nan))`` is ``2.0``: NaN was billed as the largest loading there is."""
+    from services.underwriting_integrity_service import apply_premium_adjustment
+
+    def priced(adjustment):
+        policy = {"id": "POL-NF", "annual_premium": 1200.0, "monthly_premium": 100.0}
+        app = {"id": "UW-NF"}
+        apply_premium_adjustment(policy=policy, app=app, adjustment=adjustment)
+        return policy, app
+
+    assert priced(bad) == priced(0)
+    assert priced(0.25) != priced(0)
+
+
+@pytest.mark.parametrize("field", ["wallet_pct", "investment_pct", "algo_pct", "index_pct", "bonds_pct",
+                                   "crypto_pct"])
+def test_an_allocation_percent_that_is_not_a_finite_number_is_refused_and_not_stored(field):
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    customer_id = "CUST-NF-ALLOC"
+    good = {"wallet_pct": 30, "investment_pct": 65, "algo_pct": 5, "index_pct": 60, "bonds_pct": 30,
+            "crypto_pct": 10}
+    try:
+        stored = copy_of(portal.update_customer_allocation(customer_id, dict(good)))
+        for bad in NOT_FINITE_VALUES + ("60", None, True):
+            with pytest.raises(ValueError, match=f"{field} must be a number"):
+                portal.update_customer_allocation(customer_id, {**good, field: bad})
+            assert portal.CUSTOMER_ALLOCATIONS[customer_id] == stored
+    finally:
+        portal.CUSTOMER_ALLOCATIONS.pop(customer_id, None)
+
+
+def test_is_finite_number_is_true_only_for_a_finite_number():
+    from decimal import Decimal
+
+    from services.agent_helpers import is_finite_number
+
+    assert all(is_finite_number(value) for value in (0, 5, -2.5, 1e308, Decimal("3.10"), True))
+    assert not any(is_finite_number(value) for value in (
+        float("nan"), float("inf"), float("-inf"), Decimal("NaN"), Decimal("Infinity"), "5", "nan", None, [], {}))
+    assert is_finite_number(10 ** 400) is False
+
+
+def test_the_portal_number_readers_do_not_pass_on_a_number_that_is_not_finite():
+    import math
+
+    import web_portal.server as portal
+
+    for bad in NOT_FINITE_VALUES + ("nan", "inf", "-inf", "Infinity", "1e999", 10 ** 400):
+        assert portal.safe_float(bad, 7.0, finite_only=True) == 7.0
+        assert portal.safe_int(bad, 3) == 3
+    assert portal.safe_float("12.5", finite_only=True) == 12.5 and portal.safe_float(4, finite_only=True) == 4.0
+    assert portal.safe_float(10 ** 400, 7.0) == 7.0
+    # Reading a stored figure for display is unchanged: the reader of a book does not rewrite it.
+    assert math.isnan(portal.safe_float(float("nan")))
+
+
+# --- Figures the money routes above do not carry ---------------------------------------------------------
+
+BROKER_ORDERS = [
+    ("/api/terminal/bracket-order", "submit_bracket_order",
+     {"symbol": "AAPL", "side": "sell", "qty": 3, "take_profit_price": 5, "stop_loss_price": 1, "limit_price": 4}),
+    ("/api/terminal/oco-order", "submit_oco_order",
+     {"symbol": "AAPL", "qty": 3, "take_profit_price": 5, "stop_loss_price": 1}),
+    ("/api/terminal/options/order", "place_option_order",
+     {"symbol": "AAPL", "side": "sell", "order_type": "limit", "qty": 3, "limit_price": 4}),
+]
+
+
+@pytest.mark.parametrize("path, method, order", BROKER_ORDERS, ids=[row[0] for row in BROKER_ORDERS])
+def test_no_order_goes_to_the_broker_with_a_figure_that_is_not_a_number(nan_books, monkeypatch, path, method,
+                                                                        order):
+    """These routes called ``float`` on the request and passed the result to the broker."""
+    import json
+
+    portal = nan_books["portal"]
+    sent = []
+
+    class Broker:
+        pass
+
+    setattr(Broker, method, lambda self, **figures: sent.append(figures) or {"success": True})
+    monkeypatch.setattr(portal, "_trading_platform", Broker())
+    monkeypatch.setattr(portal, "trading_platform_enabled", True)
+    monkeypatch.setattr(portal, "terminal_access_enabled", True)
+    monkeypatch.setattr(portal, "validate_terminal_access", lambda key: True)
+    admin = nan_books["sessions"]["admin"]
+    figures = [key for key, value in order.items() if not isinstance(value, str)]
+    for key in figures:
+        for literal in NOT_FINITE_TEXT + ('"abc"', "[1]"):
+            body = json.dumps(dict(order, **{key: "@"})).replace('"@"', literal)
+            assert _send_raw(path, body, admin) == (400, {"error": f"{key} must be a number"}), (key, literal)
+        for literal in NOT_FINITE_JSON:
+            body = json.dumps(dict(order, **{key: "@"})).replace('"@"', literal)
+            assert _send_raw(path, body, admin) == (400, NOT_FINITE_REFUSAL), (key, literal)
+    assert sent == []
+
+    # The order as written, with one figure as text that is a number, and with the optional figures left out.
+    assert _send_raw(path, json.dumps(dict(order, qty="3")), admin) == (200, {"success": True})
+    assert _send_raw(path, json.dumps({"symbol": "AAPL"}), admin) == (200, {"success": True})
+    asked = {key: (float(value) if key in figures else value) for key, value in order.items()}
+    bare = {"symbol": "AAPL", "qty": 1.0}
+    if "side" in order:
+        bare["side"] = "buy"
+    if "order_type" in order:
+        bare["order_type"] = "market"
+    for key in figures:
+        bare.setdefault(key, None if key == "limit_price" else 0.0)
+    assert sent == [asked, bare]
+    assert all(type(row[key]) is float for row in sent for key in figures if row[key] is not None)
+
+
+# (path, body with "@" where the figure goes, the session that sends it)
+NOT_FINITE_TEXT_ELSEWHERE = [
+    *[("/api/pipeline/settings", {"customer_id": NAN_CUSTOMER, "allocation_config": {field: "@"}}, "owner")
+      for field in ("wallet_pct", "investment_pct", "algo_trading_pct", "index_pct", "bonds_pct", "crypto_pct")],
+    ("/api/pipeline/market-conditions", {"sentiment": "@"}, "admin"),
+    ("/api/pipeline/market-conditions", {"volatility": "@"}, "admin"),
+    ("/api/secure/initiate", {"customer_id": NAN_CUSTOMER, "operation_type": "withdrawal",
+                              "email": "nan@example.com", "amount": "@"}, "owner"),
+    *[("/api/marketplace/providers/search", {field: "@"}, "owner")
+      for field in ("latitude", "longitude", "radius_km")],
+    *[("/api/actuarial/simulate", {field: "@"}, "admin")
+      for field in ("age_mean", "age_std", "coverage_min", "coverage_max", "coverage_median", "male_pct",
+                    "female_pct", "smoker_pct", "former_smoker_pct")],
+]
+
+
+def _elsewhere_id(row):
+    import json
+
+    return f"{row[0]} {json.dumps(row[1]).split(chr(34) + '@' + chr(34))[0].rsplit(chr(34), 2)[-2]}"
+
+
+@pytest.mark.parametrize("path, template, who", NOT_FINITE_TEXT_ELSEWHERE,
+                         ids=[_elsewhere_id(row) for row in NOT_FINITE_TEXT_ELSEWHERE])
+def test_text_that_reads_as_not_finite_is_refused_where_a_route_turns_it_into_a_figure(nan_books, path, template,
+                                                                                      who):
+    import json
+    from dataclasses import asdict
+
+    portal = nan_books["portal"]
+    pipeline = portal.savings_pipeline_service
+
+    def kept():
+        account = pipeline.accounts.get(NAN_CUSTOMER)
+        return json.dumps({"config": asdict(account.allocation_config) if account else None,
+                           "market": [pipeline.market_sentiment, pipeline.volatility_index],
+                           "books": nan_books["books"]()}, sort_keys=True, default=str)
+
+    pipeline.get_or_create_account(NAN_CUSTOMER)
+    already = _not_finite_stored(portal)
+    before = kept()
+    try:
+        for literal in NOT_FINITE_TEXT:
+            status, body = _send_raw(path, json.dumps(template).replace('"@"', literal),
+                                     nan_books["sessions"][who])
+            assert status >= 400 and "not a finite number" in str(body.get("error")), (path, literal, status, body)
+            assert kept() == before, (path, literal)
+        assert _not_finite_stored(portal) - already == set()
+    finally:
+        pipeline.accounts.pop(NAN_CUSTOMER, None)
+
+
+def test_a_risk_upload_writes_no_score_or_cover_that_is_not_a_finite_number(nan_books):
+    import json
+
+    portal = nan_books["portal"]
+    admin = nan_books["sessions"]["admin"]
+    already = _not_finite_stored(portal)
+    applications = set(portal.UNDERWRITING_APPLICATIONS)
+    try:
+        for literal in NOT_FINITE_TEXT:
+            nan_books["reset"]()
+            figure = json.loads(literal)
+            on_file = portal.UNDERWRITING_APPLICATIONS["UW-NAN-1"]
+            kept = (on_file.get("risk_score"), on_file.get("coverage_amount"))
+            # The bulk sheet: an application that is on file keeps its figures, and a new row takes the defaults.
+            status, body = _send_raw("/api/risk-dashboard/upload", json.dumps([
+                {"application_id": "UW-NAN-1", "risk_score": figure, "coverage_amount": figure},
+                {"application_id": "UW-NAN-NEW", "risk_score": figure, "coverage": figure}]), admin)
+            assert status == 201 and body["errors"] == [], body
+            on_file = portal.UNDERWRITING_APPLICATIONS["UW-NAN-1"]
+            assert (on_file.get("risk_score"), on_file.get("coverage_amount")) == kept and kept[1] == 100000
+            added = portal.UNDERWRITING_APPLICATIONS.pop("UW-NAN-NEW")
+            # The database keeps a score as text, so both are compared as numbers.
+            assert (float(added["risk_score"]), float(added["coverage_amount"])) == (50.0, 0.0)
+
+            # The per-customer sheet names the row it does not take.
+            status, body = _send_raw("/api/risk-assessment/upload", json.dumps({
+                "filename": "scores.json", "data": [{"customer_id": NAN_CUSTOMER, "risk_score": figure}]}), admin)
+            assert status == 200 and (body["processed"], body["created"], body["updated"]) == (0, 0, 0), body
+            assert body["errors"] == ["Row 1: risk_score must be a number"]
+            assert _not_finite_stored(portal) - already == set(), literal
+
+        # A score that is a number is still taken.
+        status, body = _send_raw("/api/risk-dashboard/upload", json.dumps([
+            {"application_id": "UW-NAN-1", "risk_score": "72.5", "coverage_amount": "250000"}]), admin)
+        assert status == 201, body
+        on_file = portal.UNDERWRITING_APPLICATIONS["UW-NAN-1"]
+        assert (float(on_file["risk_score"]), float(on_file["coverage_amount"])) == (72.5, 250000.0)
+    finally:
+        for key in set(portal.UNDERWRITING_APPLICATIONS) - applications - {"UW-NAN-1"}:
+            portal.UNDERWRITING_APPLICATIONS.pop(key, None)
+
+
+def test_a_bot_keeps_its_limits_when_the_new_one_is_not_a_finite_number(nan_books, monkeypatch):
+    import json
+    from dataclasses import asdict
+
+    portal = nan_books["portal"]
+    owner = nan_books["sessions"]["owner"]
+    bot = _gate_bot(monkeypatch, portal, "BOT-NAN-1", nan_books["account"].account_id, NAN_CUSTOMER)
+    as_stored = asdict(bot)
+    for field in ("max_position_size", "stop_loss_pct", "take_profit_pct", "trailing_stop_pct"):
+        for literal in NOT_FINITE_TEXT:
+            status, body = _send_raw("/api/algo/bots/update",
+                                     json.dumps({"bot_id": bot.bot_id, field: "@"}).replace('"@"', literal), owner)
+            assert status >= 400 and "not a finite number" in str(body.get("error")), (field, literal, body)
+            assert asdict(bot) == as_stored, (field, literal)
+        status, body = _send_raw("/api/algo/bots/update", json.dumps({"bot_id": bot.bot_id, field: "2.5"}), owner)
+        assert status == 200 and getattr(bot, field) == 2.5, (field, body)
+        as_stored = asdict(bot)
+
+
+def test_a_supplier_offer_takes_no_price_or_fee_that_is_not_a_finite_number(nan_books, monkeypatch):
+    """The portal's own writer, used when the supply chain service is off, and the service's reader."""
+    import json
+
+    from services.supply_chain_ecosystem_service import SupplyChainEcosystemService as Service
+
+    portal = nan_books["portal"]
+    admin = nan_books["sessions"]["admin"]
+    monkeypatch.setattr(portal, "supply_chain_enabled", False)
+    offer = {"supplier_id": "SUP-NAN-1", "id": "OFF-NAN-1", "category": "consultation", "name": "Visit"}
+    already = _not_finite_stored(portal)
+    try:
+        status, body = _send_raw("/api/supplier/offers/upsert", json.dumps(dict(
+            offer, price="40", delivery_fee="3", tax_rate_pct="17")), admin)
+        assert status == 201, body
+        stored = copy_of(portal.SUPPLIER_OFFERS["OFF-NAN-1"])
+        assert (stored["price"], stored["delivery_config"]["fee"], stored["billing_config"]["tax_rate_pct"]) == (
+            40.0, 3.0, 17.0)
+        for literal in NOT_FINITE_TEXT:
+            figure = json.loads(literal)
+            answer = _send_raw("/api/supplier/offers/upsert", json.dumps(dict(offer, price=figure)), admin)
+            assert answer == (400, {"error": "Invalid price"}), literal
+            kept = {key: value for key, value in portal.SUPPLIER_OFFERS["OFF-NAN-1"].items()}
+            assert kept == stored, literal
+            # A fee or a tax rate that is not a number is no fee and no tax, as it is for other text.
+            status, body = _send_raw("/api/supplier/offers/upsert", json.dumps(dict(
+                offer, price=40, delivery_fee=figure, tax_rate_pct=figure)), admin)
+            assert status == 200, body
+            row = portal.SUPPLIER_OFFERS["OFF-NAN-1"]
+            assert (row["price"], row["delivery_config"]["fee"], row["billing_config"]["tax_rate_pct"]) == (
+                40.0, 0.0, 0.0)
+            portal.SUPPLIER_OFFERS["OFF-NAN-1"] = copy_of(stored)
+        assert _not_finite_stored(portal) - already == set()
+    finally:
+        portal.SUPPLIER_OFFERS.pop("OFF-NAN-1", None)
+
+    for bad in NOT_FINITE_VALUES + ("nan", "inf", "-inf", "Infinity", "1e999", 10 ** 400):
+        assert Service._safe_float(bad, -1) == -1
+        assert Service._safe_float(bad, None) is None
+        assert Service._normalize_percentage(bad, 0.25) == 0.25
+    assert Service._safe_float("12.5", -1) == 12.5 and Service._safe_float(None, 4.0) == 4.0
+
+
+@pytest.mark.parametrize("bad", NOT_FINITE_VALUES, ids=["nan", "inf", "-inf"])
+def test_the_foundation_book_moves_nothing_for_an_amount_that_is_not_finite(tmp_path, bad):
+    import json
+
+    from services.foundation_service import FoundationCreateRequest, FoundationService
+
+    service = FoundationService(enable_persistence=False, enable_backup=False, enable_billing_integration=False,
+                                data_dir=str(tmp_path))
+    created = service.create_foundation(FoundationCreateRequest(
+        name="Not Finite Foundation", foundation_type="family", description="x", founder_id="CUST-NF-F1"))
+    assert created.success, created.error_message
+    foundation_id = created.foundation_id
+    service._foundations[foundation_id]["status"] = "active"
+    fund_id = service.get_foundation_funds(foundation_id)[0]["id"]
+    paid = service.make_contribution(foundation_id=foundation_id, fund_id=fund_id, member_id="CUST-NF-F1",
+                                     amount=1000.0)
+    assert paid["success"], paid
+    claim = service.submit_claim(foundation_id=foundation_id, fund_id=fund_id, claimant_id="CUST-NF-F1",
+                                 claim_type="general", amount=100.0, description="x")
+    assert claim["success"], claim
+    claim_id = claim["claim"]["id"] if "claim" in claim else claim["claim_id"]
+
+    def book():
+        return json.dumps([service._foundations, service._funds, service._members, service._claims,
+                           service._contributions, service._billing_integration_records], sort_keys=True,
+                          default=str)
+
+    before = book()
+    refusal = {"success": False, "error": "Amount must be a number"}
+    assert service.make_contribution(foundation_id=foundation_id, fund_id=fund_id, member_id="CUST-NF-F1",
+                                     amount=bad) == refusal
+    assert service.make_contribution_with_billing(foundation_id=foundation_id, fund_id=fund_id,
+                                                  member_id="CUST-NF-F1", amount=bad) == refusal
+    assert service.submit_claim(foundation_id=foundation_id, fund_id=fund_id, claimant_id="CUST-NF-F1",
+                                claim_type="general", amount=bad, description="x") == refusal
+    assert service.approve_claim(claim_id=claim_id, approver_id="CUST-NF-F1", approved_amount=bad) == refusal
+    assert service.deposit_to_wallet(customer_id="CUST-NF-F1", amount=bad, payment_method="credit_card") == refusal
+    assert book() == before
+    assert "nan" not in before.lower() and "infinity" not in before.lower()
+
+    # The same claim is still approved for a figure that is a number.
+    approved = service.approve_claim(claim_id=claim_id, approver_id="CUST-NF-F1", approved_amount=60.0)
+    assert approved["success"], approved
+    assert service._funds[fund_id]["balance"] == 940.0
+
+
+def test_the_foundation_and_threshold_handlers_read_no_text_as_a_figure_that_is_not_finite(tmp_path,
+                                                                                          monkeypatch):
+    import json
+
+    from services.ai_threshold_config import get_threshold_config
+    from services.foundation_service import FoundationCreateRequest, FoundationService
+    from web_portal import api_extensions as ext
+
+    service = FoundationService(enable_persistence=False, enable_backup=False, enable_billing_integration=False,
+                                data_dir=str(tmp_path))
+    monkeypatch.setattr(ext, "get_foundation_service", lambda *args, **kwargs: service)
+    created = service.create_foundation(FoundationCreateRequest(
+        name="Not Finite Handlers", foundation_type="family", description="x", founder_id="CUST-NF-F2"))
+    assert created.success, created.error_message
+    foundation_id = created.foundation_id
+    service._foundations[foundation_id]["status"] = "active"
+    fund_id = service.get_foundation_funds(foundation_id)[0]["id"]
+
+    def book():
+        return json.dumps({name: value for name, value in vars(service).items()
+                           if isinstance(value, dict)}, sort_keys=True, default=str)
+
+    member = {"customer_id": "CUST-NF-F2", "username": "nf", "role": "customer"}
+    admin = {"username": "nf-admin", "role": "admin"}
+    before = book()
+    thresholds = get_threshold_config().export()
+    for text in ("nan", "inf", "-inf", "Infinity", "1e999"):
+        for call in (
+                lambda: ext.handle_wallet_deposit(member, {"amount": text}),
+                lambda: ext.handle_foundation_contribute(member, foundation_id, {"amount": text}),
+                lambda: ext.handle_contribution_with_billing(member, foundation_id, {"amount": text}),
+                lambda: ext.handle_foundation_claim_submit(member, foundation_id,
+                                                           {"fund_id": fund_id, "amount": text}),
+                lambda: ext.handle_foundation_claim_approve(member, foundation_id, "FCLAIM-NF-1",
+                                                            {"approved_amount": text}),
+                lambda: ext.handle_foundation_vote_create(member, foundation_id,
+                                                          {"title": "x", "threshold": text})):
+            with pytest.raises(ValueError, match="not a finite number"):
+                call()
+        assert ext.handle_ai_agent_threshold_promote(admin, {
+            "segment": "nf-segment", "approve": text, "reject": 0.1, "reason": "x"}) == (
+                400, {"error": "approve and reject must be numbers"})
+        assert ext.handle_ai_agent_threshold_promote(admin, {
+            "segment": "nf-segment", "approve": 0.9, "reject": text, "reason": "x"}) == (
+                400, {"error": "approve and reject must be numbers"})
+        assert ext.handle_ai_agent_eval("ai_automation_controller", admin, {"target_precision": [text]}) == (
+            400, {"error": "Invalid query parameter: not a finite number"})
+    assert book() == before
+    assert get_threshold_config().export() == thresholds
+
+    # Text that is a number is still a contribution.
+    status, body = ext.handle_foundation_contribute(member, foundation_id, {"amount": "25"})
+    assert status == 200 and service._funds[fund_id]["balance"] == 25.0, body
+
+
+def test_a_stored_simulation_is_not_repriced_with_a_rate_that_is_not_finite(nan_books, monkeypatch):
+    import json
+
+    import services.actuarial_service as actuarial
+
+    portal = nan_books["portal"]
+    admin = nan_books["sessions"]["admin"]
+    asked = []
+
+    class Calculator:
+        def project(self, simulation, config):
+            return {"projection": []}
+
+    monkeypatch.setitem(portal.ACTUARIAL_SIMULATIONS, "SIM-NAN-1", {"simulation_id": "SIM-NAN-1", "policies": []})
+    monkeypatch.setattr(actuarial, "apply_savings_allocation",
+                        lambda simulation, share: asked.append(("allocation", share)) or {"share": share})
+    monkeypatch.setattr(actuarial, "get_reserve_calculator", lambda: Calculator())
+
+    def reference(**rates):
+        asked.append(("reference", rates["savings_rate"]))
+        raise RuntimeError("stop after the rate is read")
+
+    monkeypatch.setattr(actuarial, "build_risk_reference", reference)
+    for literal in NOT_FINITE_TEXT:
+        figure = json.loads(literal)
+        status, body = _send_raw("/api/actuarial/savings-allocation", json.dumps({
+            "simulation_id": "SIM-NAN-1", "savings_allocation_pct": figure}), admin)
+        assert (status, body) == (500, {"error": "not a finite number"}), literal
+        status, body = _send_raw("/api/actuarial/reports/export", json.dumps({
+            "simulation_id": "SIM-NAN-1", "reference_savings_rate": figure}), admin)
+        assert status == 500 and body["error"] == "not a finite number", (literal, body)
+    assert asked == []
+
+    status, body = _send_raw("/api/actuarial/savings-allocation", json.dumps({
+        "simulation_id": "SIM-NAN-1", "savings_allocation_pct": "20"}), admin)
+    assert (status, body) == (200, {"success": True, "allocation": {"share": 0.2}})
+    status, body = _send_raw("/api/actuarial/reports/export", json.dumps({
+        "simulation_id": "SIM-NAN-1", "reference_savings_rate": "0.2"}), admin)
+    assert status == 500 and body["error"] == "stop after the rate is read"
+    assert asked == [("allocation", 0.2), ("reference", 0.2)]
+
+
+def test_a_simulation_is_not_run_on_a_savings_rate_that_is_not_finite(nan_books, monkeypatch):
+    """These four knobs have always read text that is not a number as zero."""
+    import json
+    import math
+
+    import services.actuarial_service as actuarial
+
+    portal = nan_books["portal"]
+    admin = nan_books["sessions"]["admin"]
+    runs = []
+
+    class Simulator:
+        def generate_portfolio(self, params):
+            runs.append((params.savings_allocation_pct, params.savings_rate, params.savings_yield_pct))
+            return {"simulation_id": "SIM-NAN-2"}
+
+    monkeypatch.setattr(actuarial, "get_portfolio_simulator", lambda: Simulator())
+    monkeypatch.setitem(portal.ACTUARIAL_SIMULATIONS, "SIM-NAN-2", {})
+    for literal in NOT_FINITE_TEXT + ('"abc"',):
+        figure = json.loads(literal)
+        for body in ({"savings_rate": figure}, {"savings_allocation_pct": figure}, {"savings_yield_pct": figure},
+                     {"savings_rate": figure, "savings_allocation_pct": figure, "savings_yield_pct": figure}):
+            status, answer = _send_raw("/api/actuarial/simulate", json.dumps(dict(body, customer_count=1)), admin)
+            assert status == 200, (literal, answer)
+            assert runs.pop() == (0.0, 0.0, 0.0), (literal, body)
+    status, answer = _send_raw("/api/actuarial/simulate", json.dumps({
+        "customer_count": 1, "savings_rate": "3", "savings_allocation_pct": "30", "savings_yield_pct": "5"}), admin)
+    assert status == 200 and runs == [(0.3, 3.0, 0.05)], (answer, runs)
+    status, answer = _send_raw("/api/actuarial/simulate", json.dumps({
+        "customer_count": 1, "savings_allocation_pct": "30"}), admin)
+    assert status == 200 and runs[-1][:2] == (0.3, 0.3) and all(math.isfinite(value) for value in runs[-1])
+
+
+def test_a_wallet_purchase_is_not_priced_on_an_amount_that_is_not_finite(nan_books):
+    """Text that is not a number has always been no amount here; the price plan is not worked out on NaN."""
+    import json
+
+    owner = nan_books["sessions"]["owner"]
+    purchase = {"customer_id": NAN_CUSTOMER, "product_id": "P-NAN-1", "product_name": "Checkup", "quantity": 1}
+    before = nan_books["books"]()
+    for literal in NOT_FINITE_TEXT + ('"abc"',):
+        answer = _send_raw("/api/health-wallet/purchase", json.dumps(dict(purchase, amount=json.loads(literal))),
+                           owner)
+        assert answer == (400, {"error": "Product ID and amount required"}), literal
+    assert nan_books["books"]() == before
+
+
+def test_a_query_figure_that_is_not_finite_is_read_as_absent(nan_books):
+    from services.referral_reward_service import _money
+    from web_portal import api_delivery_bidding as delivery
+
+    admin = nan_books["sessions"]["admin"]
+    for text in ("nan", "inf", "-inf", "Infinity", "1e999", "abc"):
+        status, body = _get_json(f"/api/admin/cashflow/trust?bank_balance={text}", admin)
+        assert status == 200 and body["trust"]["bank"]["balance"] is None and body["trust"]["deficit"] is None
+        status, body = _get_json(f"/api/admin/cashflow/cession?expense_loading={text}", admin)
+        assert status == 200, body
+        analytical = body["cession"]["divergence"]["analytical"]
+        assert set(analytical.values()) == {0.0}, (text, analytical)
+        assert delivery._float(text) is None and delivery._float(text, 7.5) == 7.5
+        assert _money(text) == 0.0
+    status, body = _get_json("/api/admin/cashflow/trust?bank_balance=12.5", admin)
+    assert status == 200 and body["trust"]["bank"]["balance"] == 12.5
+    status, body = _get_json("/api/admin/cashflow/cession?expense_loading=12.5", admin)
+    assert status == 200 and body["cession"]["divergence"]["analytical"]["phins_operations"] > 0
+    for bad in NOT_FINITE_VALUES + (10 ** 400,):
+        assert delivery._float(bad) is None and _money(bad) == 0.0
+    assert delivery._float("12.5") == 12.5 and _money("12.345") == 12.35 and _money(None) == 0.0

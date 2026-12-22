@@ -21,6 +21,8 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 import re
 
+from services.agent_helpers import is_finite_number
+
 
 class ServiceCategory(Enum):
     """Service and product categories"""
@@ -771,7 +773,7 @@ class MarketplaceService:
         policy_id: Optional[str] = None
     ) -> Dict:
         """Add funds to customer's health wallet"""
-        if amount <= 0:
+        if not is_finite_number(amount) or amount <= 0:
             return {'success': False, 'error': 'Invalid amount'}
         
         current = self.wallet_balances.get(customer_id, 0.0)
