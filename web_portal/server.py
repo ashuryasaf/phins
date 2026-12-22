@@ -10214,6 +10214,116 @@ def _store_trading_records() -> bool:
     return False
 
 
+# The billing credit book is kept in the snapshot the same way: one sealed
+# record per credit and one per credit transaction. A section read at boot
+# stays here until the credit service has taken it.
+_CREDIT_RECORD_KEYS = ('billing_credits', 'billing_credit_transactions')
+_unapplied_credit_records: Dict[str, Any] = {}
+
+
+def _credit_book():
+    """The billing credit service that holds sealed credit records, or ``None``."""
+    try:
+        from services.billing_credit_service import BillingCreditService
+    except Exception:
+        return None
+    service = globals().get('billing_credit_service')
+    return service if isinstance(service, BillingCreditService) else None
+
+
+def _export_credit_records() -> Dict[str, Any]:
+    """The billing credits and their transactions for this snapshot.
+
+    The service reads both under its own lock, so a spend is not stored
+    without its transaction. A stored record the service has not taken yet
+    is written back as it was read, beside the records the service holds.
+    """
+    book = _credit_book()
+    sections: Dict[str, Any] = book.export_book_records() if book is not None else {}
+    for key in _CREDIT_RECORD_KEYS:
+        live = sections.get(key) or {}
+        if key in _unapplied_credit_records:
+            stored = _unapplied_credit_records[key]
+            waiting = dict(stored) if isinstance(stored, dict) else {'*': stored}
+            live = {**waiting, **live}
+        sections[key] = live
+    return sections
+
+
+def _apply_loaded_credit_records() -> None:
+    """Put the billing credit book read at boot into the credit service.
+
+    A record already on the book is kept. A record that fails its check is
+    withheld by the service (not spendable) and is written back as it was
+    read. With no service the sections stay unapplied.
+    """
+    book = _credit_book()
+    if book is None or not _unapplied_credit_records:
+        return
+    try:
+        report = book.restore_book_records(dict(_unapplied_credit_records))
+    except Exception as exc:
+        print(f"[PERSISTENCE] Billing credit book: not applied ({type(exc).__name__}); kept as stored")
+        return
+    _unapplied_credit_records.clear()
+    for label, part in (
+        ('Billing credits', report.get('credits') or {}),
+        ('Billing credit transactions', report.get('transactions') or {}),
+    ):
+        if part.get('restored') or part.get('withheld'):
+            print(f"  - {label}: {part.get('restored', 0)} restored")
+        for record_id, reason in (part.get('withheld') or {}).items():
+            print(f"[PERSISTENCE] {label}: {record_id} not applied ({reason}); kept as stored")
+
+
+def _credit_records_health() -> Dict[str, Any]:
+    """Counts only: stored credit records that were not applied, and sections not yet applied."""
+    book = _credit_book()
+    withheld = (
+        len(getattr(book, 'withheld_credits', None) or {})
+        + len(getattr(book, 'withheld_transactions', None) or {})
+    )
+    unapplied = len(_unapplied_credit_records)
+    return {
+        'state': 'withheld' if withheld else 'unapplied' if unapplied else 'intact',
+        'withheld': withheld,
+        'unapplied_sections': unapplied,
+    }
+
+
+def _credit_book_copy_stored() -> bool:
+    """Whether the save just made left the credit book where a restart reads it.
+
+    The snapshot file is that place when it is on a volume. When it is not,
+    the copy in the database is, and that copy has to have been written.
+    """
+    if not PERSISTENCE_ENABLED or _open_money_unit() is not None:
+        # Nothing is stored at all, or the save runs once the unit is stored.
+        return True
+    if persistence_file_on_volume():
+        return True
+    store = _ledger_snapshot_store
+    if store is None or not store.enabled:
+        return True
+    return store.status()['state'] == 'ok'
+
+
+def _store_credit_book() -> bool:
+    """Save the snapshot after a billing credit was issued or spent.
+
+    The change is already on the book. A bill is marked as credited only
+    after this says the book is stored. A save that fails leaves the books
+    marked for the next save; it does not undo the change or fail the request.
+    """
+    try:
+        if save_ledger_data(force_db=True) and _credit_book_copy_stored():
+            return True
+    except Exception as exc:
+        print(f"[PERSISTENCE] Billing credit book not stored: {type(exc).__name__}")
+    mark_ledger_dirty()
+    return False
+
+
 def verify_persistence_writable() -> bool:
     """Probe the ledger persistence path at startup.
 
@@ -10298,6 +10408,7 @@ def _persistence_health() -> Dict[str, Any]:
             'file_on_volume': persistence_file_on_volume(),
             'database_copy': store.status()['state'] if store is not None else 'unavailable',
             'trading_records': _trading_records_health(),
+            'credit_records': _credit_records_health(),
         }
     except Exception:
         return {'enabled': PERSISTENCE_ENABLED}
@@ -10791,6 +10902,8 @@ def _save_ledger_data_file(
             # Savings accounts and algo orders, sealed one record each. A
             # record that cannot be sealed fails this save; the file is kept.
             trading_sections = _export_trading_records()
+            # The billing credit book, sealed the same way.
+            credit_sections = _export_credit_records()
 
             # U2: when fiduciary tables are authoritative, keep empty
             # placeholders in the file snapshot so older readers stay stable,
@@ -10852,6 +10965,8 @@ def _save_ledger_data_file(
                 'sandbox_pushed_customers': list(SANDBOX_PUSHED_CUSTOMERS),
                 # Savings accounts and the algo order list (sealed records)
                 **trading_sections,
+                # Billing credits and their transactions (sealed records)
+                **credit_sections,
             }
             if _omit_fiduciary:
                 data[FIDUCIARY_BOOKS_MARKER] = FIDUCIARY_BOOKS_DB
@@ -11323,6 +11438,12 @@ def load_ledger_data(allow_db_snapshot: bool = False):
                 _unapplied_trading_records[_trading_key] = data[_trading_key]
         _trading_records_stored_digest = _trading_records_digest(data)
         _apply_loaded_trading_records()
+
+        # The billing credit book, kept the same way.
+        for _credit_key in _CREDIT_RECORD_KEYS:
+            if _credit_key in data:
+                _unapplied_credit_records[_credit_key] = data[_credit_key]
+        _apply_loaded_credit_records()
         
         # Load PHINS Balance Sheet (v1.3+)
         if data.get('version', '1.0') >= '1.3':
@@ -11493,6 +11614,7 @@ def sync_loaded_algo_data():
     except Exception as e:
         print(f"[PERSISTENCE] Error syncing algo data: {e}")
     _apply_loaded_trading_records()
+    _apply_loaded_credit_records()
 
 def schedule_periodic_save():
     """Schedule periodic saves of ledger data"""
@@ -16539,6 +16661,10 @@ def _init_billing_credit_service():
         # A credit issued for a bill is recorded on that bill; the record
         # has to reach the next save.
         billing_credit_service.on_bill_credited = mark_ledger_dirty
+        # The credit book is part of the ledger snapshot. Every change is
+        # stored at once, and a bill is marked only after its credit is.
+        billing_credit_service.store_book = _store_credit_book
+        _apply_loaded_credit_records()
         billing_credit_enabled = True
         print("✓ Billing Credit service enabled (credits, withdrawals, notifications)")
     except ImportError as e:

@@ -34,6 +34,13 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import threading
 
+from services.investment_portfolio_service import (
+    book_record,
+    keeps_record,
+    restore_book_records as restore_sealed_records,
+    seal_book_record,
+)
+
 logger = logging.getLogger('phins.billing_credit')
 
 
@@ -173,6 +180,118 @@ class BillingNotificationResult:
 
 
 # ============================================================================
+# STORED RECORDS
+# ============================================================================
+
+# The credit book is kept in the ledger snapshot as two sections of sealed
+# records (``investment_portfolio_service.seal_book_record``): one record per
+# credit and one per credit transaction.
+CREDIT_SECTION = 'billing_credits'
+CREDIT_TRANSACTION_SECTION = 'billing_credit_transactions'
+CREDIT_RECORD_FORMAT = 'phins-billing-credit/1'
+CREDIT_TRANSACTION_RECORD_FORMAT = 'phins-billing-credit-transaction/1'
+
+
+def billing_credit_record(credit: BillingCredit) -> Dict[str, Any]:
+    """A credit as it is stored. Amounts are decimal strings, so no cent is rounded."""
+    return book_record({
+        'credit_id': credit.credit_id,
+        'customer_id': credit.customer_id,
+        'amount': str(credit.amount),
+        'remaining_amount': str(credit.remaining_amount),
+        'credit_type': credit.credit_type.value,
+        'status': credit.status.value,
+        'source_bill_id': credit.source_bill_id,
+        'source_policy_id': credit.source_policy_id,
+        'source_transaction_id': credit.source_transaction_id,
+        'reason': credit.reason,
+        'description': credit.description,
+        'created_at': credit.created_at.isoformat(),
+        'expires_at': credit.expires_at.isoformat() if credit.expires_at else None,
+        'interest_rate': str(credit.interest_rate),
+        'interest_accrued': str(credit.interest_accrued),
+        'transactions': credit.transactions,
+    })
+
+
+def _stored_amount(record: Dict[str, Any], name: str) -> Decimal:
+    raw = record[name]
+    if not isinstance(raw, str):
+        raise ValueError(f'{name} is not a stored amount')
+    value = Decimal(raw)
+    if not value.is_finite() or value < 0:
+        raise ValueError(f'{name} is not a stored amount')
+    return value
+
+
+def _stored_moment(raw: Any, name: str) -> datetime:
+    if not isinstance(raw, str):
+        raise ValueError(f'{name} is not a stored time')
+    value = datetime.fromisoformat(raw)
+    if value.tzinfo is None:
+        raise ValueError(f'{name} has no time zone')
+    return value
+
+
+def _stored_text(record: Dict[str, Any], name: str, *, required: bool = False) -> Optional[str]:
+    raw = record.get(name)
+    if raw is None and not required:
+        return None
+    if not isinstance(raw, str) or (required and not raw):
+        raise ValueError(f'{name} is not stored text')
+    return raw
+
+
+def restore_billing_credit(record: Dict[str, Any]) -> BillingCredit:
+    """The credit a stored record holds. Raises when it is not that credit, value for value."""
+    transactions = record['transactions']
+    if not isinstance(transactions, list) or not all(isinstance(tx, dict) for tx in transactions):
+        raise ValueError('transactions are not a stored list')
+    credit = BillingCredit(
+        credit_id=_stored_text(record, 'credit_id', required=True),
+        customer_id=_stored_text(record, 'customer_id', required=True),
+        amount=_stored_amount(record, 'amount'),
+        remaining_amount=_stored_amount(record, 'remaining_amount'),
+        credit_type=CreditType(record['credit_type']),
+        status=CreditStatus(record['status']),
+        source_bill_id=_stored_text(record, 'source_bill_id'),
+        source_policy_id=_stored_text(record, 'source_policy_id'),
+        source_transaction_id=_stored_text(record, 'source_transaction_id'),
+        reason=_stored_text(record, 'reason', required=False) or '',
+        description=_stored_text(record, 'description', required=False) or '',
+        created_at=_stored_moment(record['created_at'], 'created_at'),
+        expires_at=(
+            _stored_moment(record['expires_at'], 'expires_at')
+            if record.get('expires_at') is not None else None
+        ),
+        interest_rate=_stored_amount(record, 'interest_rate'),
+        interest_accrued=_stored_amount(record, 'interest_accrued'),
+        transactions=[dict(tx) for tx in transactions],
+    )
+    if credit.remaining_amount > credit.amount:
+        raise ValueError('more is left on the credit than was issued')
+    if not keeps_record(record, billing_credit_record(credit)):
+        raise ValueError('the stored credit does not restore to the same values')
+    return credit
+
+
+def restore_credit_transaction(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The credit transaction a stored record holds."""
+    _stored_text(record, 'id', required=True)
+    _stored_text(record, 'customer_id', required=True)
+    _stored_text(record, 'action', required=True)
+    _stored_moment(record.get('timestamp'), 'timestamp')
+    return book_record(record)
+
+
+def _transaction_moment(transaction: Dict[str, Any]) -> datetime:
+    try:
+        return _stored_moment(transaction.get('timestamp'), 'timestamp')
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+# ============================================================================
 # CONFIGURATION
 # ============================================================================
 
@@ -262,6 +381,22 @@ class BillingCreditService:
         # Called after a bill is marked with the credit issued for it, so the
         # owner of the billing store can save the mark.
         self.on_bill_credited: Optional[Callable[[], None]] = None
+
+        # Stores the credit book where a restart reads it and says whether it
+        # got there. Called after every change, never while ``_lock`` or a
+        # bill lock is held: the save reads this book under ``_lock``.
+        # ``None`` means the book has no store of its own.
+        self.store_book: Optional[Callable[[], bool]] = None
+
+        # Stored records that were not applied: id -> {"stored", "reason"}.
+        # They are written back as they were read and are not spendable.
+        self.withheld_credits: Dict[str, Dict[str, Any]] = {}
+        self.withheld_transactions: Dict[str, Dict[str, Any]] = {}
+
+        # The seal made for a record at its last export, with what it was
+        # made from. A record that has not changed is not sealed again.
+        self._sealed_credits: Dict[str, Tuple[Tuple, Dict[str, Any]]] = {}
+        self._sealed_transactions: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
         
         logger.info("Billing credit service initialized")
     
@@ -276,7 +411,8 @@ class BillingCreditService:
         source_bill_id: Optional[str] = None,
         source_policy_id: Optional[str] = None,
         description: str = "",
-        expires_days: int = None
+        expires_days: int = None,
+        stored_by_caller: bool = False
     ) -> BillingCredit:
         """
         Create a new billing credit for a customer.
@@ -290,6 +426,8 @@ class BillingCreditService:
             source_policy_id: Related policy ID
             description: Detailed description
             expires_days: Days until expiration (default from config)
+            stored_by_caller: The caller stores the book and tells the
+                customer itself (the bill check, which holds a bill lock)
         
         Returns:
             Created BillingCredit
@@ -349,11 +487,27 @@ class BillingCreditService:
             self._credit_transactions.append(tx)
         
         logger.info(f"Created credit {credit_id} for customer {customer_id}: ${amount_decimal}")
-        
+
+        if stored_by_caller:
+            return credit
+
+        self._store_book()
+
         # Send notification about credit
         self._notify_credit_available(customer_id, credit)
         
         return credit
+
+    def _store_book(self) -> bool:
+        """Store the credit book. Call with neither ``_lock`` nor a bill lock held."""
+        store = self.store_book
+        if store is None:
+            return True
+        try:
+            return bool(store())
+        except Exception as store_error:
+            logger.error(f"Billing credit book not stored: {type(store_error).__name__}")
+            return False
     
     def get_customer_credit_balance(self, customer_id: str) -> Dict[str, Any]:
         """
@@ -479,6 +633,8 @@ class BillingCreditService:
             self._credit_transactions.append(tx)
         
         logger.info(f"Withdrawal {withdrawal_id} processed for {customer_id}: ${amount_decimal}")
+
+        self._store_book()
         
         return {
             'success': True,
@@ -601,6 +757,8 @@ class BillingCreditService:
             self._credit_transactions.append(tx)
         
         logger.info(f"Transfer {transfer_id} to {wallet_type} for {customer_id}: ${amount_decimal}")
+
+        self._store_book()
         
         new_wallet_balance = self._health_wallets.get(customer_id, {}).get('balance', 0)
         
@@ -727,6 +885,8 @@ class BillingCreditService:
             self._credit_transactions.append(tx)
         
         logger.info(f"Applied ${apply_amount} credit to bill {bill_id} for {customer_id}")
+
+        self._store_book()
         
         return {
             'success': True,
@@ -840,21 +1000,6 @@ class BillingCreditService:
         self._billing[bill_id] = current
         return had_record, before
 
-    def _restore_bill_credit_mark(self, bill_id: str, had_record: bool, before: Any) -> None:
-        """Put the previous credit mark back. A bill that is gone stays gone."""
-        if bill_id not in self._billing:
-            return
-        current = self._billing.get(bill_id)
-        if not isinstance(current, dict):
-            return
-        # Writing None is what takes the key off a stored row.
-        current[self.CREDIT_ISSUED_FIELD] = before if had_record else None
-        if bill_id not in self._billing:
-            return
-        self._billing[bill_id] = current
-        if not had_record:
-            current.pop(self.CREDIT_ISSUED_FIELD, None)
-
     def _note_bill_credited(self, bill_id: str) -> None:
         if self.on_bill_credited is None:
             return
@@ -869,49 +1014,159 @@ class BillingCreditService:
 
         Returns the amount issued now (zero when the bill is already credited
         in full, or when the bill is gone). The amount is read from the bill
-        as it is stored at issuance, under the same bill lock a payment takes,
-        and the stamp is written onto that read. The bill is marked before the
-        credit is created. When the credit is then not created, the mark is
-        taken back and the error is raised; if the process stops between the
-        two, the bill says credited and no second credit is issued for it.
-        When the book already covers the amount, the bill is still stamped so
-        a restart does not issue it again.
+        as it is stored at issuance, under the same bill lock a payment takes.
+
+        The credit is entered on the book first, the book is stored, and only
+        then is the bill marked. A process that stops between the two leaves
+        a stored credit that names the bill, which the next check counts, so
+        the bill is neither credited twice nor marked for a credit that was
+        lost. When the book is not stored the bill is left unmarked; a later
+        check marks it once the book is. The customer is told after the
+        locks are released.
+
+        Lock order: the bill lock, then ``_lock``. Neither is held while the
+        book is stored, because the save takes its own lock and then
+        ``_lock``.
         """
         from services.savings_pipeline_service import named_row_lock
 
-        with self._lock:
-            with named_row_lock(f"bill:{bill_id}"):
+        bill_lock = named_row_lock(f"bill:{bill_id}")
+        credit: Optional[BillingCredit] = None
+        with bill_lock:
+            with self._lock:
                 current = self._billing.get(bill_id)
                 if not isinstance(current, dict) or current.get('customer_id') != customer_id:
                     return Decimal('0')
                 detected = self._credit_due_on_bill(current, credit_type)
                 issued = self._credit_issued_for_bill(bill_id, current, credit_type)
                 due = (detected - issued).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-                if due <= 0:
-                    if issued > 0 and self._stamped_credit_amount(current, credit_type) < issued:
-                        if self._write_bill_credit_mark(bill_id, credit_type, issued) is not None:
-                            self._note_bill_credited(bill_id)
-                    return Decimal('0')
-                marked = self._write_bill_credit_mark(bill_id, credit_type, issued + due)
-                if marked is None:
-                    return Decimal('0')
-                had_record, before = marked
-                credits_before = len(self._credits)
-                try:
-                    self.create_credit(
+                if due > 0:
+                    if self.withheld_credits:
+                        # One of them may be this bill's credit.
+                        raise ValueError(
+                            f'Bill {bill_id}: the credit book holds a record that cannot be read')
+                    credit = self.create_credit(
                         customer_id=customer_id,
                         amount=float(due),
                         credit_type=credit_type,
                         source_bill_id=bill_id,
+                        stored_by_caller=True,
                         **credit_fields
                     )
-                except Exception:
-                    if len(self._credits) == credits_before:
-                        self._restore_bill_credit_mark(bill_id, had_record, before)
-                    raise
+                    total = issued + due
+                elif issued > 0 and self._stamped_credit_amount(current, credit_type) < issued:
+                    total = issued
+                else:
+                    return Decimal('0')
+
+        if self._store_book():
+            with bill_lock:
+                marked = self._write_bill_credit_mark(bill_id, credit_type, total)
+            if marked is not None:
                 self._note_bill_credited(bill_id)
-                return due
-    
+        if credit is None:
+            return Decimal('0')
+        self._notify_credit_available(customer_id, credit)
+        return due
+
+    # ========== STORED BOOK ==========
+
+    @staticmethod
+    def _credit_values(credit: BillingCredit) -> Tuple:
+        return (
+            credit.credit_id, credit.customer_id, credit.amount, credit.remaining_amount,
+            credit.credit_type, credit.status, credit.source_bill_id, credit.source_policy_id,
+            credit.source_transaction_id, credit.reason, credit.description, credit.created_at,
+            credit.expires_at, credit.interest_rate, credit.interest_accrued,
+            len(credit.transactions),
+        )
+
+    def export_book_records(self) -> Dict[str, Dict[str, Any]]:
+        """The credit book as sealed records: every credit and every credit transaction.
+
+        Both sections are read in one step under ``_lock``, so a spend is not
+        stored without its transaction. A record that was withheld at restore
+        is written back as it was read. A transaction with no id of its own
+        cannot be stored under one, so it fails the export.
+        """
+        with self._lock:
+            credits: Dict[str, Any] = {}
+            for credit_id, credit in self._credits.items():
+                values = self._credit_values(credit)
+                kept = self._sealed_credits.get(credit_id)
+                if kept is not None and kept[0] == values:
+                    entry = kept[1]
+                else:
+                    entry = seal_book_record(CREDIT_RECORD_FORMAT, billing_credit_record(credit))
+                    self._sealed_credits[credit_id] = (values, entry)
+                # A copy, so nothing done to a snapshot reaches the kept seal.
+                credits[str(credit_id)] = {**entry, 'record': dict(entry['record'])}
+            for credit_id in set(self._sealed_credits) - set(self._credits):
+                del self._sealed_credits[credit_id]
+            for slot, withheld in self.withheld_credits.items():
+                credits[slot] = withheld['stored']
+
+            transactions: Dict[str, Any] = {}
+            for transaction in self._credit_transactions:
+                transaction_id = transaction.get('id') if isinstance(transaction, dict) else None
+                if not isinstance(transaction_id, str) or not transaction_id or transaction_id in transactions:
+                    raise ValueError('A credit transaction has no id of its own')
+                kept = self._sealed_transactions.get(transaction_id)
+                if kept is not None and kept[0] is transaction:
+                    entry = kept[1]
+                else:
+                    entry = seal_book_record(CREDIT_TRANSACTION_RECORD_FORMAT, book_record(transaction))
+                    self._sealed_transactions[transaction_id] = (transaction, entry)
+                transactions[transaction_id] = {**entry, 'record': dict(entry['record'])}
+            if len(self._sealed_transactions) > len(self._credit_transactions):
+                for transaction_id in set(self._sealed_transactions) - set(transactions):
+                    del self._sealed_transactions[transaction_id]
+            for slot, withheld in self.withheld_transactions.items():
+                transactions[slot] = withheld['stored']
+            return {CREDIT_SECTION: credits, CREDIT_TRANSACTION_SECTION: transactions}
+
+    def restore_book_records(self, sections: Any) -> Dict[str, Dict[str, Any]]:
+        """Apply the stored credit book. See ``restore_book_records`` in the savings service.
+
+        A credit or a transaction already on the book is kept as it is. A
+        record that fails its check is withheld: it is not spendable, is not
+        counted, and is written back as it was read. The copy kept in the
+        database is stored with its keys sorted, so the order credits are
+        spent in (oldest first) is rebuilt from the time each was created.
+        """
+        sections = sections if isinstance(sections, dict) else {}
+        with self._lock:
+            credit_report = restore_sealed_records(
+                sections.get(CREDIT_SECTION), CREDIT_RECORD_FORMAT, 'credit_id',
+                restore_billing_credit, self._credits, self.withheld_credits,
+            )
+            listed = {
+                transaction['id']: transaction for transaction in self._credit_transactions
+                if isinstance(transaction, dict) and isinstance(transaction.get('id'), str)
+            }
+            unlisted = [
+                transaction for transaction in self._credit_transactions
+                if not (isinstance(transaction, dict) and isinstance(transaction.get('id'), str))
+            ]
+            transaction_report = restore_sealed_records(
+                sections.get(CREDIT_TRANSACTION_SECTION), CREDIT_TRANSACTION_RECORD_FORMAT, 'id',
+                restore_credit_transaction, listed, self.withheld_transactions,
+            )
+            if credit_report['restored']:
+                ordered = sorted(
+                    self._credits.values(), key=lambda credit: (credit.created_at, credit.credit_id))
+                self._credits.clear()
+                self._customer_credits.clear()
+                for credit in ordered:
+                    self._credits[credit.credit_id] = credit
+                    self._customer_credits.setdefault(credit.customer_id, []).append(credit.credit_id)
+            if transaction_report['restored']:
+                self._credit_transactions[:] = sorted(
+                    listed.values(),
+                    key=lambda transaction: (_transaction_moment(transaction), transaction['id']),
+                ) + unlisted
+        return {'credits': credit_report, 'transactions': transaction_report}
+
     def validate_customer_billing(
         self,
         customer_id: str,
@@ -1431,43 +1686,6 @@ PHINS Billing Team"""
             report['summary'][key] = float(report['summary'][key])
         
         return report
-    
-    # ========== DATA PERSISTENCE ==========
-    
-    def export_credits(self) -> Dict[str, Any]:
-        """Export credits data for persistence"""
-        with self._lock:
-            return {
-                'credits': {cid: c.to_dict() for cid, c in self._credits.items()},
-                'customer_credits': self._customer_credits.copy(),
-                'transactions': self._credit_transactions.copy()
-            }
-    
-    def import_credits(self, data: Dict[str, Any]) -> None:
-        """Import credits data from persistence"""
-        with self._lock:
-            # Restore credits
-            for cid, credit_data in data.get('credits', {}).items():
-                self._credits[cid] = BillingCredit(
-                    credit_id=credit_data['credit_id'],
-                    customer_id=credit_data['customer_id'],
-                    amount=Decimal(str(credit_data['amount'])),
-                    remaining_amount=Decimal(str(credit_data['remaining_amount'])),
-                    credit_type=CreditType(credit_data['credit_type']),
-                    status=CreditStatus(credit_data['status']),
-                    source_bill_id=credit_data.get('source_bill_id'),
-                    source_policy_id=credit_data.get('source_policy_id'),
-                    reason=credit_data.get('reason', ''),
-                    description=credit_data.get('description', ''),
-                    created_at=datetime.fromisoformat(credit_data['created_at']) if credit_data.get('created_at') else datetime.now(timezone.utc),
-                    expires_at=datetime.fromisoformat(credit_data['expires_at']) if credit_data.get('expires_at') else None,
-                    interest_rate=Decimal(str(credit_data.get('interest_rate', 0))),
-                    interest_accrued=Decimal(str(credit_data.get('interest_accrued', 0))),
-                    transactions=credit_data.get('transactions', [])
-                )
-            
-            self._customer_credits = data.get('customer_credits', {})
-            self._credit_transactions = data.get('transactions', [])
 
 
 # ============================================================================
@@ -1530,6 +1748,15 @@ __all__ = [
     
     # Service
     'BillingCreditService',
+
+    # Stored records
+    'CREDIT_SECTION',
+    'CREDIT_TRANSACTION_SECTION',
+    'CREDIT_RECORD_FORMAT',
+    'CREDIT_TRANSACTION_RECORD_FORMAT',
+    'billing_credit_record',
+    'restore_billing_credit',
+    'restore_credit_transaction',
     
     # Factory
     'get_billing_credit_service',
