@@ -69005,6 +69005,8 @@ For claims or questions, please contact:
                     'customer_id': customer_id
                 }
                 BILLING[bill_id] = bill
+                # The bill is on the book; it has to be in the next snapshot too.
+                save_ledger_data()
                 if audit:
                     try:
                         audit.log('system', 'create', 'bill', bill_id, {'policy_id': policy_id, 'amount_due': amount_due})

@@ -8820,6 +8820,8 @@ def test_a_bill_is_created_only_by_staff(monkeypatch):
     portal.POLICIES[policy_id] = {"id": policy_id, "customer_id": owner, "status": "active"}
     callers = _payment_gate_sessions(portal, owner, other)
     request = {"policy_id": policy_id, "amount_due": 120.0, "due_days": 30}
+    saves = []
+    monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: saves.append(1))
 
     def bills():
         return sorted(bill_id for bill_id, row in portal.BILLING.items() if row.get("policy_id") == policy_id)
@@ -8834,22 +8836,22 @@ def test_a_bill_is_created_only_by_staff(monkeypatch):
         for body in (request, {}):
             assert _post_json(path, body) == (401, SIGNED_OUT), body
         monkeypatch.setattr(portal, "PHINS_TEST_MODE", True)
-        assert bills() == []
+        assert bills() == [] and saves == []
 
-        # Staff who work the billing book raise it, with the checks the route had.
+        # Staff who work the billing book raise it, with the checks the route had. Each bill is saved.
         created = []
         for caller in ("admin", "accountant", "actuary"):
             status, body = _post_json(path, request, headers=callers[caller])
             assert status == 201 and (body["bill"]["customer_id"], body["bill"]["amount_due"]) == (owner, 120.0), (
                 caller, body)
             created.append(body["bill"]["bill_id"])
-        assert bills() == sorted(created)
+        assert bills() == sorted(created) and saves == [1, 1, 1]
         for body in ({"amount_due": 120.0}, dict(request, amount_due=-5)):
             assert _post_json(path, body, headers=callers["admin"]) == (
                 400, {"error": "policy_id and valid amount_due required"}), body
         assert _post_json(path, dict(request, amount_due="NaN"), headers=callers["admin"]) == (
             400, {"error": "Invalid request", "details": "not a finite number"})
-        assert bills() == sorted(created)
+        assert bills() == sorted(created) and saves == [1, 1, 1]
     finally:
         _close_payment_gate_sessions(portal)
         for bill_id in bills():
