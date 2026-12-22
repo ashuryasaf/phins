@@ -63224,7 +63224,10 @@ For claims or questions, please contact:
                 if not self._enforce_customer_write(customer_id, 'accounts', allow_staff=False):
                     return
                 
-                if amount < 1 or amount > 1000000:
+                # A NaN is neither below 1 nor above the cap, so the amount
+                # is tested for being inside the range. Debited, it would
+                # leave the source balance as NaN.
+                if not (1 <= amount <= 1000000):
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'Amount must be between $1 and $1,000,000'}).encode('utf-8'))
                     return
@@ -63512,7 +63515,8 @@ For claims or questions, please contact:
                         })
                         
                     elif destination == 'investment':
-                        if customer_id not in INVESTMENT_ACCOUNTS:
+                        created_row = customer_id not in INVESTMENT_ACCOUNTS
+                        if created_row:
                             INVESTMENT_ACCOUNTS[customer_id] = {
                                 'customer_id': customer_id,
                                 'balance': 0,
@@ -63526,33 +63530,37 @@ For claims or questions, please contact:
                         # Get customer's allocation preferences for investment breakdown
                         allocation_prefs = get_customer_allocation(customer_id)
                         
-                        # Calculate investment breakdown using customer preferences
-                        index_amount = amount * (allocation_prefs['index_pct'] / 100.0)
-                        bonds_amount = amount * (allocation_prefs['bonds_pct'] / 100.0)
-                        crypto_amount = amount * (allocation_prefs['crypto_pct'] / 100.0)
-                        
-                        # Credit the live balance under the row lock. A saved
-                        # total plus this amount would put back cash an invest
-                        # or an algo transfer already reserved.
-                        from services.savings_pipeline_service import (
-                            account_book_lock,
-                            credit_account_balance,
-                        )
+                        # The amount is invested by the customer's mix, under
+                        # the row lock and on the live figures. A row whose
+                        # balance is unallocated cash takes it on the holdings
+                        # only: a reader adds those to the cash, so writing
+                        # both would count the deposit twice.
+                        from services.savings_pipeline_service import credit_invested_deposit
                         inv_row = INVESTMENT_ACCOUNTS[customer_id]
-                        with account_book_lock(inv_row):
-                            new_balance = credit_account_balance(inv_row, amount)
-                            inv_row['index_balance'] = round(
-                                float(inv_row.get('index_balance') or 0) + index_amount, 2,
+                        # The credit writes every line or none. Until it has
+                        # landed, the source still gets its debit back.
+                        source_released = False
+                        try:
+                            landed = credit_invested_deposit(
+                                inv_row, amount,
+                                allocation_prefs.get('index_pct'),
+                                allocation_prefs.get('bonds_pct'),
+                                allocation_prefs.get('crypto_pct'),
                             )
-                            inv_row['bonds_balance'] = round(
-                                float(inv_row.get('bonds_balance') or 0) + bonds_amount, 2,
-                            )
-                            inv_row['crypto_balance'] = round(
-                                float(inv_row.get('crypto_balance') or 0) + crypto_amount, 2,
-                            )
+                            if landed is None:
+                                raise ValueError('Investment deposit was not credited')
+                        except Exception:
+                            if created_row:
+                                INVESTMENT_ACCOUNTS.pop(customer_id, None)
+                            raise
+                        source_released = True
+                        index_amount = landed['index']
+                        bonds_amount = landed['bonds']
+                        crypto_amount = landed['crypto']
+                        new_balance = landed['position']
                         
                         # Add to deposits history with allocation details
-                        INVESTMENT_ACCOUNTS[customer_id]['deposits'].append({
+                        inv_row.setdefault('deposits', []).append({
                             'id': payment_result['transaction_id'],
                             'amount': amount,
                             'index_amount': index_amount,
@@ -70476,13 +70484,9 @@ For claims or questions, please contact:
                 # Get customer's allocation preferences for investment breakdown
                 allocation_prefs = get_customer_allocation(customer_id)
                 
-                # Calculate investment breakdown
-                index_amount = amount * (allocation_prefs['index_pct'] / 100.0)
-                bonds_amount = amount * (allocation_prefs['bonds_pct'] / 100.0)
-                crypto_amount = amount * (allocation_prefs['crypto_pct'] / 100.0)
-                
                 # Initialize or update investment account
-                if customer_id not in INVESTMENT_ACCOUNTS:
+                created_row = customer_id not in INVESTMENT_ACCOUNTS
+                if created_row:
                     INVESTMENT_ACCOUNTS[customer_id] = {
                         'balance': 0.0,
                         'index_balance': 0.0,
@@ -70493,11 +70497,28 @@ For claims or questions, please contact:
                         'created_at': datetime.now().isoformat()
                     }
                 
+                # The amount is invested by the customer's mix and counted
+                # once on either row shape.
+                from services.savings_pipeline_service import credit_invested_deposit
                 inv_account = INVESTMENT_ACCOUNTS[customer_id]
-                inv_account['balance'] += amount
-                inv_account['index_balance'] = inv_account.get('index_balance', 0.0) + index_amount
-                inv_account['bonds_balance'] = inv_account.get('bonds_balance', 0.0) + bonds_amount
-                inv_account['crypto_balance'] = inv_account.get('crypto_balance', 0.0) + crypto_amount
+                landed = credit_invested_deposit(
+                    inv_account, amount,
+                    allocation_prefs.get('index_pct'),
+                    allocation_prefs.get('bonds_pct'),
+                    allocation_prefs.get('crypto_pct'),
+                )
+                if landed is None:
+                    if created_row:
+                        INVESTMENT_ACCOUNTS.pop(customer_id, None)
+                    self._set_json_headers(400)
+                    self.wfile.write(json.dumps({'error': 'Invalid customer_id or amount'}).encode('utf-8'))
+                    return
+                # The record, the ledger row, and the reply state the amount
+                # that was credited, which is in whole cents.
+                amount = landed['amount']
+                index_amount = landed['index']
+                bonds_amount = landed['bonds']
+                crypto_amount = landed['crypto']
                 
                 deposit_id = f"DEP-{datetime.now().strftime('%Y%m%d%H%M%S')}-{random.randint(1000, 9999)}"
                 
@@ -70511,7 +70532,7 @@ For claims or questions, please contact:
                     'crypto_amount': crypto_amount,
                     'timestamp': datetime.now().isoformat()
                 }
-                inv_account['deposits'].append(deposit_record)
+                inv_account.setdefault('deposits', []).append(deposit_record)
                 INVESTMENT_ACCOUNTS[customer_id] = inv_account
                 
                 # Record in master ledger
@@ -70526,7 +70547,7 @@ For claims or questions, please contact:
                         'bonds_amount': bonds_amount,
                         'crypto_amount': crypto_amount,
                         'allocation_prefs': allocation_prefs,
-                        'new_balance': inv_account['balance']
+                        'new_balance': landed['position']
                     }
                 )
                 
@@ -70541,7 +70562,7 @@ For claims or questions, please contact:
                         'bonds': bonds_amount,
                         'crypto': crypto_amount
                     },
-                    'account_balance': inv_account['balance'],
+                    'account_balance': landed['position'],
                     'account_details': {
                         'index_balance': inv_account['index_balance'],
                         'bonds_balance': inv_account['bonds_balance'],

@@ -1633,6 +1633,26 @@ Environment variables commonly used:
   profit engine's history are still memory only. The sections are this
   process's books: two server instances do not share them. Tests in
   `tests/test_savings_writer_alignment.py`.
+- **Invested deposit:** `POST /api/unified-payment/deposit` with
+  destination `investment` and `POST /api/customer/investment/deposit`
+  invest the amount by the customer's index, bonds, and crypto mix through
+  `credit_invested_deposit` in `services/savings_pipeline_service.py`. The
+  position grows by the amount and the unallocated cash does not move. A
+  row with `balance_is_unallocated_cash` takes the amount on the three
+  holdings only; an older row, whose `balance` is the position, takes it
+  there with the parts inside. The parts are whole cents that add up to
+  the amount (`split_invested_amount`); a mix that is not three percents
+  from 0 to 100 summing to 100 is divided 60/30/10. The reply's
+  `destination_new_balance` / `account_balance` is the position. On a
+  flagged row the money invested this way is not cash, so a transfer out
+  of `investment`, which debits `balance`, does not take it. Use the
+  helper for a new writer that invests a deposit; do not add the amount
+  to `balance` and to the holdings yourself. The added deposit records
+  the amount that was credited, in whole cents, and refuses (400) one
+  that credits nothing. `POST /api/unified-payment/deposit` refuses (400)
+  an amount that is not from 1 to 1,000,000 before it debits a source;
+  the test is `1 <= amount <= 1000000`, because a NaN is neither below 1
+  nor above the cap.
 - **Algo order side:** an order is a `buy` or a `sell`. `create_order`,
   `POST /api/algo/trade` (400 `side must be buy or sell`), and
   `record_algo_trade` settle the side to lowercase and refuse anything
