@@ -11,6 +11,8 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from security.request_sanitizer import finite_float
+
 Result = Optional[Tuple[int, Dict[str, Any]]]
 
 API_PREFIXES = (
@@ -113,7 +115,7 @@ def _dispatch_get(path: str, session: Optional[Dict[str, Any]], qs: Dict[str, Li
         bank_balance = None
         if bank_raw not in ('', None):
             try:
-                bank_balance = float(bank_raw)
+                bank_balance = finite_float(bank_raw)
             except (TypeError, ValueError):
                 bank_balance = None
         status = trust_recon_job.run_once(
@@ -148,7 +150,7 @@ def _dispatch_get(path: str, session: Optional[Dict[str, Any]], qs: Dict[str, Li
         period_id = _qs_first(qs, 'period_id', '').strip() or None
         expense_raw = _qs_first(qs, 'expense_loading', '0')
         try:
-            expense_loading = float(expense_raw or 0)
+            expense_loading = finite_float(expense_raw or 0)
         except (TypeError, ValueError):
             expense_loading = 0.0
         return 200, {

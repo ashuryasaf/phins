@@ -475,6 +475,67 @@ class TestRequestSanitizer:
         assert "<script>" not in str(result)
 
 
+class TestFiniteRequestNumbers:
+    """A number a request sends has to be finite before it is compared with a limit or a balance."""
+
+    @pytest.mark.parametrize("value, expected", [
+        (5, 5.0), ("5", 5.0), (" 12.50 ", 12.5), (-3, -3.0), ("1e3", 1000.0), (True, 1.0), (1.7e308, 1.7e308),
+    ])
+    def test_finite_float_reads_a_finite_number_as_float_does(self, value, expected):
+        from security.request_sanitizer import finite_float
+        assert finite_float(value) == expected == float(value)
+
+    @pytest.mark.parametrize("value", [
+        float("nan"), float("inf"), float("-inf"), "nan", "NaN", "inf", "-inf", "+inf", "Infinity", "-Infinity",
+        " infinity ", "1e999", "-1e999", 10 ** 400, -(10 ** 400),
+    ])
+    def test_finite_float_refuses_a_number_that_is_not_finite(self, value):
+        from security.request_sanitizer import finite_float
+        with pytest.raises(ValueError, match="not a finite number"):
+            finite_float(value)
+
+    @pytest.mark.parametrize("value, error", [("abc", ValueError), ("", ValueError), (None, TypeError),
+                                              ([], TypeError), ({}, TypeError)])
+    def test_finite_float_leaves_other_junk_to_raise_as_float_does(self, value, error):
+        from security.request_sanitizer import finite_float
+        with pytest.raises(error):
+            finite_float(value)
+
+    @pytest.mark.parametrize("value", [10 ** 5000, "9" * 5000, "nan"], ids=["huge-int", "long-text", "nan"])
+    def test_finite_float_does_not_repeat_the_value_it_refuses(self, value):
+        from security.request_sanitizer import finite_float
+        with pytest.raises(ValueError) as refused:
+            finite_float(value)
+        assert str(refused.value) == "not a finite number"
+
+    @pytest.mark.parametrize("raw, found", [
+        ('{"amount": NaN}', "NaN"),
+        ('{"amount": Infinity}', "Infinity"),
+        ('{"amount": -Infinity}', "-Infinity"),
+        ('{"amount": 1e999}', "1e999"),
+        ('{"amount": -1E+999}', "-1E+999"),
+        ('{"amount": 1' + "0" * 400 + '.0}', "1" + "0" * 400 + ".0"),
+        ('{"a": 1, "rows": [{"b": [2, {"c": NaN}]}]}', "NaN"),
+        ('[1, 2.5, -Infinity, NaN]', "-Infinity"),
+        ('NaN', "NaN"),
+        (b'{"amount": NaN}', "NaN"),
+    ])
+    def test_the_first_json_number_that_is_not_finite_is_found_wherever_it_sits(self, raw, found):
+        from security.request_sanitizer import non_finite_json_number
+        assert non_finite_json_number(raw) == found
+
+    @pytest.mark.parametrize("raw", [
+        '{"amount": 5}', '{"amount": 5.25, "rows": [1e3, -2.5E-3, 0]}', '{"amount": 1.7e308}',
+        '{"amount": ' + "9" * 400 + '}',
+        '{"note": "NaN", "name": "Infinity -Infinity 1e999", "NaN": 1}',
+        '{"amount": "nan"}', '{"amount": null}', '{}', '[]', '"text"', '', None, b'',
+        '{"amount": NaN', 'not json', '{"amount": nan}', b'\xff\xfe',
+    ])
+    def test_finite_numbers_text_and_a_body_that_is_not_json_are_not_reported(self, raw):
+        from security.request_sanitizer import non_finite_json_number
+        assert non_finite_json_number(raw) is None
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # INTRUSION DETECTOR
 # ═══════════════════════════════════════════════════════════════════════════

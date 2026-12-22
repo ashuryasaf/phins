@@ -25,6 +25,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -40,6 +41,8 @@ __all__ = [
     "generate_csrf_token",
     "validate_csrf_token",
     "deep_sanitize_string",
+    "finite_float",
+    "non_finite_json_number",
 ]
 
 LOGGER = logging.getLogger("phins.security.request_sanitizer")
@@ -119,6 +122,52 @@ def safe_json_loads(
         )
 
     return data
+
+
+def finite_float(value: Any) -> float:
+    """``float(value)`` for a number a request sent, refusing one that is not finite.
+
+    ``NaN`` is neither below nor above any limit, so a range check passes it,
+    and a balance it is added to or taken from is no longer a number. An
+    infinity passes every upper or lower limit on one side. Both raise
+    ``ValueError`` here, as text that is not a number does, so the caller
+    answers them the way it answers ``"abc"``.
+    """
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise ValueError("not a finite number")
+    return number
+
+
+def non_finite_json_number(raw: Union[str, bytes, None]) -> Optional[str]:
+    """The first number in a JSON text that is not finite, as written.
+
+    Python's parser reads ``NaN``, ``Infinity`` and ``-Infinity`` as numbers,
+    and a literal too large for a float, such as ``1e999``, as infinity.
+    Returns None when every number is finite. Text that is not JSON also
+    returns None: the route that reads it answers that.
+    """
+    if not raw:
+        return None
+    found: List[str] = []
+
+    def _constant(name: str) -> None:
+        found.append(name)
+
+    def _float(text: str) -> float:
+        number = float(text)
+        if not math.isfinite(number):
+            found.append(text)
+        return number
+
+    try:
+        json.loads(raw, parse_constant=_constant, parse_float=_float)
+    except (ValueError, RecursionError):
+        return None
+    return found[0] if found else None
 
 
 def validate_content_length(

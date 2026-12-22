@@ -23,6 +23,8 @@ import re
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple, List
 
+from security.request_sanitizer import finite_float
+
 logger = logging.getLogger("phins.api_extensions")
 
 # Video Agents Service
@@ -1303,7 +1305,7 @@ def handle_foundation_contribute(session: Dict, foundation_id: str, body_data: D
         return 400, {"error": "No funds available for contribution"}
     
     fund_id = body_data.get('fund_id') or funds[0]['id']
-    amount = float(body_data.get('amount', 0))
+    amount = finite_float(body_data.get('amount', 0))
     
     if amount <= 0:
         return 400, {"error": "Amount must be positive"}
@@ -1552,7 +1554,7 @@ def handle_foundation_vote_create(session: Dict, foundation_id: str, body_data: 
         proposal_type=body_data.get('proposal_type', 'general'),
         title=body_data.get('title', ''),
         description=body_data.get('description', ''),
-        threshold=float(body_data.get('threshold', 0.50)),
+        threshold=finite_float(body_data.get('threshold', 0.50)),
         duration_days=int(body_data.get('duration_days', 7)),
         subject=body_data.get('subject', ''),
         summary=body_data.get('summary', ''),
@@ -1669,7 +1671,7 @@ def handle_foundation_claim_submit(session: Dict, foundation_id: str, body_data:
         fund_id=body_data.get('fund_id', ''),
         claimant_id=user_id,
         claim_type=body_data.get('claim_type', 'general'),
-        amount=float(body_data.get('amount', 0)),
+        amount=finite_float(body_data.get('amount', 0)),
         description=body_data.get('description', ''),
         supporting_docs=body_data.get('supporting_docs')
     )
@@ -1691,7 +1693,7 @@ def handle_foundation_claim_approve(session: Dict, foundation_id: str, claim_id:
     
     approved_amount = body_data.get('approved_amount')
     if approved_amount:
-        approved_amount = float(approved_amount)
+        approved_amount = finite_float(approved_amount)
     
     result = service.approve_claim(
         claim_id=claim_id,
@@ -1905,7 +1907,7 @@ def handle_wallet_deposit(session: Dict, body_data: Dict) -> Tuple[int, Dict]:
     customer_id = session.get('customer_id')
     user_id = customer_id or session.get('username')
     
-    amount = float(body_data.get('amount', 0))
+    amount = finite_float(body_data.get('amount', 0))
     payment_method = body_data.get('payment_method', 'credit_card')
     payment_reference = body_data.get('payment_reference', '')
     
@@ -1958,7 +1960,7 @@ def handle_contribution_with_billing(session: Dict, foundation_id: str, body_dat
     fund_id = body_data.get('fund_id') or funds[0]['id']
     fund = next((f for f in funds if f['id'] == fund_id), funds[0])
     
-    amount = float(body_data.get('amount', 0))
+    amount = finite_float(body_data.get('amount', 0))
     payment_method = body_data.get('payment_method', 'wallet')
     notes = body_data.get('notes', '')
     documents = body_data.get('documents', [])  # List of document uploads
@@ -3139,7 +3141,7 @@ def handle_ai_agent_eval(agent_id: str, session: Optional[Dict],
             if min_samples is not None:
                 kwargs['min_samples'] = int(min_samples)
             if target is not None:
-                kwargs['target_precision'] = float(target)
+                kwargs['target_precision'] = finite_float(target)
             if implicit is not None:
                 kwargs['include_implicit'] = str(implicit).strip().lower() not in ('0', 'false', 'no')
         if kwargs.get('min_samples', 1) < 1 or kwargs.get('min_labelled', 1) < 1:
@@ -3176,8 +3178,8 @@ def handle_ai_agent_threshold_promote(session: Optional[Dict], body: Optional[Di
     if not segment:
         return 400, {"error": "segment is required"}
     try:
-        approve = float(body.get('approve'))
-        reject = float(body.get('reject'))
+        approve = finite_float(body.get('approve'))
+        reject = finite_float(body.get('reject'))
     except (TypeError, ValueError):
         return 400, {"error": "approve and reject must be numbers"}
     if not (0.0 <= approve <= 1.0 and 0.0 <= reject <= 1.0):
