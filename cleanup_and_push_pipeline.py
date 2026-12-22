@@ -12,9 +12,15 @@ Tasks:
 5. Ensure recent applications are registered on all ledgers
 
 This script uses the server API endpoint for cleanup operations.
+
+The cleanup route answers only an admin session. Sign in as an admin and pass
+that session token in PHINS_ADMIN_TOKEN:
+
+    PHINS_ADMIN_TOKEN=<admin session token> python3 cleanup_and_push_pipeline.py [server_url]
 """
 
 import json
+import os
 import urllib.request
 import urllib.error
 import sys
@@ -24,6 +30,7 @@ from security.network import validated_urlopen
 
 # Server configuration
 SERVER_URL = sys.argv[1] if len(sys.argv) > 1 else 'http://localhost:8080'
+ADMIN_TOKEN = os.environ.get('PHINS_ADMIN_TOKEN', '').strip()
 
 def print_section(title):
     print(f"\n{'='*60}")
@@ -35,6 +42,8 @@ def api_call(method, endpoint, data=None):
     url = f"{SERVER_URL}{endpoint}"
     
     headers = {'Content-Type': 'application/json'}
+    if ADMIN_TOKEN:
+        headers['Authorization'] = f'Bearer {ADMIN_TOKEN}'
     
     if data:
         req = urllib.request.Request(url, data=json.dumps(data).encode('utf-8'), headers=headers, method=method)
@@ -62,6 +71,10 @@ def main():
     print(f"Server: {SERVER_URL}")
     print(f"Customer: asaf@assurance.co.il (CUST-ASAF-001)")
     print(f"Current Time: {datetime.now().isoformat()}")
+    if not ADMIN_TOKEN:
+        print("\n  ❌ PHINS_ADMIN_TOKEN is not set. The cleanup route answers only an admin session.")
+        print("     Usage: PHINS_ADMIN_TOKEN=<admin session token> python3 cleanup_and_push_pipeline.py [server_url]")
+        return
     
     # ============================================================
     # 1. CHECK SERVER CONNECTIVITY

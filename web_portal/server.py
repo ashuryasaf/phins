@@ -56979,6 +56979,14 @@ For claims or questions, please contact:
         
         # Admin: Cleanup customer pipeline and data
         if path == '/api/admin/cleanup-customer-pipeline':
+            # The /api/admin/ prefix lets every staff role through and leaves a
+            # caller with no session to the route. This one deletes claims,
+            # policies, applications and customers and moves an investment
+            # balance, so it is the admin's alone.
+            if not require_role(session, ['admin']):
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': 'Unauthorized. Admin access required.'}).encode('utf-8'))
+                return
             try:
                 data = json.loads(body or '{}')
                 customer_email = data.get('customer_email', 'asaf@assurance.co.il')
@@ -70359,6 +70367,13 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'customer_id and bill_id are required'}).encode('utf-8'))
                 return
+
+            # A customer spends only their own credit. Staff who work the
+            # billing book may apply it for them; the credit stays on that
+            # customer's bill either way.
+            if not self._enforce_customer_write(customer_id, 'billing credit'):
+                return
+
             if amount:
                 amount = self._finite_number(amount, 'amount')
                 if amount is None:

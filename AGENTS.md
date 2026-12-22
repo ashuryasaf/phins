@@ -1977,6 +1977,13 @@ referenced files, commands, paths, and ports still exist.
   is `/trading-terminal.html` (`ADMIN_OPEN_CUSTOMER_PAGES`): it trades the
   platform's broker account and its order routes need an admin session, so
   admin opens it too. Other staff roles do not.
+  The `/api/admin/` prefix check is not a role check: it lets every staff
+  role through and leaves a caller with no session to the route. A route
+  under that prefix names its own roles (`require_role`), the way
+  `POST /api/admin/cleanup-customer-pipeline` answers only an admin.
+  `POST /api/billing/credits/apply-to-bill` calls `_enforce_customer_write`
+  with staff allowed: the customer applies their own credit, billing staff
+  apply it for them, and the bill must be that customer's.
   The unified-payment routes take the customer from the request body.
   `POST /api/unified-payment/deposit` calls
   `_enforce_customer_write(..., allow_staff=False)` before any money moves,
