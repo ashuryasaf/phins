@@ -720,6 +720,46 @@ class TestBillingCreditService:
         assert credit_service.export_book_records()[CREDIT_SECTION][credit.credit_id]['record'][
             'remaining_amount'] == '30.00'
 
+    def test_a_resealed_credit_that_does_not_restore_to_the_same_values_is_withheld(self, credit_service,
+                                                                                    billing_data):
+        """A seal made after an edit is not enough: the record has to restore to the values it holds."""
+        import copy
+        from services.billing_credit_service import (
+            BillingCreditService, CREDIT_RECORD_FORMAT, CREDIT_SECTION, CreditType,
+            restore_billing_credit,
+        )
+        from services.investment_portfolio_service import seal_book_record
+
+        credit_service._notify_credit_available = lambda *args, **kwargs: None
+        credit = credit_service.create_credit('CUST-001', 20.00, CreditType.REFUND, 'Refund')
+        stored = self._as_stored(credit_service.export_book_records())[CREDIT_SECTION][credit.credit_id]
+        record = stored['record']
+
+        def resealed(**changes):
+            return seal_book_record(CREDIT_RECORD_FORMAT, dict(record, **changes))
+
+        # More left than was issued, an amount that is not stored text, and a field the credit does not hold.
+        over = resealed(remaining_amount='40.00')
+        numbered = resealed(amount=20.0)
+        extra = resealed(note='added after the seal')
+        with pytest.raises(ValueError, match='more is left'):
+            restore_billing_credit(over['record'])
+        with pytest.raises(ValueError, match='not a stored amount'):
+            restore_billing_credit(numbered['record'])
+        with pytest.raises(ValueError, match='does not restore'):
+            restore_billing_credit(extra['record'])
+
+        for entry in (over, numbered, extra):
+            restarted = BillingCreditService(billing_data=billing_data)
+            report = restarted.restore_book_records({CREDIT_SECTION: {credit.credit_id: entry}})
+            assert report['credits'] == {
+                'restored': 0, 'kept_live': 0,
+                'withheld': {credit.credit_id: 'does_not_restore_to_the_stored_record:ValueError'}}
+            assert credit.credit_id not in restarted._credits
+            assert restarted.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 0
+            assert restarted.withdraw_credit('CUST-001', 1.00)['success'] is False
+            assert restarted.export_book_records()[CREDIT_SECTION][credit.credit_id] == copy.deepcopy(entry)
+
     def test_a_transaction_with_no_id_of_its_own_fails_the_export(self, credit_service):
         from services.billing_credit_service import CreditType
 

@@ -9034,6 +9034,36 @@ def test_a_stored_credit_book_with_no_service_to_take_it_is_written_back_as_read
         _drop_credit_books(portal, (owner,), {})
 
 
+def test_a_waiting_credit_record_does_not_replace_the_live_one(monkeypatch, _credit_snapshot_file):
+    """A spend on the book is what the next save writes, even while the stored copy is still waiting."""
+    import copy
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+
+    _keep_injected_portal_state()
+    owner = "CUST-CREDIT-WAIT-2"
+    service = portal.billing_credit_service
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    try:
+        credit = service.create_credit(owner, 12.0, CreditType.REFUND, reason="Refund")
+        stored = copy.deepcopy({key: _credit_snapshot_file()[key] for key in portal._CREDIT_RECORD_KEYS})
+        assert service.withdraw_credit(owner, 5.0)["success"]
+        live = copy.deepcopy(service.export_book_records()["billing_credits"][credit.credit_id])
+        assert live["record"]["remaining_amount"] == "7.00"
+        assert stored["billing_credits"][credit.credit_id]["record"]["remaining_amount"] == "12.00"
+
+        # The stored copy is waiting, and the book already holds the spent credit.
+        portal._unapplied_credit_records.update(copy.deepcopy(stored))
+        assert portal.save_ledger_data() is True
+        written = _credit_snapshot_file()["billing_credits"][credit.credit_id]
+        assert written == live
+        assert written["record"]["remaining_amount"] == "7.00"
+    finally:
+        portal._unapplied_credit_records.clear()
+        _drop_credit_books(portal, (owner,), {})
+
+
 def test_a_bill_is_not_marked_until_the_credit_book_is_where_a_restart_reads_it(monkeypatch):
     """The snapshot file is that place on a volume; off one, the copy in the database is."""
     import web_portal.server as portal
