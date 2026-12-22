@@ -1882,6 +1882,32 @@ referenced files, commands, paths, and ports still exist.
 - Use defensive numeric conversion and status normalization helpers where
   appropriate.
 - Preserve graceful fallback behavior for external dependencies.
+- A request amount is a finite number. Python reads `NaN`, `Infinity` and
+  `1e999` in a JSON body, and the text `"nan"` / `"inf"` through `float()`,
+  as numbers; a NaN passes `amount <= 0`, `amount > balance`, and a
+  `min`/`max` clamp, and the balance it touches is no longer a number. Three
+  layers refuse one, and a new money route uses all three. The handler
+  calls `self._refuse_non_finite_number(body)` where the body is read (400
+  `A number in the request is not a finite number`); a section that reads
+  the body itself calls it too. A figure is read with `finite_float`
+  (`security/request_sanitizer.py`, raises `ValueError` as `"abc"` does),
+  `self._request_number(data, key)` / `_finite_number` (400
+  `<key> must be a number`), `_order_numbers` for a broker order, or
+  `safe_float(..., finite_only=True)` where text has always meant the
+  default. Never `float(data[...])` on a request. The movers refuse it
+  again whoever calls them (`services.agent_helpers.is_finite_number`):
+  the shared debit and credit, the savings pipeline, unified balance,
+  portfolio tracker, investment accounts, marketplace wallet, billing
+  payments and refunds, the premium adjustment, and the foundation book.
+  `safe_float` without `finite_only` is the reader of a stored figure and
+  is left as it is, so a report does not rewrite a book. Sections that
+  read their body before the shared reader and are not gated: regulator,
+  confidential shares, meeting notes, IDS acknowledge, business inquiries,
+  assessment center, customer identity, design settings, marketing
+  publish, media, invitations, reports, and Mislaka; gate a new amount
+  there. Tests: the "not a finite number" section of
+  `tests/test_savings_writer_alignment.py` and `TestFiniteRequestNumbers`
+  in `tests/test_security_firewall.py`.
 - Use audit-oriented patterns for sensitive operations if the surrounding code
   already does so.
 - Security utilities live in `security/` (`vault.py`, `auth_tokens.py`,
@@ -2032,4 +2058,4 @@ If you update this file again:
 
 ---
 
-Last updated: December 21, 2026
+Last updated: December 22, 2026
