@@ -965,6 +965,34 @@ def test_a_transfer_the_investment_row_cannot_take_goes_back_to_the_wallet(monke
     assert stranger not in portal.INVESTMENT_ACCOUNTS and rows == []
 
 
+@pytest.mark.parametrize("request_fields", [
+    {"destination": "investment", "payment_method": "internal_transfer", "source_account": "health_wallet"},
+    {"destination": "health_wallet", "payment_method": "internal_transfer", "source_account": "investment"},
+    {"destination": "investment", "payment_method": "credit_card"},
+    {"destination": "health_wallet", "payment_method": "credit_card"},
+])
+@pytest.mark.parametrize("amount", [float("nan"), float("inf"), float("-inf"), 0.99, 1000000.01])
+def test_a_payment_whose_amount_is_not_from_1_to_1000000_moves_nothing(monkeypatch, request_fields, amount):
+    """NaN is neither below 1 nor above the cap. It was debited, and left the wallet balance as NaN."""
+    import web_portal.server as portal
+
+    customer_id = "CUST-INVDEP-9"
+    row = {"balance": 40.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0,
+           "deposits": [], "balance_is_unallocated_cash": True}
+    as_owner = _investment_deposit_books(portal, monkeypatch, customer_id, row)
+    wallet = portal.HEALTH_WALLETS[customer_id]
+    row_before = dict(row, deposits=list(row["deposits"]))
+    wallet_before = dict(wallet, transactions=list(wallet["transactions"]))
+    rows = []
+    monkeypatch.setattr(portal, "record_transaction", lambda **made: rows.append(made) or {})
+
+    status, body = _post_json("/api/unified-payment/deposit",
+                              dict(request_fields, customer_id=customer_id, amount=amount), as_owner)
+
+    assert status == 400 and body == {"error": "Amount must be between $1 and $1,000,000"}, body
+    assert row == row_before and wallet == wallet_before and rows == []
+
+
 def test_an_added_investment_deposit_is_counted_once(monkeypatch):
     """``POST /api/customer/investment/deposit`` wrote the same two lines for one amount."""
     import web_portal.server as portal

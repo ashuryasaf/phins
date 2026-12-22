@@ -63046,7 +63046,10 @@ For claims or questions, please contact:
                     self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
                     return
                 
-                if amount < 1 or amount > 1000000:
+                # A NaN is neither below 1 nor above the cap, so the amount
+                # is tested for being inside the range. Debited, it would
+                # leave the source balance as NaN.
+                if not (1 <= amount <= 1000000):
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'Amount must be between $1 and $1,000,000'}).encode('utf-8'))
                     return
