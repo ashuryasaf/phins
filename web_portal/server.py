@@ -16536,6 +16536,9 @@ def _init_billing_credit_service():
             health_wallets=HEALTH_WALLETS,
             notification_service=notification_svc
         )
+        # A credit issued for a bill is recorded on that bill; the record
+        # has to reach the next save.
+        billing_credit_service.on_bill_credited = mark_ledger_dirty
         billing_credit_enabled = True
         print("✓ Billing Credit service enabled (credits, withdrawals, notifications)")
     except ImportError as e:
@@ -27014,6 +27017,29 @@ class PortalHandler(BaseHTTPRequestHandler):
                     {'error': f'Access denied - you can only modify your own {resource}'}
                 ).encode('utf-8'))
                 return False
+            return True
+        self._set_json_headers(403)
+        self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
+        return False
+
+    def _enforce_staff_billing_write(self) -> bool:
+        """Guard a billing write that only operational staff make.
+
+        Authentication is required outside test mode; a tokenless test-mode
+        probe stays allowed, as on ``_enforce_customer_write``. A customer and
+        every other role are refused.
+
+        Returns ``True`` if the request may proceed. On denial the 401/403
+        JSON response has been written.
+        """
+        session = self._get_session()
+        if not session:
+            if PHINS_TEST_MODE:
+                return True
+            self._set_json_headers(401)
+            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+            return False
+        if is_operational_staff_role(get_effective_role(session)):
             return True
         self._set_json_headers(403)
         self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
@@ -57290,6 +57316,14 @@ For claims or questions, please contact:
         # Admin: Reset customer account (remove policies, applications, claims, bills)
         # Keeps customer profile and ledger history for audit trail
         if path == '/api/admin/reset-customer-account':
+            # The reset deletes a customer's policies, claims, and bills and
+            # zeroes their balances. Only an admin runs it; the /api/admin/
+            # prefix lets every staff role and a caller with no session reach
+            # this line.
+            if not require_role(session, ['admin']):
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': 'Unauthorized. Admin access required.'}).encode('utf-8'))
+                return
             try:
                 data = json.loads(body or '{}')
                 customer_id = data.get('customer_id', 'CUST-ASAF-001')
@@ -68939,6 +68973,11 @@ For claims or questions, please contact:
         # ========== END BILLING API ==========
         # Minimal billing endpoints (demo fallback when engine routes are not used)
         if path == '/api/billing/create':
+            # A bill is raised by the staff who work the billing book. A
+            # customer, an agent, or a caller with no session does not write
+            # one (a tokenless test-mode probe stays allowed).
+            if not self._enforce_staff_billing_write():
+                return
             try:
                 data = json.loads(body)
                 policy_id = data.get('policy_id')
@@ -70215,6 +70254,11 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'customer_id is required'}).encode('utf-8'))
                 return
+
+            # The balance is the customer's own, or read by the staff who
+            # read a customer's book.
+            if not self._enforce_customer_read(customer_id, 'billing credits'):
+                return
             
             if not billing_credit_enabled or not billing_credit_service:
                 self._set_json_headers(503)
@@ -70425,6 +70469,11 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'customer_id is required'}).encode('utf-8'))
                 return
+
+            # The check can issue credit, so it is a write on that customer's
+            # billing: the customer's own, or staff who work the billing book.
+            if not self._enforce_customer_write(customer_id, 'billing credit'):
+                return
             
             if not billing_credit_enabled or not billing_credit_service:
                 self._set_json_headers(503)
@@ -70436,8 +70485,12 @@ For claims or questions, please contact:
                     customer_id=customer_id,
                     auto_create_credits=auto_create_credits
                 )
+                report = result.to_dict()
+                if any(safe_float(c.get('issued'), 0.0) > 0 for c in report.get('credits_detected') or []):
+                    # The bill now records the credit issued for it.
+                    save_ledger_data()
                 self._set_json_headers(200)
-                self.wfile.write(json.dumps(result.to_dict(), default=str).encode('utf-8'))
+                self.wfile.write(json.dumps(report, default=str).encode('utf-8'))
             except Exception as e:
                 self._set_json_headers(500)
                 self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
