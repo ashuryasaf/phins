@@ -6023,3 +6023,514 @@ def test_a_bot_cycle_is_run_only_by_the_holder_of_the_account_the_bot_trades(mon
             portal.SESSIONS.pop(f"phins_gate_{token}", None)
         portal.portfolio_service.accounts.pop(account.account_id, None)
         portal.portfolio_service.accounts.pop(theirs.account_id, None)
+
+
+def _gate_bot(monkeypatch, portal, bot_id, account_id, said_customer):
+    """A bot on ``account_id`` that says it belongs to ``said_customer``."""
+    from services.algo_trading_service import TradingBot, TradingStrategy
+
+    bot = TradingBot(bot_id=bot_id, account_id=account_id, name=bot_id,
+                     strategy=TradingStrategy.MOMENTUM, symbols=["SPY"])
+    bot.customer_id = said_customer
+    monkeypatch.setitem(portal.algo_trading_service.bots, bot_id, bot)
+    return bot
+
+
+def _gate_sessions(portal, monkeypatch, owner, other):
+    # Each route is asked by every caller, which is more requests than the test-mode limit of one minute.
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    return {
+        "owner": _trade_session(portal, "phins_gate_owner", "customer", owner),
+        "other": _trade_session(portal, "phins_gate_other", "customer", other),
+        "blank": _trade_session(portal, "phins_gate_blank", "customer"),
+        "admin": _trade_session(portal, "phins_gate_admin", "admin"),
+        "accountant": _trade_session(portal, "phins_gate_accountant", "accountant"),
+        "actuary": _trade_session(portal, "phins_gate_actuary", "actuary"),
+        "agent": _trade_session(portal, "phins_gate_agent", "agent"),
+    }
+
+
+def _close_gate_books(portal, sessions, accounts, customers, bots_before):
+    for name in sessions:
+        portal.SESSIONS.pop(f"phins_gate_{name}", None)
+    for held in accounts:
+        portal.portfolio_service.accounts.pop(held.account_id, None)
+    for bot_id in set(portal.algo_trading_service.bots) - bots_before:
+        portal.algo_trading_service.bots.pop(bot_id, None)
+    for customer_id in customers:
+        portal.INVESTMENT_ACCOUNTS.pop(customer_id, None)
+
+
+NOT_YOUR_BOT = {"error": "Access denied - you can only modify your own trading bot"}
+
+
+def test_a_trading_bot_is_started_changed_and_removed_only_by_the_holder_of_its_account(monkeypatch):
+    import web_portal.server as portal
+    from dataclasses import asdict
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-GATE-7", "CUST-GATE-8"
+    account, theirs, _orders = _owned_savings_books(portal, monkeypatch, owner, other)
+    algo = portal.algo_trading_service
+    bots_before = set(algo.bots)
+    sessions = _gate_sessions(portal, monkeypatch, owner, other)
+    # Each bot says it belongs to the other customer: the account it is on decides, not that.
+    on_account = _gate_bot(monkeypatch, portal, "BOT-GATE-ACCOUNT", account.account_id, other)
+    on_customer = _gate_bot(monkeypatch, portal, "BOT-GATE-CUSTOMER", owner, other)
+    on_theirs = _gate_bot(monkeypatch, portal, "BOT-GATE-THEIRS", theirs.account_id, owner)
+    replayed = []
+    monkeypatch.setattr(algo, "simulate_bot_trades",
+                        lambda bot_id, days=30: replayed.append((bot_id, days)) or {"bot_id": bot_id, "days": days})
+    routes = (("/api/algo/bots/stop", {}),
+              ("/api/algo/bots/start", {}),
+              ("/api/algo/bots/update", {"name": "Renamed", "max_daily_trades": 3, "symbols": ["BTC"]}),
+              ("/api/algo/bots/simulate", {"days": 5}),
+              ("/api/algo/bots/delete", {}))
+    as_stored = {bot.bot_id: asdict(bot) for bot in (on_account, on_customer, on_theirs)}
+
+    def unchanged():
+        return ({bot_id: asdict(algo.bots[bot_id]) for bot_id in as_stored if bot_id in algo.bots} == as_stored
+                and replayed == [])
+
+    try:
+        for path, change in routes:
+            for bot_id in ("BOT-GATE-ACCOUNT", "BOT-GATE-CUSTOMER", "BOT-NOT-THERE"):
+                for name in ("other", "blank"):
+                    status, body = _post_json(path, dict(change, bot_id=bot_id), headers=sessions[name])
+                    assert (status, body) == (403, NOT_YOUR_BOT), (path, bot_id, name)
+                for name in ("admin", "accountant", "actuary", "agent"):
+                    status, body = _post_json(path, dict(change, bot_id=bot_id), headers=sessions[name])
+                    assert (status, body) == (403, {"error": "Access denied"}), (path, bot_id, name)
+            # The holder's own session does not reach someone else's bot, or one that is not there.
+            for bot_id in ("BOT-GATE-THEIRS", "BOT-NOT-THERE"):
+                status, body = _post_json(path, dict(change, bot_id=bot_id), headers=sessions["owner"])
+                assert (status, body) == (403, NOT_YOUR_BOT), (path, bot_id)
+        assert unchanged()
+
+        # Signed out, outside test mode: nobody is told whether the bot exists.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for path, change in routes:
+            for bot_id in ("BOT-GATE-ACCOUNT", "BOT-NOT-THERE"):
+                status, body = _post_json(path, dict(change, bot_id=bot_id))
+                assert (status, body) == (401, {"error": "Unauthorized"}), (path, bot_id)
+        assert unchanged()
+
+        # The holder: a bot on the savings account and a bot on the customer id.
+        for bot in (on_account, on_customer):
+            bot_id = bot.bot_id
+            status, body = _post_json("/api/algo/bots/stop", {"bot_id": bot_id}, headers=sessions["owner"])
+            assert (status, body) == (200, {"success": True, "bot_id": bot_id, "status": "stopped"})
+            assert bot.is_active is False
+            status, body = _post_json("/api/algo/bots/start", {"bot_id": bot_id}, headers=sessions["owner"])
+            assert (status, body) == (200, {"success": True, "bot_id": bot_id, "status": "running"})
+            assert bot.is_active is True
+            status, body = _post_json("/api/algo/bots/update", dict(routes[2][1], bot_id=bot_id),
+                                      headers=sessions["owner"])
+            assert status == 200 and body["success"] is True and body["bot"]["name"] == "Renamed", body
+            assert (bot.name, bot.max_daily_trades, bot.symbols) == ("Renamed", 3, ["BTC"])
+            status, body = _post_json("/api/algo/bots/simulate", {"bot_id": bot_id, "days": 5},
+                                      headers=sessions["owner"])
+            assert (status, body) == (200, {"bot_id": bot_id, "days": 5})
+            status, body = _post_json("/api/algo/bots/delete", {"bot_id": bot_id}, headers=sessions["owner"])
+            assert (status, body) == (200, {"success": True})
+            assert bot_id not in algo.bots
+        assert replayed == [("BOT-GATE-ACCOUNT", 5), ("BOT-GATE-CUSTOMER", 5)]
+        # The other customer's bot was never touched.
+        assert asdict(algo.bots["BOT-GATE-THEIRS"]) == as_stored["BOT-GATE-THEIRS"]
+
+        # A test-mode probe with no session is answered as before.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", True)
+        status, body = _post_json("/api/algo/bots/start", {"bot_id": "BOT-NOT-THERE"})
+        assert (status, body) == (200, {"success": False, "error": "Bot not found"})
+        status, body = _post_json("/api/algo/bots/delete", {"bot_id": "BOT-NOT-THERE"})
+        assert (status, body) == (404, {"error": "Bot not found"})
+    finally:
+        _close_gate_books(portal, sessions, (account, theirs), (owner, other), bots_before)
+
+
+def test_a_trading_bot_is_put_on_an_account_only_by_the_holder_of_that_account(monkeypatch):
+    import web_portal.server as portal
+    import services.algo_trading_service as algo_module
+    from types import SimpleNamespace
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-GATE-9", "CUST-GATE-10"
+    account, theirs, _orders = _owned_savings_books(portal, monkeypatch, owner, other)
+    algo = portal.algo_trading_service
+    bots_before = set(algo.bots)
+    sessions = _gate_sessions(portal, monkeypatch, owner, other)
+    recorded = []
+    monkeypatch.setattr(portal, "record_transaction",
+                        lambda **row: recorded.append((row["customer_id"], row["tx_type"])) or {})
+    monkeypatch.setattr(algo, "simulate_bot_trades", lambda bot_id, days=30: {"bot_id": bot_id})
+    monkeypatch.setattr(algo_module, "_profit_engine", SimpleNamespace(
+        get_customer_trading_summary=lambda customer_id: {"customer_id": customer_id}))
+    demo_templates = {"conservative_dca", "balanced_momentum", "crypto_swing"}
+    templates = [template["bot_id"] for template in algo.get_smart_bot_templates()]
+    # A template the demo does not use, so its bot id is not reused within the same second.
+    template = next((name for name in templates if name not in demo_templates), templates[0])
+    on_account = (("/api/algo/bots/create", {"name": "Gate bot", "strategy": "momentum", "symbols": ["SPY"],
+                                             "auto_start": True}),
+                  ("/api/algo/smart-bots/create", {"template_id": template}))
+    for_customer = (("/api/algo/activate-demo", {}),
+                    ("/api/algo/activate-profits", {"risk_level": "low", "initial_capital": 500}))
+
+    def new_bots():
+        return {bot_id: algo.bots[bot_id] for bot_id in set(algo.bots) - bots_before}
+
+    try:
+        for path, change in on_account:
+            for account_id in (account.account_id, owner, "SAV-NOT-THERE"):
+                # A customer id sent beside the account does not open it.
+                sent = dict(change, account_id=account_id, customer_id=other)
+                for name in ("other", "blank"):
+                    status, body = _post_json(path, sent, headers=sessions[name])
+                    assert (status, body) == (403, NOT_YOUR_BOT), (path, account_id, name)
+                for name in ("admin", "accountant", "actuary", "agent"):
+                    status, body = _post_json(path, sent, headers=sessions[name])
+                    assert (status, body) == (403, {"error": "Access denied"}), (path, account_id, name)
+            for account_id in (theirs.account_id, other):
+                status, body = _post_json(path, dict(change, account_id=account_id), headers=sessions["owner"])
+                assert (status, body) == (403, NOT_YOUR_BOT), (path, account_id)
+        for path, change in for_customer:
+            for name, expected in (("other", NOT_YOUR_BOT), ("blank", NOT_YOUR_BOT),
+                                   ("admin", {"error": "Access denied"}), ("agent", {"error": "Access denied"})):
+                status, body = _post_json(path, dict(change, customer_id=owner), headers=sessions[name])
+                assert (status, body) == (403, expected), (path, name)
+            status, body = _post_json(path, dict(change, customer_id=other), headers=sessions["owner"])
+            assert (status, body) == (403, NOT_YOUR_BOT), path
+        assert new_bots() == {} and recorded == []
+        assert owner not in portal.INVESTMENT_ACCOUNTS and other not in portal.INVESTMENT_ACCOUNTS
+
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for path, change in on_account:
+            for account_id in (account.account_id, "SAV-NOT-THERE"):
+                status, body = _post_json(path, dict(change, account_id=account_id))
+                assert (status, body) == (401, {"error": "Unauthorized"}), (path, account_id)
+        for path, change in for_customer:
+            status, body = _post_json(path, dict(change, customer_id=owner))
+            assert (status, body) == (401, {"error": "Unauthorized"}), path
+        assert new_bots() == {} and recorded == []
+
+        # The holder, on the savings account: the bot is tracked under the holder, not the id sent beside it.
+        status, body = _post_json("/api/algo/bots/create",
+                                  dict(on_account[0][1], account_id=account.account_id, customer_id=other),
+                                  headers=sessions["owner"])
+        assert status == 201 and body["success"] is True, body
+        created = algo.bots[body["bot_id"]]
+        assert (created.account_id, created.customer_id, created.is_active) == (account.account_id, owner, True)
+        # The holder, on their customer id.
+        status, body = _post_json("/api/algo/smart-bots/create", {"account_id": owner, "template_id": template},
+                                  headers=sessions["owner"])
+        assert status == 200 and body["success"] is True, body
+        assert algo.bots[body["bot"]["bot_id"]].account_id == owner
+        assert recorded == [(owner, "algo_bot_created")]
+        status, body = _post_json("/api/algo/activate-demo", {"customer_id": owner}, headers=sessions["owner"])
+        assert status == 200 and len(body["bots_created"]) == len(demo_templates & set(templates)), body
+        status, body = _post_json("/api/algo/activate-profits", dict(for_customer[1][1], customer_id=owner),
+                                  headers=sessions["owner"])
+        assert status == 200, body
+        assert recorded == [(owner, "algo_bot_created"), (owner, "algo_profit_activated")]
+        assert len(new_bots()) >= 3
+        assert {bot.account_id for bot in new_bots().values()} == {account.account_id, owner}
+        assert other not in portal.INVESTMENT_ACCOUNTS
+        # A request that names no account is still answered as before.
+        status, body = _post_json("/api/algo/bots/create", {"name": "No account"}, headers=sessions["owner"])
+        assert (status, body) == (400, {"error": "account_id is required"})
+    finally:
+        _close_gate_books(portal, sessions, (account, theirs), (owner, other), bots_before)
+
+
+def test_trading_bots_are_read_by_the_holder_of_their_account_and_by_staff_who_read_the_book(monkeypatch):
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-GATE-11", "CUST-GATE-12"
+    account, theirs, _orders = _owned_savings_books(portal, monkeypatch, owner, other)
+    algo = portal.algo_trading_service
+    bots_before = set(algo.bots)
+    sessions = _gate_sessions(portal, monkeypatch, owner, other)
+    ours = {"BOT-GATE-ACCOUNT", "BOT-GATE-CUSTOMER", "BOT-GATE-THEIRS"}
+    _gate_bot(monkeypatch, portal, "BOT-GATE-ACCOUNT", account.account_id, other)
+    _gate_bot(monkeypatch, portal, "BOT-GATE-CUSTOMER", owner, other)
+    _gate_bot(monkeypatch, portal, "BOT-GATE-THEIRS", theirs.account_id, owner)
+    monkeypatch.setattr(algo, "get_market_overview", lambda: {})
+    not_yours = {"error": "Access denied - you can only access your own trading bots"}
+
+    def listed(query, name):
+        status, body = _get_json("/api/algo/bots" + query, sessions[name] if name else None)
+        assert status == 200, (query, name, body)
+        return sorted(bot["bot_id"] for bot in body["bots"] if bot["bot_id"] in ours)
+
+    def counted(query, name):
+        status, body = _get_json("/api/algo/bots/stats" + query, sessions[name] if name else None)
+        assert status == 200, (query, name, body)
+        return body["total_bots"]
+
+    def shown(query, name):
+        status, body = _get_json("/api/algo/dashboard" + query, sessions[name] if name else None)
+        assert status == 200, (query, name, body)
+        return body["all_bots_count"], body["bot_stats"]["total_bots"]
+
+    try:
+        # The holder: one account, their customer id, and with no account named all of theirs and no others.
+        assert listed(f"?account_id={account.account_id}", "owner") == ["BOT-GATE-ACCOUNT"]
+        assert listed(f"?account_id={owner}", "owner") == ["BOT-GATE-CUSTOMER"]
+        assert listed("", "owner") == ["BOT-GATE-ACCOUNT", "BOT-GATE-CUSTOMER"]
+        assert listed("", "other") == ["BOT-GATE-THEIRS"]
+        status, body = _get_json("/api/algo/bots", sessions["owner"])
+        assert {bot["account_id"] for bot in body["bots"]} == {account.account_id, owner}
+        assert counted(f"?account_id={account.account_id}", "owner") == 1
+        assert (counted("", "owner"), counted("", "other")) == (2, 1)
+        assert algo.get_all_bot_stats(account_ids=set())["total_bots"] == 0
+        assert (shown("", "owner"), shown(f"?customer_id={owner}", "owner")) == ((2, 2), (2, 2))
+        assert shown("", "other") == (1, 1)
+        for bot_id in ("BOT-GATE-ACCOUNT", "BOT-GATE-CUSTOMER"):
+            status, body = _get_json(f"/api/algo/bots/performance?bot_id={bot_id}", sessions["owner"])
+            assert status == 200 and body["bot_id"] == bot_id, body
+
+        # Another customer's account, their customer id, an account nobody holds; their bot, a bot that is not there.
+        for account_id in (theirs.account_id, other, "SAV-NOT-THERE"):
+            for path in ("/api/algo/bots", "/api/algo/bots/stats"):
+                status, body = _get_json(f"{path}?account_id={account_id}", sessions["owner"])
+                assert (status, body) == (403, not_yours), (path, account_id)
+        for bot_id in ("BOT-GATE-THEIRS", "BOT-NOT-THERE"):
+            status, body = _get_json(f"/api/algo/bots/performance?bot_id={bot_id}", sessions["owner"])
+            assert (status, body) == (403, not_yours), bot_id
+        # A customer session with no customer id, and a role that does not read a customer's book.
+        for path in ("/api/algo/bots", f"/api/algo/bots?account_id={account.account_id}",
+                     "/api/algo/bots/stats", f"/api/algo/bots/stats?account_id={account.account_id}",
+                     "/api/algo/bots/performance?bot_id=BOT-GATE-ACCOUNT", "/api/algo/dashboard"):
+            status, body = _get_json(path, sessions["blank"])
+            assert (status, body) == (403, {"error": "Customer session invalid - no customer_id"}), path
+            status, body = _get_json(path, sessions["actuary"])
+            assert (status, body) == (403, {"error": "Access denied - invalid role"}), path
+
+        # Staff who read the book read any account, and the whole list when none is named.
+        for name in ("admin", "accountant"):
+            assert listed(f"?account_id={theirs.account_id}", name) == ["BOT-GATE-THEIRS"]
+            assert listed("", name) == sorted(ours)
+            assert counted("", name) == len(algo.bots) >= 3
+            assert shown("", name) == (len(algo.bots), len(algo.bots))
+            assert shown(f"?customer_id={owner}", name) == (2, 2)
+            status, body = _get_json("/api/algo/bots/performance?bot_id=BOT-GATE-THEIRS", sessions[name])
+            assert status == 200 and body["bot_id"] == "BOT-GATE-THEIRS", body
+            status, body = _get_json("/api/algo/bots/performance?bot_id=BOT-NOT-THERE", sessions[name])
+            assert (status, body) == (200, {"error": "Bot not found"})
+        # A test-mode probe with no session is answered as before.
+        assert listed("", None) == sorted(ours) and counted("", None) == len(algo.bots)
+
+        # Signed out, or with a token that is no session, outside test mode.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for path in ("/api/algo/bots", f"/api/algo/bots?account_id={account.account_id}",
+                     "/api/algo/bots?account_id=SAV-NOT-THERE", "/api/algo/bots/stats",
+                     f"/api/algo/bots/stats?account_id={account.account_id}",
+                     "/api/algo/bots/performance?bot_id=BOT-GATE-ACCOUNT",
+                     "/api/algo/bots/performance?bot_id=BOT-NOT-THERE", "/api/algo/dashboard"):
+            for headers in (None, {"Authorization": "Bearer phins_gate_no_such_session"}):
+                status, body = _get_json(path, headers)
+                assert (status, body) == (401, {"error": "Unauthorized"}), path
+        assert listed(f"?account_id={account.account_id}", "owner") == ["BOT-GATE-ACCOUNT"]
+    finally:
+        _close_gate_books(portal, sessions, (account, theirs), (owner, other), bots_before)
+
+
+def test_a_profit_cycle_is_run_and_read_only_for_the_customer_it_credits(monkeypatch):
+    import web_portal.server as portal
+    import services.algo_trading_service as algo_module
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-GATE-13", "CUST-GATE-14"
+    account, theirs, _orders = _owned_savings_books(portal, monkeypatch, owner, other)
+    algo = portal.algo_trading_service
+    bots_before = set(algo.bots)
+    sessions = _gate_sessions(portal, monkeypatch, owner, other)
+    ran, read, recorded, rebalanced = [], [], [], []
+
+    class _Engine:
+        def run_profit_cycle(self, customer_id, account_id):
+            ran.append((customer_id, account_id))
+            return {"customer_id": customer_id, "timestamp": "2026-12-21T10:00:00",
+                    "trades_closed": [{"is_winner": True}], "total_profit_this_cycle": 12.5}
+
+        def get_real_time_profits(self, customer_id):
+            read.append(("realtime", customer_id))
+            return {"customer_id": customer_id, "unrealized_pnl": 1.0}
+
+        def get_customer_trading_summary(self, customer_id):
+            read.append(("summary", customer_id))
+            return {"customer_id": customer_id, "total_trades": 4}
+
+    monkeypatch.setattr(algo_module, "_profit_engine", _Engine())
+    monkeypatch.setattr(portal, "record_transaction",
+                        lambda **row: recorded.append((row["customer_id"], row["tx_type"], row["amount"])) or {})
+    monkeypatch.setattr(algo, "auto_rebalance",
+                        lambda account_id, tolerance_pct=5.0: rebalanced.append(account_id) or [{"action": "buy"}])
+    cycle = "/api/algo/run-profit-cycle"
+    not_yours = {"error": "Access denied - you can only modify your own algo trading"}
+    not_your_read = {"error": "Access denied - you can only access your own algo trading profits"}
+    not_your_account = {"error": "Access denied - you can only modify your own savings account"}
+    reads = ("/api/algo/profits/realtime", "/api/algo/profits/summary")
+    try:
+        # The cycle credits the named customer, so only that customer runs it.
+        for name in ("other", "blank"):
+            status, body = _post_json(cycle, {"customer_id": owner}, headers=sessions[name])
+            assert (status, body) == (403, not_yours), name
+        for name in ("admin", "accountant", "actuary", "agent"):
+            status, body = _post_json(cycle, {"customer_id": owner}, headers=sessions[name])
+            assert (status, body) == (403, {"error": "Access denied"}), name
+        status, body = _post_json(cycle, {"customer_id": other}, headers=sessions["owner"])
+        assert (status, body) == (403, not_yours)
+        # Their own customer id does not run the bots on an account they do not hold.
+        for account_id in (theirs.account_id, other, "SAV-NOT-THERE"):
+            status, body = _post_json(cycle, {"customer_id": owner, "account_id": account_id},
+                                      headers=sessions["owner"])
+            assert (status, body) == (403, not_yours), account_id
+            # The same holds for a test-mode probe with no session: the credit follows the account.
+            status, body = _post_json(cycle, {"customer_id": owner, "account_id": account_id})
+            assert (status, body) == (403, not_yours), account_id
+        assert ran == [] and recorded == []
+        assert owner not in portal.INVESTMENT_ACCOUNTS and other not in portal.INVESTMENT_ACCOUNTS
+
+        # A customer's trading result is read by that customer and by staff who read the book.
+        for path in reads:
+            status, body = _post_json(path, {"customer_id": owner}, headers=sessions["other"])
+            assert (status, body) == (403, not_your_read), path
+            status, body = _post_json(path, {"customer_id": owner}, headers=sessions["blank"])
+            assert (status, body) == (403, {"error": "Customer session invalid - no customer_id"}), path
+            status, body = _post_json(path, {"customer_id": owner}, headers=sessions["actuary"])
+            assert (status, body) == (403, {"error": "Access denied - invalid role"}), path
+        assert read == []
+        for name in ("owner", "admin", "accountant"):
+            status, body = _post_json(reads[0], {"customer_id": owner}, headers=sessions[name])
+            assert (status, body) == (200, {"customer_id": owner, "unrealized_pnl": 1.0}), name
+            status, body = _post_json(reads[1], {"customer_id": owner}, headers=sessions[name])
+            assert (status, body) == (200, {"customer_id": owner, "total_trades": 4}), name
+        assert read == [("realtime", owner), ("summary", owner)] * 3
+
+        # The rebalance answer is worked from the account, so only its holder asks for it.
+        for account_id in (account.account_id, owner, "SAV-NOT-THERE", None):
+            for name in ("other", "blank"):
+                status, body = _post_json("/api/algo/rebalance", {"account_id": account_id}, headers=sessions[name])
+                assert (status, body) == (403, not_your_account), (account_id, name)
+            status, body = _post_json("/api/algo/rebalance", {"account_id": account_id}, headers=sessions["admin"])
+            assert (status, body) == (403, {"error": "Access denied"}), account_id
+        status, body = _post_json("/api/algo/rebalance", {"account_id": theirs.account_id}, headers=sessions["owner"])
+        assert (status, body) == (403, not_your_account)
+        assert rebalanced == []
+        status, body = _post_json("/api/algo/rebalance", {"account_id": account.account_id}, headers=sessions["owner"])
+        assert (status, body) == (200, {"success": True, "account_id": account.account_id,
+                                        "actions": [{"action": "buy"}]})
+        assert rebalanced == [account.account_id]
+
+        # Signed out, outside test mode.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for path, sent in ((cycle, {"customer_id": owner}), (reads[0], {"customer_id": owner}),
+                           (reads[1], {"customer_id": owner}),
+                           ("/api/algo/rebalance", {"account_id": account.account_id}),
+                           ("/api/algo/rebalance", {"account_id": "SAV-NOT-THERE"})):
+            status, body = _post_json(path, sent)
+            assert (status, body) == (401, {"error": "Unauthorized"}), path
+        assert ran == [] and recorded == [] and rebalanced == [account.account_id]
+
+        # The customer runs it on their customer id and on the savings account they hold.
+        status, body = _post_json(cycle, {"customer_id": owner}, headers=sessions["owner"])
+        assert status == 200 and body["total_profit_this_cycle"] == 12.5, body
+        status, body = _post_json(cycle, {"customer_id": owner, "account_id": account.account_id},
+                                  headers=sessions["owner"])
+        assert status == 200, body
+        status, body = _post_json(cycle, {"customer_id": owner, "account_id": None}, headers=sessions["owner"])
+        assert status == 200, body
+        assert ran == [(owner, owner), (owner, account.account_id), (owner, owner)]
+        assert portal.INVESTMENT_ACCOUNTS[owner]["algo_trading_profits"] == 37.5
+        assert recorded == [(owner, "algo_trading_profit", 12.5)] * 3
+        assert other not in portal.INVESTMENT_ACCOUNTS
+    finally:
+        _close_gate_books(portal, sessions, (account, theirs), (owner, other), bots_before)
+
+
+def test_a_savings_account_is_read_by_its_holder_and_by_staff_who_read_the_book(monkeypatch):
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    owner, other = "CUST-GATE-15", "CUST-GATE-16"
+    account, theirs, _orders = _owned_savings_books(portal, monkeypatch, owner, other)
+    bots_before = set(portal.algo_trading_service.bots)
+    sessions = _gate_sessions(portal, monkeypatch, owner, other)
+    read = []
+    service = portal.portfolio_service
+    monkeypatch.setattr(service, "generate_projections",
+                        lambda account_id, years: read.append(("projections", account_id)) or {"years": years})
+    monkeypatch.setattr(service, "generate_ai_recommendations",
+                        lambda account_id: read.append(("recommendations", account_id)) or ["hold"])
+    monkeypatch.setattr(service, "get_portfolio_summary",
+                        lambda account_id: read.append(("portfolio", account_id)) or {"account_id": account_id})
+    by_account = ("/api/savings/transactions", "/api/savings/projections", "/api/savings/recommendations")
+    not_yours = {"error": "Access denied - you can only access your own savings account"}
+    not_your_portfolio = {"error": "Access denied - can only view your own portfolio"}
+    try:
+        for path in by_account:
+            for account_id in (account.account_id, "SAV-NOT-THERE"):
+                query = f"{path}?account_id={account_id}"
+                status, body = _get_json(query, sessions["other"])
+                assert (status, body) == (403, not_yours), query
+                for name in ("blank", "agent"):
+                    status, body = _get_json(query, sessions[name])
+                    assert (status, body) == (403, {"error": "Customer session invalid - no customer_id"}), query
+                status, body = _get_json(query, sessions["actuary"])
+                assert (status, body) == (403, {"error": "Access denied - invalid role"}), query
+            # The account is on the customer, so the customer's id is not a key to it either.
+            status, body = _get_json(f"{path}?account_id={other}", sessions["owner"])
+            assert (status, body) == (403, not_yours), path
+        # The portfolio by account id: the customer who holds the account, and staff.
+        for account_id in (account.account_id, "SAV-NOT-THERE"):
+            for name in ("other", "blank"):
+                status, body = _get_json(f"/api/savings/portfolio?account_id={account_id}", sessions[name])
+                assert (status, body) == (403, not_your_portfolio), (account_id, name)
+            status, body = _get_json(f"/api/savings/portfolio?account_id={account_id}", sessions["agent"])
+            assert (status, body) == (403, {"error": "Access denied"}), account_id
+        status, body = _get_json(f"/api/savings/portfolio?customer_id={owner}", sessions["agent"])
+        assert (status, body) == (403, {"error": "Access denied"})
+        assert read == []
+
+        # The holder.
+        status, body = _get_json(f"/api/savings/transactions?account_id={account.account_id}", sessions["owner"])
+        assert status == 200 and body["account_id"] == account.account_id, body
+        assert body["total_transactions"] == len(account.transactions)
+        status, body = _get_json(f"/api/savings/projections?account_id={account.account_id}&years=7", sessions["owner"])
+        assert (status, body) == (200, {"years": 7})
+        status, body = _get_json(f"/api/savings/recommendations?account_id={account.account_id}", sessions["owner"])
+        assert (status, body) == (200, {"account_id": account.account_id, "recommendations": ["hold"]})
+        status, body = _get_json(f"/api/savings/portfolio?account_id={account.account_id}", sessions["owner"])
+        assert (status, body) == (200, {"account_id": account.account_id})
+        status, body = _get_json("/api/savings/portfolio", sessions["owner"])
+        assert (status, body) == (200, {"account_id": account.account_id})
+        assert read == [("projections", account.account_id), ("recommendations", account.account_id),
+                        ("portfolio", account.account_id), ("portfolio", account.account_id)]
+
+        # Staff who read the book read any account; one that is not there is answered as before.
+        for name in ("admin", "accountant"):
+            for path in by_account:
+                status, body = _get_json(f"{path}?account_id={theirs.account_id}", sessions[name])
+                assert status == 200, (path, name, body)
+            status, body = _get_json("/api/savings/transactions?account_id=SAV-NOT-THERE", sessions[name])
+            assert (status, body) == (404, {"error": "Account not found"})
+            status, body = _get_json(f"/api/savings/portfolio?account_id={theirs.account_id}", sessions[name])
+            assert (status, body) == (200, {"account_id": theirs.account_id})
+        # A request that names no account, and a test-mode probe with no session, are answered as before.
+        status, body = _get_json("/api/savings/transactions", sessions["owner"])
+        assert (status, body) == (400, {"error": "account_id required"})
+        status, body = _get_json(f"/api/savings/transactions?account_id={account.account_id}")
+        assert status == 200 and body["account_id"] == account.account_id, body
+
+        # Signed out, or with a token that is no session, outside test mode.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        read.clear()
+        for path in by_account + ("/api/savings/portfolio",):
+            for account_id in (account.account_id, "SAV-NOT-THERE"):
+                for headers in (None, {"Authorization": "Bearer phins_gate_no_such_session"}):
+                    status, body = _get_json(f"{path}?account_id={account_id}", headers)
+                    assert (status, body) == (401, {"error": "Unauthorized"}), (path, account_id)
+        assert read == []
+    finally:
+        _close_gate_books(portal, sessions, (account, theirs), (owner, other), bots_before)

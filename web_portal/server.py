@@ -26792,6 +26792,70 @@ class PortalHandler(BaseHTTPRequestHandler):
         except Exception:
             return None
 
+    def _trading_account_holder(self, account_id: Any) -> Any:
+        """The customer a trading ``account_id`` belongs to.
+
+        A bot or an order sits on a savings account, or on the customer's own
+        id when they trade without one. The holder is read from the account,
+        never from a ``customer_id`` the caller sent beside it.
+        """
+        if not account_id:
+            return None
+        return self._savings_account_owner(account_id) or account_id
+
+    def _trading_bot_holder(self, bot_id: Any) -> Any:
+        """The customer who holds the account a bot trades on (``None``: no such bot)."""
+        if not algo_trading_enabled or algo_trading_service is None:
+            return None
+        try:
+            bot = algo_trading_service.bots.get(bot_id)
+        except TypeError:
+            return None
+        return self._trading_account_holder(getattr(bot, 'account_id', None))
+
+    def _own_trading_account_ids(self, customer_id: Any) -> set[str]:
+        """The account ids a customer trades on: their own id and their savings accounts."""
+        own = {str(customer_id)}
+        if portfolio_enabled and portfolio_service is not None:
+            own.update(str(held.account_id) for held in portfolio_service.get_customer_accounts(customer_id))
+        return own
+
+    def _authorize_trading_read(self, session: dict[str, str] | None, holder: Any,
+                                resource: str, named: bool = True) -> tuple[bool, Optional[set[str]]]:
+        """Gate a read of a customer's trading or savings records.
+
+        They are read by the customer who holds them and by the staff roles
+        that read a customer's book. ``holder`` is the customer the named
+        account, bot, or customer id resolves to; ``named`` is False when the
+        request named none.
+
+        Returns ``(allowed, own_accounts)``. ``own_accounts`` is ``None`` for a
+        reader of the whole book (those staff roles, and the tokenless
+        test-mode probe). Otherwise it is the reader's own account ids, which
+        a list that names no account must be narrowed to. On a denial the
+        401/403 has been written.
+        """
+        if not session:
+            if PHINS_TEST_MODE:
+                return True, None
+            self._set_json_headers(401)
+            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+            return False, None
+        authorized, reader_id, error = authorize_customer_data(
+            session, holder if named else None, resource
+        )
+        reads_book = get_effective_role(session) in CUSTOMER_BOOK_READ_ROLES
+        if authorized and named and not holder and not reads_book:
+            # A bot that is not there answers the same as someone else's bot.
+            authorized, error = False, f'Access denied - you can only access your own {resource}'
+        if not authorized:
+            self._set_json_headers(403)
+            self.wfile.write(json.dumps({'error': error}).encode('utf-8'))
+            return False, None
+        if reads_book:
+            return True, None
+        return True, self._own_trading_account_ids(reader_id)
+
     def _discard_unread_body(self) -> None:
         """Drain a request body so a denial does not desync a keep-alive socket."""
         try:
@@ -39242,13 +39306,25 @@ For claims or questions, please contact:
             requested_customer_id = qs.get('customer_id', [''])[0]
             account_id = qs.get('account_id', [''])[0]
             
-            # Customers can only access their own portfolio
+            # Customers can only access their own portfolio. A named account
+            # is read by the customer who holds it: an account id is not a
+            # key to someone else's portfolio. Staff may read it while running
+            # the pipeline; other roles may not.
             if role == 'customer':
                 customer_id = session_customer_id
-                if requested_customer_id and requested_customer_id != session_customer_id:
+                if (requested_customer_id and requested_customer_id != session_customer_id) or (
+                    account_id and (
+                        not session_customer_id
+                        or self._savings_account_owner(account_id) != session_customer_id
+                    )
+                ):
                     self._set_json_headers(403)
                     self.wfile.write(json.dumps({'error': 'Access denied - can only view your own portfolio'}).encode('utf-8'))
                     return
+            elif not is_operational_staff_role(role):
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
+                return
             else:
                 customer_id = requested_customer_id
             
@@ -39359,6 +39435,14 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'account_id required'}).encode('utf-8'))
                 return
+
+            # SECURITY: read by the holder of the account, and by the staff
+            # roles that read a customer's book.
+            allowed, _ = self._authorize_trading_read(
+                session, self._trading_account_holder(account_id), 'savings account'
+            )
+            if not allowed:
+                return
             
             result = portfolio_service.generate_projections(account_id, min(years, 50))
             self._set_json_headers()
@@ -39376,6 +39460,14 @@ For claims or questions, please contact:
             if not account_id:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'account_id required'}).encode('utf-8'))
+                return
+
+            # SECURITY: read by the holder of the account, and by the staff
+            # roles that read a customer's book.
+            allowed, _ = self._authorize_trading_read(
+                session, self._trading_account_holder(account_id), 'savings account'
+            )
+            if not allowed:
                 return
             
             recommendations = portfolio_service.generate_ai_recommendations(account_id)
@@ -39470,6 +39562,15 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'account_id required'}).encode('utf-8'))
                 return
+
+            # SECURITY: read by the holder of the account, and by the staff
+            # roles that read a customer's book. Checked before the lookup,
+            # so an id that is not there answers the same as someone else's.
+            allowed, _ = self._authorize_trading_read(
+                session, self._trading_account_holder(account_id), 'savings account'
+            )
+            if not allowed:
+                return
             
             account = portfolio_service.get_account(account_id)
             if not account:
@@ -39502,14 +39603,28 @@ For claims or questions, please contact:
                 return
             
             account_id = qs.get('account_id', [''])[0]
+
+            # SECURITY: bots are read by the holder of the account they trade
+            # on, and by the staff roles that read a customer's book. With no
+            # account named, a customer gets the bots on their own accounts.
+            allowed, own_accounts = self._authorize_trading_read(
+                session, self._trading_account_holder(account_id), 'trading bots',
+                named=bool(account_id),
+            )
+            if not allowed:
+                return
             
             bots = []
             for bot in algo_trading_service.bots.values():
-                if not account_id or bot.account_id == account_id:
-                    from dataclasses import asdict
-                    bot_data = asdict(bot)
-                    bot_data['win_rate'] = bot.win_rate
-                    bots.append(bot_data)
+                if account_id:
+                    if bot.account_id != account_id:
+                        continue
+                elif own_accounts is not None and str(bot.account_id) not in own_accounts:
+                    continue
+                from dataclasses import asdict
+                bot_data = asdict(bot)
+                bot_data['win_rate'] = bot.win_rate
+                bots.append(bot_data)
             
             self._set_json_headers()
             self.wfile.write(json.dumps({'bots': bots}).encode('utf-8'))
@@ -39526,6 +39641,14 @@ For claims or questions, please contact:
             if not bot_id:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'bot_id required'}).encode('utf-8'))
+                return
+
+            # SECURITY: read by the holder of the account the bot trades on,
+            # and by the staff roles that read a customer's book.
+            allowed, _ = self._authorize_trading_read(
+                session, self._trading_bot_holder(bot_id), 'trading bots'
+            )
+            if not allowed:
                 return
             
             performance = algo_trading_service.get_bot_performance(bot_id)
@@ -39561,29 +39684,18 @@ For claims or questions, please contact:
             limit = int(qs.get('limit', ['50'])[0])
 
             # SECURITY: orders are read by the holder of the account they are
-            # on, and by the staff roles that read a customer's book.
-            if not session and not PHINS_TEST_MODE:
-                self._set_json_headers(401)
-                self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+            # on, and by the staff roles that read a customer's book. With no
+            # account named: the reader's own accounts, not the whole list.
+            allowed, own_accounts = self._authorize_trading_read(
+                session, self._trading_account_holder(account_id), 'algo orders',
+                named=bool(account_id),
+            )
+            if not allowed:
                 return
-            own_accounts = None
-            if session:
-                holder = (self._savings_account_owner(account_id) or account_id) if account_id else None
-                authorized, reader_id, error = authorize_customer_data(session, holder, 'algo orders')
-                if not authorized:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': error}).encode('utf-8'))
-                    return
-                if not account_id and get_effective_role(session) not in CUSTOMER_BOOK_READ_ROLES:
-                    # No account named: the reader's own accounts, not the whole list.
-                    own_accounts = {str(reader_id)}
-                    if portfolio_enabled and portfolio_service is not None:
-                        own_accounts.update(
-                            str(held.account_id) for held in portfolio_service.get_customer_accounts(reader_id)
-                        )
 
             orders = algo_trading_service.get_order_history(
-                account_id if account_id else None, limit, account_ids=own_accounts,
+                account_id if account_id else None, limit,
+                account_ids=None if account_id else own_accounts,
             )
             self._set_json_headers()
             self.wfile.write(json.dumps({'orders': orders}).encode('utf-8'))
@@ -39784,7 +39896,19 @@ For claims or questions, please contact:
                 return
             
             account_id = qs.get('account_id', [''])[0]
-            stats = algo_trading_service.get_all_bot_stats(account_id if account_id else None)
+
+            # SECURITY: the same readers as the bot list. With no account
+            # named, a customer gets the figures of their own bots.
+            allowed, own_accounts = self._authorize_trading_read(
+                session, self._trading_account_holder(account_id), 'trading bots',
+                named=bool(account_id),
+            )
+            if not allowed:
+                return
+            stats = algo_trading_service.get_all_bot_stats(
+                account_id if account_id else None,
+                account_ids=None if account_id else own_accounts,
+            )
             
             self._set_json_headers()
             self.wfile.write(json.dumps(stats).encode('utf-8'))
@@ -39979,16 +40103,28 @@ For claims or questions, please contact:
                     self._set_json_headers(403)
                     self.wfile.write(json.dumps({'error': error}).encode('utf-8'))
                     return
+                # The bots shown are the ones on that customer's accounts.
+                shown_accounts = self._own_trading_account_ids(customer_id) if customer_id else None
             else:
-                customer_id = None  # No customer filter - global data
+                customer_id = None
+                # SECURITY: with no customer named, the whole list is for the
+                # staff roles that read a customer's book. A customer gets the
+                # bots on their own accounts.
+                allowed, shown_accounts = self._authorize_trading_read(
+                    session, None, 'algo trading dashboard', named=False
+                )
+                if not allowed:
+                    return
             
             # Get comprehensive dashboard data
-            bot_stats = algo_trading_service.get_all_bot_stats(customer_id if customer_id else None)
+            bot_stats = algo_trading_service.get_all_bot_stats(account_ids=shown_accounts)
             market_overview = algo_trading_service.get_market_overview()
             
             # Get top performing bots
             all_bots = []
-            for bot_id in algo_trading_service.bots:
+            for bot_id, shown_bot in list(algo_trading_service.bots.items()):
+                if shown_accounts is not None and str(shown_bot.account_id) not in shown_accounts:
+                    continue
                 perf = algo_trading_service.get_bot_performance(bot_id)
                 if not perf.get('error'):
                     all_bots.append(perf)
@@ -66004,6 +66140,12 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'account_id is required'}).encode('utf-8'))
                     return
+
+                # SECURITY: a bot trades the account it is on, so only the
+                # holder of that account puts one there.
+                holder = self._trading_account_holder(account_id)
+                if not self._enforce_customer_write(holder, 'trading bot', allow_staff=False):
+                    return
                 
                 # Map strategy string to enum
                 strategy_enum = TradingStrategy(strategy)
@@ -66021,8 +66163,9 @@ For claims or questions, please contact:
                     dca_amount=float(data.get('dca_amount', 100))
                 )
                 
-                # Store customer_id in bot for tracking
-                bot.customer_id = customer_id
+                # Tracked under the holder of the account, not under an id the
+                # caller sent beside it.
+                bot.customer_id = holder if self._get_session() else customer_id
                 
                 # Auto-start if requested
                 if data.get('auto_start', False):
@@ -66051,6 +66194,12 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 bot_id = data.get('bot_id')
+                # SECURITY: only the holder of the account the bot trades on
+                # starts it. The holder is read from the account.
+                if not self._enforce_customer_write(
+                    self._trading_bot_holder(bot_id), 'trading bot', allow_staff=False,
+                ):
+                    return
                 result = algo_trading_service.start_bot(bot_id)
                 self._set_json_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
@@ -66069,6 +66218,12 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 bot_id = data.get('bot_id')
+                # SECURITY: only the holder of the account the bot trades on
+                # stops it. The holder is read from the account.
+                if not self._enforce_customer_write(
+                    self._trading_bot_holder(bot_id), 'trading bot', allow_staff=False,
+                ):
+                    return
                 result = algo_trading_service.stop_bot(bot_id)
                 self._set_json_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
@@ -66087,6 +66242,12 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 bot_id = data.get('bot_id')
+                # SECURITY: only the holder of the account the bot trades on
+                # removes it. The holder is read from the account.
+                if not self._enforce_customer_write(
+                    self._trading_bot_holder(bot_id), 'trading bot', allow_staff=False,
+                ):
+                    return
                 if bot_id in algo_trading_service.bots:
                     del algo_trading_service.bots[bot_id]
                     self._set_json_headers()
@@ -66112,9 +66273,8 @@ For claims or questions, please contact:
                 # SECURITY: a cycle places orders on the bot's account, so
                 # only the holder of that account runs it. The holder is read
                 # from the account, not from what the bot was created with.
-                bot_account = getattr(algo_trading_service.bots.get(bot_id), 'account_id', None)
                 if not self._enforce_customer_write(
-                    self._savings_account_owner(bot_account) or bot_account, 'trading bot', allow_staff=False,
+                    self._trading_bot_holder(bot_id), 'trading bot', allow_staff=False,
                 ):
                     return
                 results = algo_trading_service.run_bot_cycle(bot_id)
@@ -66352,6 +66512,13 @@ For claims or questions, please contact:
                 data = json.loads(body)
                 account_id = data.get('account_id')
                 tolerance_pct = float(data.get('tolerance_pct', 5.0))
+
+                # SECURITY: the answer is worked from the account's holdings
+                # and cash, so only the holder of the account asks for it.
+                if not self._enforce_customer_write(
+                    self._trading_account_holder(account_id), 'savings account', allow_staff=False,
+                ):
+                    return
                 
                 actions = algo_trading_service.auto_rebalance(account_id, tolerance_pct)
                 
@@ -66385,6 +66552,13 @@ For claims or questions, please contact:
                 if not account_id or not template_id:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'account_id and template_id are required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: a bot trades the account it is on, so only the
+                # holder of that account puts one there.
+                if not self._enforce_customer_write(
+                    self._trading_account_holder(account_id), 'trading bot', allow_staff=False,
+                ):
                     return
                 
                 result = algo_trading_service.create_smart_bot(
@@ -66453,6 +66627,13 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'bot_id is required'}).encode('utf-8'))
                     return
+
+                # SECURITY: the replay is written on the bot, so only the
+                # holder of the account the bot trades on asks for it.
+                if not self._enforce_customer_write(
+                    self._trading_bot_holder(bot_id), 'trading bot', allow_staff=False,
+                ):
+                    return
                 
                 result = algo_trading_service.simulate_bot_trades(bot_id, days)
                 
@@ -66477,6 +66658,11 @@ For claims or questions, please contact:
                 if not customer_id:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id is required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: the bots are created on this customer's account,
+                # so only that customer asks for them.
+                if not self._enforce_customer_write(customer_id, 'trading bot', allow_staff=False):
                     return
                 
                 # Create demo bots with different strategies
@@ -66523,6 +66709,13 @@ For claims or questions, please contact:
                 if not bot_id:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'bot_id is required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: only the holder of the account the bot trades on
+                # changes its limits and symbols.
+                if not self._enforce_customer_write(
+                    self._trading_bot_holder(bot_id), 'trading bot', allow_staff=False,
+                ):
                     return
                 
                 bot = algo_trading_service.bots.get(bot_id)
@@ -66575,11 +66768,23 @@ For claims or questions, please contact:
             try:
                 data = json.loads(body)
                 customer_id = data.get('customer_id')
-                account_id = data.get('account_id', customer_id)
+                account_id = data.get('account_id') or customer_id
                 
                 if not customer_id:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id is required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: the cycle trades this customer's bots and credits
+                # the result to their investment account, so only that
+                # customer runs it, and only on an account they hold.
+                if not self._enforce_customer_write(customer_id, 'algo trading', allow_staff=False):
+                    return
+                if str(self._trading_account_holder(account_id)) != str(customer_id):
+                    self._set_json_headers(403)
+                    self.wfile.write(json.dumps(
+                        {'error': 'Access denied - you can only modify your own algo trading'}
+                    ).encode('utf-8'))
                     return
                 
                 # Get profit engine
@@ -66648,6 +66853,14 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id is required'}).encode('utf-8'))
                     return
+
+                # SECURITY: a customer's trading result is read by that
+                # customer, and by the staff roles that read a customer's book.
+                allowed, _ = self._authorize_trading_read(
+                    self._get_session(), customer_id, 'algo trading profits'
+                )
+                if not allowed:
+                    return
                 
                 from services.algo_trading_service import get_profit_engine
                 profit_engine = get_profit_engine()
@@ -66680,6 +66893,14 @@ For claims or questions, please contact:
                 if not customer_id:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id is required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: a customer's trading result is read by that
+                # customer, and by the staff roles that read a customer's book.
+                allowed, _ = self._authorize_trading_read(
+                    self._get_session(), customer_id, 'algo trading profits'
+                )
+                if not allowed:
                     return
                 
                 from services.algo_trading_service import get_profit_engine
@@ -66715,6 +66936,11 @@ For claims or questions, please contact:
                 if not customer_id:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id is required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: the bot is created on this customer's account, so
+                # only that customer asks for it.
+                if not self._enforce_customer_write(customer_id, 'trading bot', allow_staff=False):
                     return
                 
                 from services.algo_trading_service import get_profit_engine, TradingStrategy

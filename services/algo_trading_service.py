@@ -1929,11 +1929,18 @@ class AlgoTradingService:
         
         return {"error": "Advanced market data service not available"}
     
-    def get_all_bot_stats(self, account_id: str = None) -> Dict:
-        """Get aggregated statistics for all bots"""
+    def get_all_bot_stats(self, account_id: str = None,
+                          account_ids: Optional[Any] = None) -> Dict:
+        """Get aggregated statistics for all bots.
+
+        ``account_id`` keeps one account's bots. ``account_ids`` keeps the
+        bots of those accounts and no others; an empty set keeps none.
+        """
         bots = list(self.bots.values())
         if account_id:
             bots = [b for b in bots if b.account_id == account_id]
+        if account_ids is not None:
+            bots = [b for b in bots if str(b.account_id) in account_ids]
         
         if not bots:
             return {
