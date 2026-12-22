@@ -9110,6 +9110,63 @@ def test_a_bill_is_not_marked_until_the_credit_book_is_where_a_restart_reads_it(
         _drop_credit_books(portal, (owner, other), bills)
 
 
+def test_a_credit_route_refuses_an_amount_or_a_wallet_that_moves_nothing(monkeypatch):
+    """A negative withdrawal answered 200 and was entered on the ledger; another wallet type took the credit."""
+    import copy
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-SPEND-1", "CUST-CREDIT-SPEND-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    monkeypatch.setitem(portal.HEALTH_WALLETS, owner, {"balance": 100.0, "transactions": []})
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    callers = _payment_gate_sessions(portal, owner, other)
+    ledger = []
+    monkeypatch.setattr(portal, "record_transaction", lambda **row: ledger.append(row))
+    try:
+        service.create_credit(owner, 40.0, CreditType.REFUND, reason="Refund")
+
+        def books():
+            return copy.deepcopy((
+                [credit.to_dict() for credit in service._credits.values() if credit.customer_id == owner],
+                [row for row in service._credit_transactions if row["customer_id"] == owner],
+                portal.HEALTH_WALLETS[owner], portal.BILLING[bills["first"]]))
+
+        before = books()
+        for route, extra in (
+            ("/api/billing/credits/withdraw", {}),
+            ("/api/billing/credits/transfer-to-wallet", {}),
+            ("/api/billing/credits/apply-to-bill", {"bill_id": bills["first"]}),
+        ):
+            for amount in (-5, -0.01, 0.004):
+                status, body = _post_json(route, {"customer_id": owner, "amount": amount, **extra},
+                                          headers=callers["owner"])
+                assert status == 400 and body["error"] == "Amount must be a positive number", (route, amount, body)
+        for wallet_type in ("investment_wallet", "savings", None):
+            status, body = _post_json("/api/billing/credits/transfer-to-wallet",
+                                      {"customer_id": owner, "amount": 10, "wallet_type": wallet_type},
+                                      headers=callers["owner"])
+            assert status == 400, (wallet_type, body)
+            assert body["error"] == "Credit can be transferred to the health wallet only"
+        assert books() == before and ledger == []
+
+        # The health wallet, named or not, takes it.
+        for payload in ({"wallet_type": "health_wallet"}, {}):
+            status, body = _post_json("/api/billing/credits/transfer-to-wallet",
+                                      {"customer_id": owner, "amount": 10, **payload}, headers=callers["owner"])
+            assert status == 200 and body["success"] is True, body
+        assert portal.HEALTH_WALLETS[owner]["balance"] == 120.0
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 20.0
+        assert [row["tx_type"] for row in ledger] == ["credit_transfer", "credit_transfer"]
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+
+
 def test_a_bill_is_created_only_by_staff(monkeypatch):
     import web_portal.server as portal
 

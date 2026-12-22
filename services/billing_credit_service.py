@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import math
 import threading
 
 from services.investment_portfolio_service import (
@@ -282,6 +283,23 @@ def restore_credit_transaction(record: Dict[str, Any]) -> Dict[str, Any]:
     _stored_text(record, 'action', required=True)
     _stored_moment(record.get('timestamp'), 'timestamp')
     return book_record(record)
+
+
+def spend_amount(amount: Any) -> Optional[Decimal]:
+    """``amount`` to the cent, or ``None`` when it is not a positive, finite amount."""
+    if isinstance(amount, bool):
+        return None
+    try:
+        value = Decimal(str(amount))
+        if not value.is_finite():
+            return None
+        value = value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    except (ArithmeticError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+NOT_AN_AMOUNT = 'Amount must be a positive number'
 
 
 def _transaction_moment(transaction: Dict[str, Any]) -> datetime:
@@ -565,8 +583,10 @@ class BillingCreditService:
         Returns:
             Withdrawal result
         """
-        amount_decimal = Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        
+        amount_decimal = spend_amount(amount)
+        if amount_decimal is None:
+            return {'success': False, 'error': NOT_AN_AMOUNT}
+
         with self._lock:
             balance_info = self.get_customer_credit_balance(customer_id)
             available = Decimal(str(balance_info['total_with_interest']))
@@ -663,10 +683,32 @@ class BillingCreditService:
         
         Returns:
             Transfer result
+
+        The health wallet is the only wallet a credit is moved to. The wallet
+        is credited before the credit is taken, and when the wallet cannot be
+        credited nothing is taken. Lock order: the wallet row, then ``_lock``.
         """
-        amount_decimal = Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        
-        with self._lock:
+        from services.savings_pipeline_service import account_book_lock, credit_account_balance
+
+        amount_decimal = spend_amount(amount)
+        if amount_decimal is None:
+            return {'success': False, 'error': NOT_AN_AMOUNT}
+        if wallet_type != "health_wallet":
+            return {'success': False, 'error': 'Credit can be transferred to the health wallet only'}
+
+        wallet = self._health_wallets.get(customer_id)
+        opened = wallet is None
+        if opened:
+            wallet = {
+                'customer_id': customer_id,
+                'balance': 0,
+                'monthly_deposit': 0,
+                'transactions': []
+            }
+        elif not isinstance(wallet, dict):
+            return {'success': False, 'error': 'The health wallet cannot be read'}
+
+        with account_book_lock(wallet), self._lock:
             balance_info = self.get_customer_credit_balance(customer_id)
             available = Decimal(str(balance_info['total_with_interest']))
             
@@ -677,37 +719,40 @@ class BillingCreditService:
                     'available_balance': float(available),
                     'requested_amount': float(amount_decimal)
                 }
-            
-            # Transfer to wallet
-            if wallet_type == "health_wallet":
-                if customer_id not in self._health_wallets:
-                    self._health_wallets[customer_id] = {
-                        'customer_id': customer_id,
-                        'balance': 0,
-                        'monthly_deposit': 0,
-                        'transactions': []
-                    }
-                
-                from services.savings_pipeline_service import credit_account_balance
-                new_balance = credit_account_balance(
-                    self._health_wallets[customer_id], float(amount_decimal),
-                )
-                prev_balance = round(
-                    float(new_balance or 0) - float(amount_decimal), 2,
-                )
-                
-                # Record wallet transaction
-                wallet_tx = {
-                    'id': f"WAL-CREDIT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}",
-                    'type': 'credit_transfer',
-                    'amount': float(amount_decimal),
-                    'description': 'Transfer from billing credit',
-                    'previous_balance': prev_balance,
-                    'balance_after': self._health_wallets[customer_id]['balance'],
-                    'timestamp': datetime.now(timezone.utc).isoformat()
-                }
-                self._health_wallets[customer_id].setdefault('transactions', []).append(wallet_tx)
-            
+
+            # The wallet on the book is the one that was locked.
+            if opened:
+                if self._health_wallets.setdefault(customer_id, wallet) is not wallet:
+                    return {'success': False, 'error': 'The health wallet changed; send the transfer again'}
+            elif self._health_wallets.get(customer_id) is not wallet:
+                return {'success': False, 'error': 'The health wallet changed; send the transfer again'}
+
+            try:
+                held = float(wallet.get('balance', 0) or 0)
+            except (TypeError, ValueError):
+                held = float('nan')
+            new_balance = (
+                credit_account_balance(wallet, float(amount_decimal)) if math.isfinite(held) else None
+            )
+            if new_balance is None:
+                return {'success': False, 'error': 'The health wallet could not be credited'}
+            wallet_balance = new_balance
+
+            # Record wallet transaction
+            wallet_tx = {
+                'id': f"WAL-CREDIT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}",
+                'type': 'credit_transfer',
+                'amount': float(amount_decimal),
+                'description': 'Transfer from billing credit',
+                'previous_balance': round(float(new_balance) - float(amount_decimal), 2),
+                'balance_after': new_balance,
+                'timestamp': datetime.now(timezone.utc).isoformat()
+            }
+            transactions = wallet.get('transactions')
+            if not isinstance(transactions, list):
+                transactions = wallet['transactions'] = []
+            transactions.append(wallet_tx)
+
             # Deduct from credits (FIFO)
             remaining = amount_decimal
             credits_used = []
@@ -759,16 +804,14 @@ class BillingCreditService:
         logger.info(f"Transfer {transfer_id} to {wallet_type} for {customer_id}: ${amount_decimal}")
 
         self._store_book()
-        
-        new_wallet_balance = self._health_wallets.get(customer_id, {}).get('balance', 0)
-        
+
         return {
             'success': True,
             'transfer_id': transfer_id,
             'amount': float(amount_decimal),
             'wallet_type': wallet_type,
             'new_credit_balance': float(available - amount_decimal),
-            'new_wallet_balance': new_wallet_balance,
+            'new_wallet_balance': wallet_balance,
             'message': f'${amount_decimal:.2f} transferred to your {wallet_type.replace("_", " ")}.'
         }
     
@@ -788,19 +831,28 @@ class BillingCreditService:
         
         Returns:
             Application result
+
+        The bill is read and written under the lock a payment takes, so a
+        payment stored meanwhile is not written over and a bill deleted
+        meanwhile is not put back. Lock order: the bill lock, then ``_lock``.
         """
-        bill = self._billing.get(bill_id)
-        if not bill:
-            return {'success': False, 'error': 'Bill not found'}
-        
-        if bill.get('customer_id') != customer_id:
-            return {'success': False, 'error': 'Bill does not belong to this customer'}
-        
-        bill_status = bill.get('status', '').lower()
-        if bill_status not in ['outstanding', 'partial', 'overdue']:
-            return {'success': False, 'error': f'Bill is not payable (status: {bill_status})'}
-        
-        with self._lock:
+        from services.savings_pipeline_service import named_row_lock
+
+        if amount is not None and spend_amount(amount) is None:
+            return {'success': False, 'error': NOT_AN_AMOUNT}
+
+        with named_row_lock(f"bill:{bill_id}"), self._lock:
+            bill = self._billing.get(bill_id)
+            if not isinstance(bill, dict) or not bill:
+                return {'success': False, 'error': 'Bill not found'}
+
+            if bill.get('customer_id') != customer_id:
+                return {'success': False, 'error': 'Bill does not belong to this customer'}
+
+            bill_status = str(bill.get('status') or '').lower()
+            if bill_status not in ['outstanding', 'partial', 'overdue']:
+                return {'success': False, 'error': f'Bill is not payable (status: {bill_status})'}
+
             balance_info = self.get_customer_credit_balance(customer_id)
             available = Decimal(str(balance_info['total_with_interest']))
             
@@ -810,7 +862,7 @@ class BillingCreditService:
             remaining_due = amount_due - amount_paid
             
             if amount is not None:
-                apply_amount = Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                apply_amount = spend_amount(amount)
             else:
                 apply_amount = min(available, remaining_due)
             
@@ -838,6 +890,7 @@ class BillingCreditService:
             
             bill['last_payment_method'] = 'credit_applied'
             self._billing[bill_id] = bill
+            bill_status = bill['status']
             
             # Deduct from credits (FIFO)
             remaining = apply_amount
@@ -893,7 +946,7 @@ class BillingCreditService:
             'apply_id': apply_id,
             'amount_applied': float(apply_amount),
             'bill_id': bill_id,
-            'bill_status': bill['status'],
+            'bill_status': bill_status,
             'bill_remaining': float(remaining_due - apply_amount),
             'new_credit_balance': float(available - apply_amount),
             'message': f'${apply_amount:.2f} applied to bill {bill_id}.'
@@ -1757,6 +1810,7 @@ __all__ = [
     'billing_credit_record',
     'restore_billing_credit',
     'restore_credit_transaction',
+    'spend_amount',
     
     # Factory
     'get_billing_credit_service',

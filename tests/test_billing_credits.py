@@ -270,6 +270,112 @@ class TestBillingCreditService:
     
     # ========== BILLING VALIDATION TESTS ==========
     
+    @staticmethod
+    def _book(service, billing_data, health_wallets):
+        import copy
+
+        return copy.deepcopy((
+            {key: credit.to_dict() for key, credit in service._credits.items()},
+            service._credit_transactions, dict(billing_data), dict(health_wallets)))
+
+    def test_an_amount_that_is_not_a_positive_number_spends_nothing(self, credit_service, billing_data,
+                                                                     health_wallets):
+        """A negative withdrawal used to answer success and enter a transaction for it."""
+        from services.billing_credit_service import CreditType
+
+        credit_service.create_credit('CUST-001', 100.00, CreditType.OVERPAYMENT, 'Credit')
+        stores = []
+        credit_service.store_book = lambda: stores.append(1) or True
+        before = self._book(credit_service, billing_data, health_wallets)
+
+        for amount in (-5, -0.01, 0, 0.004, float('nan'), float('inf'), float('-inf'), 'ten', '', None, True,
+                       [5], 1e400, '1e999999'):
+            for result in (
+                credit_service.withdraw_credit('CUST-001', amount),
+                credit_service.transfer_to_wallet('CUST-001', amount),
+            ):
+                assert result == {'success': False, 'error': 'Amount must be a positive number'}, amount
+            if amount is not None:
+                result = credit_service.apply_to_bill('CUST-001', 'BILL-001', amount)
+                assert result == {'success': False, 'error': 'Amount must be a positive number'}, amount
+        assert self._book(credit_service, billing_data, health_wallets) == before and stores == []
+
+        # With no amount named, the bill takes what it is owed.
+        assert credit_service.apply_to_bill('CUST-001', 'BILL-001', None)['amount_applied'] == 100.00
+
+    def test_a_credit_is_not_taken_when_no_wallet_is_credited(self, credit_service, billing_data, health_wallets):
+        """A wallet type with no wallet behind it used to take the credit and credit nothing."""
+        from services.billing_credit_service import CreditType
+
+        for customer in ('CUST-001', 'CUST-002', 'CUST-003', 'CUST-004'):
+            credit_service.create_credit(customer, 100.00, CreditType.OVERPAYMENT, 'Credit')
+        health_wallets['CUST-002'] = 'not a wallet'
+        health_wallets['CUST-003'] = {'customer_id': 'CUST-003', 'balance': float('nan'), 'transactions': []}
+        health_wallets['CUST-004'] = {'customer_id': 'CUST-004', 'balance': 'forty', 'transactions': []}
+        stores = []
+        credit_service.store_book = lambda: stores.append(1) or True
+        before = self._book(credit_service, billing_data, health_wallets)
+
+        for wallet_type in ('investment_wallet', 'savings', '', None):
+            assert credit_service.transfer_to_wallet('CUST-001', 30.00, wallet_type) == {
+                'success': False, 'error': 'Credit can be transferred to the health wallet only'}
+        assert credit_service.transfer_to_wallet('CUST-002', 30.00) == {
+            'success': False, 'error': 'The health wallet cannot be read'}
+        for customer in ('CUST-003', 'CUST-004'):
+            assert credit_service.transfer_to_wallet(customer, 30.00) == {
+                'success': False, 'error': 'The health wallet could not be credited'}
+        # More than the credit held opens no wallet.
+        assert credit_service.transfer_to_wallet('CUST-005', 30.00)['error'] == 'Insufficient credit balance'
+
+        after = self._book(credit_service, billing_data, health_wallets)
+        assert repr(after) == repr(before) and stores == []
+        assert [credit_service.get_customer_credit_balance(customer)['total_credit_balance']
+                for customer in ('CUST-001', 'CUST-002', 'CUST-003', 'CUST-004')] == [100.0] * 4
+
+        # The health wallet takes it: the wallet and the credit move by the same amount.
+        moved = credit_service.transfer_to_wallet('CUST-001', 30.00)
+        assert (moved['success'], moved['new_wallet_balance'], moved['new_credit_balance']) == (True, 1030.0, 70.0)
+        assert health_wallets['CUST-001']['transactions'][-1]['previous_balance'] == 1000.0
+        assert health_wallets['CUST-001']['transactions'][-1]['balance_after'] == 1030.0
+        assert stores == [1]
+
+    def test_credit_is_applied_to_the_bill_as_it_is_stored_under_the_bill_lock(self, credit_service, billing_data):
+        """The bill was read with no lock, so a payment stored meanwhile was written over."""
+        import threading
+        from services.billing_credit_service import CreditType
+        from services.savings_pipeline_service import named_row_lock
+
+        credit_service.create_credit('CUST-001', 200.00, CreditType.OVERPAYMENT, 'Credit')
+        results = []
+
+        def apply(bill_id):
+            results.append(credit_service.apply_to_bill('CUST-001', bill_id))
+
+        # A payment holds the bill; the credit waits for it.
+        with named_row_lock('bill:BILL-001'):
+            waiting = threading.Thread(target=apply, args=('BILL-001',))
+            waiting.start()
+            waiting.join(0.5)
+            assert waiting.is_alive() and results == []
+            billing_data['BILL-001'].update(amount_paid=100.00, status='partial')
+        waiting.join(20)
+        assert (results[0]['success'], results[0]['amount_applied'], results[0]['bill_status']) == (True, 50.0, 'paid')
+        assert billing_data['BILL-001']['amount_paid'] == 150.00
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 150.0
+
+        # A bill deleted while the credit waited is not put back, and no credit is spent on it.
+        billing_data['BILL-004'] = dict(billing_data['BILL-003'], bill_id='BILL-004', customer_id='CUST-001')
+        with named_row_lock('bill:BILL-004'):
+            waiting = threading.Thread(target=apply, args=('BILL-004',))
+            waiting.start()
+            waiting.join(0.5)
+            assert waiting.is_alive()
+            del billing_data['BILL-004']
+        waiting.join(20)
+        assert results[1] == {'success': False, 'error': 'Bill not found'}
+        assert 'BILL-004' not in billing_data
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 150.0
+
     def test_validate_detects_overpayment(self, credit_service):
         """Test billing validation detects overpayment"""
         result = credit_service.validate_customer_billing(
@@ -630,7 +736,7 @@ class TestBillingCreditService:
         """The save reads the book under its lock, so the book is stored after the lock is released."""
         import threading
         from services.billing_credit_service import CreditType
-        from services.savings_pipeline_service import named_row_lock
+        from services.savings_pipeline_service import account_book_lock, named_row_lock
 
         credit_service._notify_credit_available = lambda *args, **kwargs: None
         seen = []
@@ -640,7 +746,8 @@ class TestBillingCreditService:
 
             def take():
                 for lock in (credit_service._lock, named_row_lock('bill:BILL-001'),
-                             named_row_lock('bill:BILL-002')):
+                             named_row_lock('bill:BILL-002'),
+                             account_book_lock(credit_service._health_wallets['CUST-001'])):
                     held = lock.acquire(timeout=5)
                     free.append(held)
                     if held:
@@ -661,7 +768,7 @@ class TestBillingCreditService:
         # A spend that is refused changes nothing, so nothing is stored.
         assert credit_service.withdraw_credit('CUST-001', 10_000.00)['success'] is False
 
-        assert [free for free, _actions in seen] == [[True, True, True]] * 5
+        assert [free for free, _actions in seen] == [[True, True, True, True]] * 5
         assert [actions[-1] for _free, actions in seen] == [
             'create', 'withdraw', 'transfer_to_wallet', 'apply_to_bill', 'create']
 
