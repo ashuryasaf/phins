@@ -8612,7 +8612,7 @@ def test_a_billing_check_is_run_only_by_its_customer_or_by_staff(monkeypatch):
     bills = _overpaid_books(monkeypatch, portal, owner, other)
     callers = _payment_gate_sessions(portal, owner, other)
     saves = []
-    monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: saves.append(1))
+    monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: saves.append(kwargs) or True)
 
     def books():
         return copy.deepcopy((_credit_rows(portal, owner), _credit_rows(portal, other),
@@ -8645,7 +8645,9 @@ def test_a_billing_check_is_run_only_by_its_customer_or_by_staff(monkeypatch):
         assert [(row["bill_id"], row["amount"], row["issued"]) for row in body["credits_detected"]] == [
             (bills["first"], 15.0, 15.0)], body
         assert _credit_rows(portal, owner) == [(bills["first"], "overpayment", 15.0)]
-        assert portal.BILLING[bills["first"]]["credit_issued"] == {"overpayment": 15.0} and saves == [1]
+        # The credit book is stored before the bill is marked, and then the mark is saved.
+        assert portal.BILLING[bills["first"]]["credit_issued"] == {"overpayment": 15.0}
+        assert saves == [{"force_db": True}, {}]
         # Staff who work the billing book run it for a customer.
         status, body = _post_json(path, {"customer_id": other}, headers=callers["accountant"])
         assert status == 200 and body["credits_detected"][0]["issued"] == 2.0, body
@@ -8812,6 +8814,456 @@ def test_a_bill_paid_for_a_future_period_is_credited_once(monkeypatch):
         assert portal.BILLING[bill_id]["credit_issued"] == {"billing_error": 40.0}
     finally:
         _drop_credit_books(portal, (owner,), {"ahead": bill_id})
+
+
+@pytest.fixture
+def _credit_snapshot_file(_snapshot_file):
+    """The ledger snapshot in a file of this test's own; what the test left on the credit book is dropped."""
+    import web_portal.server as portal
+
+    yield _snapshot_file
+    portal._unapplied_credit_records.clear()
+    service = portal.billing_credit_service
+    service.withheld_credits.clear()
+    service.withheld_transactions.clear()
+
+
+def _forget_credit_book(portal):
+    """What a restart does to the credit book: the process starts with none."""
+    service = portal.billing_credit_service
+    kept = (dict(service._credits), {key: list(ids) for key, ids in service._customer_credits.items()},
+            list(service._credit_transactions))
+    service._credits.clear()
+    service._customer_credits.clear()
+    del service._credit_transactions[:]
+    return kept
+
+
+def test_the_billing_credit_book_is_in_the_snapshot_and_comes_back_after_a_restart(monkeypatch,
+                                                                                   _credit_snapshot_file):
+    """The book used to be in memory only: a restart lost every credit, and a credited bill stayed credited."""
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-KEPT-1", "CUST-CREDIT-KEPT-2"
+    service = portal.billing_credit_service
+    assert service.store_book is portal._store_credit_book
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    bills["open"] = "BILL-CHECK-GATE-4"
+    portal.BILLING[bills["open"]] = {"id": bills["open"], "customer_id": owner, "amount": 9.0, "amount_due": 9.0,
+                                     "amount_paid": 0.0, "status": "outstanding"}
+    monkeypatch.setitem(portal.HEALTH_WALLETS, owner, {"balance": 100.0, "transactions": []})
+    callers = _payment_gate_sessions(portal, owner, other)
+    first = bills["first"]
+
+    def stored_credits():
+        return {key: entry["record"] for key, entry in _credit_snapshot_file()["billing_credits"].items()
+                if entry["record"]["customer_id"] in (owner, other)}
+
+    def stored_actions():
+        rows = [entry["record"] for entry in _credit_snapshot_file()["billing_credit_transactions"].values()]
+        return sorted(row["action"] for row in rows if row["customer_id"] == owner)
+
+    try:
+        # The credit is in the snapshot when the check answers, and the bill carries the mark.
+        status, body = _post_json("/api/billing/validate", {}, headers=callers["owner"])
+        assert status == 200 and body["credits_detected"][0]["issued"] == 15.0, body
+        (credit_id, record), = stored_credits().items()
+        assert (record["amount"], record["remaining_amount"], record["status"], record["source_bill_id"]) == (
+            "15.00", "15.00", "active", first)
+        assert portal.BILLING[first]["credit_issued"] == {"overpayment": 15.0}
+
+        # Each way of spending it is in the snapshot when the request answers.
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 4},
+                                  headers=callers["owner"])
+        assert status == 200 and body["amount_applied"] == 4.0, body
+        assert stored_credits()[credit_id]["remaining_amount"] == "11.00"
+        status, body = _post_json("/api/billing/credits/transfer-to-wallet", {"customer_id": owner, "amount": 5},
+                                  headers=callers["owner"])
+        assert status == 200 and body["new_wallet_balance"] == 105.0, body
+        assert stored_credits()[credit_id]["remaining_amount"] == "6.00"
+        status, body = _post_json("/api/billing/credits/withdraw", {"customer_id": owner, "amount": 2},
+                                  headers=callers["owner"])
+        assert status == 200 and body["status"] == "pending_transfer", body
+        withdrawal = body["withdrawal_id"]
+        assert stored_credits()[credit_id]["remaining_amount"] == "4.00"
+        assert stored_actions() == ["apply_to_bill", "create", "transfer_to_wallet", "withdraw"]
+        before = (service._credits[credit_id], [row for row in service._credit_transactions
+                                                if row["customer_id"] == owner])
+
+        # A restart: the process starts with no credit book and reads the snapshot.
+        _forget_credit_book(portal)
+        status, body = _post_json("/api/billing/credits", {}, headers=callers["owner"])
+        assert status == 200 and body["total_credit_balance"] == 0.0, body
+        assert portal.load_ledger_data() is True
+        portal.sync_loaded_algo_data()
+        assert portal._unapplied_credit_records == {}
+        assert portal._credit_records_health() == {"state": "intact", "withheld": 0, "unapplied_sections": 0}
+
+        # The same credit with what was left on it, and the same transactions.
+        assert service._credits[credit_id] == before[0] and service._credits[credit_id] is not before[0]
+        assert [row for row in service._credit_transactions if row["customer_id"] == owner] == before[1]
+        status, body = _post_json("/api/billing/credits", {}, headers=callers["owner"])
+        assert status == 200 and body["total_credit_balance"] == 4.0, body
+        status, body = _post_json("/api/billing/ledger-report", {"customer_id": owner}, headers=callers["owner"])
+        assert status == 200 and body["summary"]["total_credits"] == 4.0, body
+        assert withdrawal in {row["id"] for row in body["transactions"]}
+
+        # Checked again, the bill is not credited again — with its mark or without it.
+        for _ in range(2):
+            status, body = _post_json("/api/billing/validate", {}, headers=callers["owner"])
+            assert status == 200 and body["credits_detected"][0]["issued"] == 0.0, body
+            assert _credit_rows(portal, owner) == [(first, "overpayment", 15.0)]
+            assert portal.BILLING[first]["credit_issued"] == {"overpayment": 15.0}
+            _unmark_bill(portal, first)
+        service.validate_customer_billing(owner, auto_create_credits=True)
+
+        # What is left is spent after the restart, and no more than that.
+        status, body = _post_json("/api/billing/credits/withdraw", {"customer_id": owner, "amount": 4.01},
+                                  headers=callers["owner"])
+        assert status == 400 and body["error"] == "Insufficient credit balance", body
+        status, body = _post_json("/api/billing/credits/withdraw", {"customer_id": owner, "amount": 4},
+                                  headers=callers["owner"])
+        assert status == 200 and body["new_balance"] == 0.0, body
+        record = stored_credits()[credit_id]
+        assert (record["remaining_amount"], record["status"]) == ("0.00", "withdrawn")
+        assert len(stored_actions()) == 5
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_withheld_billing_credit_is_not_spendable_and_the_snapshot_keeps_it_as_read(monkeypatch,
+                                                                                      _credit_snapshot_file):
+    import copy
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-HELD-1", "CUST-CREDIT-HELD-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    callers = _payment_gate_sessions(portal, owner, other)
+    try:
+        credit = service.create_credit(owner, 20.0, CreditType.REFUND, reason="Refund")
+        kept = service.create_credit(other, 3.0, CreditType.REFUND, reason="Refund")
+        snapshot = _credit_snapshot_file()
+        stored = {key: snapshot[key] for key in portal._CREDIT_RECORD_KEYS}
+        # The file is edited while the server is down.
+        stored["billing_credits"][credit.credit_id]["record"]["remaining_amount"] = "7500.00"
+        as_read = copy.deepcopy(stored["billing_credits"][credit.credit_id])
+        _forget_credit_book(portal)
+        portal._unapplied_credit_records.update(stored)
+        portal._apply_loaded_credit_records()
+
+        assert portal._unapplied_credit_records == {}
+        assert credit.credit_id not in service._credits and kept.credit_id in service._credits
+        assert service.withheld_credits[credit.credit_id] == {"stored": as_read, "reason": "checksum_mismatch"}
+        health = _get_json("/api/health")[1]["persistence"]["credit_records"]
+        assert health == {"state": "withheld", "withheld": 1, "unapplied_sections": 0}
+
+        # It is not a balance and cannot be spent; the other customer's credit is untouched.
+        status, body = _post_json("/api/billing/credits", {}, headers=callers["owner"])
+        assert status == 200 and body["total_credit_balance"] == 0.0, body
+        status, body = _post_json("/api/billing/credits/withdraw", {"customer_id": owner, "amount": 1},
+                                  headers=callers["owner"])
+        assert status == 400 and body["error"] == "Insufficient credit balance", body
+        status, body = _post_json("/api/billing/credits", {}, headers=callers["other"])
+        assert status == 200 and body["total_credit_balance"] == 3.0, body
+        # A bill is not credited while a credit record cannot be read, and is not marked.
+        status, body = _post_json("/api/billing/validate", {}, headers=callers["owner"])
+        assert status == 200 and body["is_valid"] is False and body["credits_detected"][0]["issued"] == 0.0, body
+        assert "cannot be read; no credit was issued" in body["errors"][-1]
+        assert not portal.BILLING[bills["first"]].get("credit_issued")
+
+        # Every save writes the record back as it was read.
+        assert portal.save_ledger_data() is True
+        assert _credit_snapshot_file()["billing_credits"][credit.credit_id] == as_read
+        assert kept.credit_id in _credit_snapshot_file()["billing_credits"]
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_stored_credit_book_with_no_service_to_take_it_is_written_back_as_read(monkeypatch,
+                                                                                  _credit_snapshot_file):
+    import copy
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+
+    _keep_injected_portal_state()
+    owner = "CUST-CREDIT-WAIT-1"
+    service = portal.billing_credit_service
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    try:
+        credit = service.create_credit(owner, 12.0, CreditType.REFUND, reason="Refund")
+        snapshot = _credit_snapshot_file()
+        stored = copy.deepcopy({key: snapshot[key] for key in portal._CREDIT_RECORD_KEYS})
+        _forget_credit_book(portal)
+
+        # The snapshot is read before there is a credit service.
+        monkeypatch.setattr(portal, "billing_credit_service", None)
+        portal._unapplied_credit_records.update(copy.deepcopy(stored))
+        portal._apply_loaded_credit_records()
+        assert portal._unapplied_credit_records == stored
+        assert portal._credit_records_health() == {"state": "unapplied", "withheld": 0, "unapplied_sections": 2}
+        assert portal.save_ledger_data() is True
+        assert {key: _credit_snapshot_file()[key] for key in portal._CREDIT_RECORD_KEYS} == stored
+
+        # A credit issued before the stored book is taken is saved beside it, not instead of it.
+        monkeypatch.setattr(portal, "billing_credit_service", service)
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "restore_book_records", lambda sections: 1 / 0)
+            portal._apply_loaded_credit_records()
+            later = service.create_credit(owner, 1.5, CreditType.REFUND, reason="Refund")
+        assert portal._unapplied_credit_records == stored
+        assert set(_credit_snapshot_file()["billing_credits"]) >= {credit.credit_id, later.credit_id}
+        assert _credit_snapshot_file()["billing_credits"][credit.credit_id] == stored["billing_credits"][
+            credit.credit_id]
+
+        # Once the service takes it, both are on the book.
+        portal._apply_loaded_credit_records()
+        assert portal._unapplied_credit_records == {}
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 13.5
+    finally:
+        _drop_credit_books(portal, (owner,), {})
+
+
+def test_a_waiting_credit_record_does_not_replace_the_live_one(monkeypatch, _credit_snapshot_file):
+    """A spend on the book is what the next save writes, even while the stored copy is still waiting."""
+    import copy
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+
+    _keep_injected_portal_state()
+    owner = "CUST-CREDIT-WAIT-2"
+    service = portal.billing_credit_service
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    try:
+        credit = service.create_credit(owner, 12.0, CreditType.REFUND, reason="Refund")
+        stored = copy.deepcopy({key: _credit_snapshot_file()[key] for key in portal._CREDIT_RECORD_KEYS})
+        assert service.withdraw_credit(owner, 5.0)["success"]
+        live = copy.deepcopy(service.export_book_records()["billing_credits"][credit.credit_id])
+        assert live["record"]["remaining_amount"] == "7.00"
+        assert stored["billing_credits"][credit.credit_id]["record"]["remaining_amount"] == "12.00"
+
+        # The stored copy is waiting, and the book already holds the spent credit.
+        portal._unapplied_credit_records.update(copy.deepcopy(stored))
+        assert portal.save_ledger_data() is True
+        written = _credit_snapshot_file()["billing_credits"][credit.credit_id]
+        assert written == live
+        assert written["record"]["remaining_amount"] == "7.00"
+    finally:
+        portal._unapplied_credit_records.clear()
+        _drop_credit_books(portal, (owner,), {})
+
+
+def test_a_bill_is_not_marked_until_the_credit_book_is_where_a_restart_reads_it(monkeypatch):
+    """The snapshot file is that place on a volume; off one, the copy in the database is."""
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-LATE-1", "CUST-CREDIT-LATE-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    callers = _payment_gate_sessions(portal, owner, other)
+    first = bills["first"]
+    saved = {"ok": False, "calls": []}
+
+    def save(*args, **kwargs):
+        saved["calls"].append(kwargs)
+        return saved["ok"]
+
+    class Copy:
+        enabled = True
+        state = "error"
+
+        def status(self):
+            return {"state": self.state}
+
+    monkeypatch.setattr(portal, "save_ledger_data", save)
+    monkeypatch.setattr(portal, "PERSISTENCE_ENABLED", True)
+    try:
+        # The save fails: the credit is issued, the bill is not marked, and the books wait for the next save.
+        with portal._persistence_lock:
+            portal._persistence_dirty = False
+        status, body = _post_json("/api/billing/validate", {}, headers=callers["owner"])
+        assert status == 200 and body["credits_detected"][0]["issued"] == 15.0, body
+        assert _credit_rows(portal, owner) == [(first, "overpayment", 15.0)]
+        assert not portal.BILLING[first].get("credit_issued") and portal._persistence_dirty is True
+        assert saved["calls"][0] == {"force_db": True}
+        # Checked again it is counted from the book: nothing more is issued and the bill is still not marked.
+        status, body = _post_json("/api/billing/validate", {}, headers=callers["owner"])
+        assert status == 200 and body["credits_detected"][0]["issued"] == 0.0, body
+        assert _credit_rows(portal, owner) == [(first, "overpayment", 15.0)]
+        assert not portal.BILLING[first].get("credit_issued")
+
+        # The file is written but is not on a volume, and the copy in the database was not.
+        saved["ok"] = True
+        monkeypatch.setattr(portal, "persistence_file_on_volume", lambda: False)
+        monkeypatch.setattr(portal, "_ledger_snapshot_store", Copy())
+        assert portal._store_credit_book() is False
+        service.validate_customer_billing(owner, auto_create_credits=True)
+        assert not portal.BILLING[first].get("credit_issued")
+        for state in ("pending", "blocked", "too_large", "empty"):
+            Copy.state = state
+            assert portal._store_credit_book() is False, state
+
+        # The copy is written: the bill is marked, and the credit is still the one credit.
+        Copy.state = "ok"
+        assert portal._store_credit_book() is True
+        service.validate_customer_billing(owner, auto_create_credits=True)
+        assert portal.BILLING[first]["credit_issued"] == {"overpayment": 15.0}
+        assert _credit_rows(portal, owner) == [(first, "overpayment", 15.0)]
+
+        # A file on a volume is enough, and so is a file with no copy to keep beside it.
+        Copy.state = "error"
+        monkeypatch.setattr(portal, "persistence_file_on_volume", lambda: True)
+        assert portal._store_credit_book() is True
+        monkeypatch.setattr(portal, "persistence_file_on_volume", lambda: False)
+        Copy.enabled = False
+        assert portal._store_credit_book() is True
+        monkeypatch.setattr(portal, "_ledger_snapshot_store", None)
+        assert portal._store_credit_book() is True
+        # A save that raises is a save that failed.
+        monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: 1 / 0)
+        assert portal._store_credit_book() is False
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_credit_route_refuses_an_amount_or_a_wallet_that_moves_nothing(monkeypatch):
+    """A negative withdrawal answered 200 and was entered on the ledger; another wallet type took the credit."""
+    import copy
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-SPEND-1", "CUST-CREDIT-SPEND-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    monkeypatch.setitem(portal.HEALTH_WALLETS, owner, {"balance": 100.0, "transactions": []})
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    callers = _payment_gate_sessions(portal, owner, other)
+    ledger = []
+    monkeypatch.setattr(portal, "record_transaction", lambda **row: ledger.append(row))
+    try:
+        service.create_credit(owner, 40.0, CreditType.REFUND, reason="Refund")
+
+        def books():
+            return copy.deepcopy((
+                [credit.to_dict() for credit in service._credits.values() if credit.customer_id == owner],
+                [row for row in service._credit_transactions if row["customer_id"] == owner],
+                dict(portal.HEALTH_WALLETS[owner]), dict(portal.BILLING[bills["first"]])))
+
+        before = books()
+        for route, extra in (
+            ("/api/billing/credits/withdraw", {}),
+            ("/api/billing/credits/transfer-to-wallet", {}),
+            ("/api/billing/credits/apply-to-bill", {"bill_id": bills["first"]}),
+        ):
+            for amount in (-5, -0.01, 0.004):
+                status, body = _post_json(route, {"customer_id": owner, "amount": amount, **extra},
+                                          headers=callers["owner"])
+                assert status == 400 and body["error"] == "Amount must be a positive number", (route, amount, body)
+        for wallet_type in ("investment_wallet", "savings", None):
+            status, body = _post_json("/api/billing/credits/transfer-to-wallet",
+                                      {"customer_id": owner, "amount": 10, "wallet_type": wallet_type},
+                                      headers=callers["owner"])
+            assert status == 400, (wallet_type, body)
+            assert body["error"] == "Credit can be transferred to the health wallet only"
+        assert books() == before and ledger == []
+
+        # The health wallet, named or not, takes it.
+        for payload in ({"wallet_type": "health_wallet"}, {}):
+            status, body = _post_json("/api/billing/credits/transfer-to-wallet",
+                                      {"customer_id": owner, "amount": 10, **payload}, headers=callers["owner"])
+            assert status == 200 and body["success"] is True, body
+        assert portal.HEALTH_WALLETS[owner]["balance"] == 120.0
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 20.0
+        assert [row["tx_type"] for row in ledger] == ["credit_transfer", "credit_transfer"]
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_bill_is_deleted_under_its_lock_so_a_writer_that_read_it_does_not_put_it_back(monkeypatch):
+    """The delete took no lock, so it could land between a credit check's read of the bill and its write."""
+    import threading
+    from decimal import Decimal
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+    from services.savings_pipeline_service import named_row_lock
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    keep, default = "CUST-RESET-LOCK-1", "CUST-ASAF-001"
+    added = _reset_books(portal, keep, default)
+    admin = _trade_session(portal, "phins_reset_lock_admin", "admin")
+    monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: True)
+    service = portal.billing_credit_service
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    bill_id, other_bill = "BILL-RESET-GATE-1", "BILL-RESET-GATE-2"
+    answers = []
+
+    def reset():
+        answers.append(_post_json(RESET_ROUTE, {"customer_id": keep}, headers=admin))
+
+    try:
+        # A writer holds the bill's lock: the reset waits for it and the bill is still on the book.
+        with named_row_lock(f"bill:{bill_id}"):
+            running = threading.Thread(target=reset)
+            running.start()
+            running.join(1.0)
+            assert running.is_alive() and answers == [] and bill_id in portal.BILLING
+            assert service._write_bill_credit_mark(bill_id, CreditType.OVERPAYMENT, Decimal("5.00")) is not None
+        running.join(30)
+        assert answers[0][0] == 200 and answers[0][1]["removed"]["bills"] == 1, answers
+        assert bill_id not in portal.BILLING and other_bill in portal.BILLING
+
+        # After the delete a writer finds no bill and writes none.
+        assert service._write_bill_credit_mark(bill_id, CreditType.OVERPAYMENT, Decimal("5.00")) is None
+        assert service.apply_to_bill(keep, bill_id) == {"success": False, "error": "Bill not found"}
+        assert bill_id not in portal.BILLING
+
+        # The helper every delete goes through waits the same way, and says whether there was a bill.
+        with named_row_lock(f"bill:{other_bill}"):
+            removed = []
+            running = threading.Thread(target=lambda: removed.append(portal._remove_bill(other_bill)))
+            running.start()
+            running.join(0.5)
+            assert running.is_alive() and other_bill in portal.BILLING
+        running.join(30)
+        assert removed == [True] and other_bill not in portal.BILLING
+        assert portal._remove_bill(other_bill) is False
+    finally:
+        portal.SESSIONS.pop("phins_reset_lock_admin", None)
+        _drop_reset_books(portal, keep, added)
+
+
+def test_no_bill_is_deleted_without_its_lock():
+    """Every delete of a bill in the portal goes through the helper that takes the bill lock."""
+    import re
+    from pathlib import Path
+
+    import web_portal.server as portal
+
+    source = Path(portal.__file__).read_text()
+    deletes = re.findall(r"del BILLING\[|BILLING\.(?:pop|popitem|clear)\(", source)
+    assert deletes == ["BILLING.pop("], deletes
+    helper = source[source.index("def _remove_bill("):source.index("def verify_persistence_writable(")]
+    assert 'named_row_lock(f"bill:{bill_id}")' in helper and "BILLING.pop(bill_id, None)" in helper
 
 
 def test_a_bill_is_created_only_by_staff(monkeypatch):

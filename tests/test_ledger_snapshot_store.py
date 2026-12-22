@@ -477,13 +477,15 @@ def test_data_dir_created_by_the_image_is_not_a_volume(portal_state, monkeypatch
 def test_health_reports_where_the_snapshot_survives():
     body = requests.get(f"{BASE_URL}/api/health", timeout=30).json()
     persistence = body["persistence"]
-    assert set(persistence) == {"enabled", "file_on_volume", "database_copy", "trading_records"}
+    assert set(persistence) == {
+        "enabled", "file_on_volume", "database_copy", "trading_records", "credit_records"}
     assert persistence["database_copy"] in {"disabled", "unavailable"}
-    # Counts only: how many stored savings accounts and orders were not applied.
-    trading = persistence["trading_records"]
-    assert set(trading) == {"state", "withheld", "unapplied_sections"}
-    assert trading["state"] in {"intact", "withheld", "unapplied"}
-    assert all(isinstance(trading[name], int) for name in ("withheld", "unapplied_sections"))
+    # Counts only: how many stored savings accounts, orders, and billing credits were not applied.
+    for name in ("trading_records", "credit_records"):
+        records = persistence[name]
+        assert set(records) == {"state", "withheld", "unapplied_sections"}
+        assert records["state"] in {"intact", "withheld", "unapplied"}
+        assert all(isinstance(records[count], int) for count in ("withheld", "unapplied_sections"))
 
 
 def test_captcha_audit_logs_a_fingerprint_not_the_signed_ticket():

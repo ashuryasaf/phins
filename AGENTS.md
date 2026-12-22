@@ -1996,9 +1996,26 @@ referenced files, commands, paths, and ports still exist.
   (`validate_customer_billing`): the amount issued is recorded on the bill
   as `credit_issued` by credit type, a later check issues only what is
   above it, and a record that cannot be read issues nothing. The credit
-  book itself is still in process memory (`export_credits` /
-  `import_credits` are not wired to a save), so a credit a restart loses is
-  not issued again by a check.
+  book (`services/billing_credit_service.py`) is two sections of the ledger
+  snapshot, `billing_credits` and `billing_credit_transactions`, one sealed
+  record each (`seal_book_record`, the savings-account pattern). The
+  service stores it after every issue and every spend
+  (`store_book` = `_store_credit_book`, a forced save) and reads it back at
+  boot. A record that fails its check is withheld: it is not a balance, it
+  is written back as it was read, and no bill is credited while one is held
+  (`/api/health` `persistence.credit_records`). A bill is marked only after
+  its credit is stored where a restart reads it; off a volume that is the
+  database copy, and a copy that is not `ok` leaves the bill unmarked for a
+  later check. With `ENABLE_LEDGER_PERSISTENCE` off the book stays in
+  memory. Lock order: the bill lock (`named_row_lock("bill:<id>")`), then
+  the wallet row, then the credit `_lock`; the save takes its own lock and
+  then `_lock`. Do not store the book, call `on_bill_credited`, or notify
+  while holding any of them. A bill is deleted only through
+  `_remove_bill` (the bill lock), so a writer that read it does not put it
+  back. A spend is refused unless the amount is a positive, finite number;
+  a transfer goes to the health wallet only and takes no credit when the
+  wallet is not credited. A spend is not one database transaction with the
+  bill or wallet it moves.
   The unified-payment routes take the customer from the request body.
   `POST /api/unified-payment/deposit` calls
   `_enforce_customer_write(..., allow_staff=False)` before any money moves,
