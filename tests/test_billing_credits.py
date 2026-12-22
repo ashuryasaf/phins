@@ -292,6 +292,102 @@ class TestBillingCreditService:
         # Check balance - no credits should be created
         balance = credit_service.get_customer_credit_balance('CUST-001')
         assert balance['active_credits_count'] == 0
+
+    def test_credit_issue_keeps_a_later_bill_update_and_uses_its_amount(self):
+        """A snapshot write must not put back the bill as it was before a payment."""
+        from services.billing_credit_service import BillingCreditService, CreditType
+
+        class SnapshotBilling(dict):
+            def get(self, key, default=None):
+                row = dict.get(self, key, default)
+                return dict(row) if isinstance(row, dict) else row
+
+            def __getitem__(self, key):
+                return dict(dict.__getitem__(self, key))
+
+            def items(self):
+                return [(key, dict(row)) for key, row in dict.items(self)]
+
+        billing = SnapshotBilling({
+            'BILL-RACE': {
+                'bill_id': 'BILL-RACE',
+                'customer_id': 'CUST-001',
+                'amount': 10.00,
+                'amount_due': 10.00,
+                'amount_paid': 25.00,
+                'status': 'paid',
+            }
+        })
+        service = BillingCreditService(billing_data=billing)
+        service._notify_credit_available = lambda *args, **kwargs: None
+        stale = billing.get('BILL-RACE')
+        billing['BILL-RACE'] = dict(stale, amount_paid=40.00, correction='kept')
+
+        issued = service._issue_bill_credit(
+            'CUST-001', 'BILL-RACE', stale, CreditType.OVERPAYMENT, Decimal('15.00'),
+            reason='Overpayment detected on bill BILL-RACE',
+        )
+
+        stored = dict.__getitem__(billing, 'BILL-RACE')
+        assert float(issued) == 30.00
+        assert stored['amount_paid'] == 40.00
+        assert stored['correction'] == 'kept'
+        assert stored['credit_issued'] == {'overpayment': 30.00}
+
+    def test_credit_issue_does_not_restore_a_deleted_bill(self):
+        from services.billing_credit_service import BillingCreditService, CreditType
+
+        billing = {
+            'BILL-GONE': {
+                'bill_id': 'BILL-GONE',
+                'customer_id': 'CUST-001',
+                'amount': 10.00,
+                'amount_due': 10.00,
+                'amount_paid': 25.00,
+                'status': 'paid',
+            }
+        }
+        service = BillingCreditService(billing_data=billing)
+        snapshot = dict(billing['BILL-GONE'])
+        del billing['BILL-GONE']
+
+        issued = service._issue_bill_credit(
+            'CUST-001', 'BILL-GONE', snapshot, CreditType.OVERPAYMENT, Decimal('15.00'),
+            reason='Overpayment detected on bill BILL-GONE',
+        )
+
+        assert issued == 0
+        assert 'BILL-GONE' not in billing
+        assert service._credits == {}
+
+    def test_covered_credit_is_stamped_on_the_bill(self, credit_service, billing_data):
+        from services.billing_credit_service import CreditType
+
+        credit_service._notify_credit_available = lambda *args, **kwargs: None
+        credit_service.create_credit(
+            'CUST-001', 50.00, CreditType.OVERPAYMENT, 'Issued before the bill carried a stamp',
+            source_bill_id='BILL-002',
+        )
+        billing_data['BILL-002'].pop('credit_issued', None)
+
+        result = credit_service.validate_customer_billing('CUST-001', auto_create_credits=True)
+
+        assert result.credits_detected[0]['issued'] == 0.0
+        assert billing_data['BILL-002']['credit_issued'] == {'overpayment': 50.00}
+        credit_service._credits.clear()
+        credit_service._customer_credits.clear()
+        again = credit_service.validate_customer_billing('CUST-001', auto_create_credits=True)
+        assert again.credits_detected[0]['issued'] == 0.0
+        assert credit_service._credits == {}
+
+    def test_failed_validation_notice_does_not_treat_every_zero_as_already_issued(self):
+        from pathlib import Path
+
+        source = Path(__file__).resolve().parents[1] / 'web_portal' / 'static' / 'billing.js'
+        text = source.read_text()
+        assert "no credit was issued" in text
+        assert "The credit for these was already issued." in text
+        assert "c.issued ?? c.amount" not in text
     
     # ========== NOTIFICATION TESTS ==========
     

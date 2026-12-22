@@ -8709,11 +8709,12 @@ def test_a_bill_is_credited_once_however_often_it_is_checked(monkeypatch):
         assert found["credits_detected"][0]["issued"] == 0.0 and _credit_rows(portal, owner) == []
         service._credits.update(kept[0])
         service._customer_credits.update(kept[1])
-        # A credit issued before bills carried the record is counted from the book.
+        # A credit issued before bills carried the record is counted from the book
+        # and written onto the bill, so a restart does not issue it again.
         _unmark_bill(portal, first)
         service.validate_customer_billing(owner, auto_create_credits=True)
         assert sum(row[2] for row in _credit_rows(portal, owner)) == 15.0
-        assert not portal.BILLING[first].get("credit_issued")
+        assert portal.BILLING[first]["credit_issued"] == {"overpayment": 15.0}
 
         # A larger overpayment is credited by the difference only.
         row = dict(portal.BILLING[first], amount_paid=31.5)

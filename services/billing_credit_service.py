@@ -772,51 +772,145 @@ class BillingCreditService:
             Decimal('0'))
         return max(stamped, on_book)
 
+    def _credit_due_on_bill(self, bill: Dict[str, Any], credit_type: CreditType) -> Decimal:
+        """The credit this bill currently supports, read from the bill itself."""
+        amount_due = Decimal(str(bill.get('amount', bill.get('amount_due', 0)) or 0))
+        amount_paid = Decimal(str(bill.get('amount_paid', 0) or 0))
+        if credit_type == CreditType.OVERPAYMENT:
+            if amount_paid > amount_due:
+                return (amount_paid - amount_due).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            return Decimal('0')
+        if credit_type != CreditType.BILLING_ERROR:
+            return Decimal('0')
+        if str(bill.get('status', '')).lower() != 'paid':
+            return Decimal('0')
+        due_date_str = bill.get('due_date')
+        period_start_str = (bill.get('billing_period') or {}).get('start')
+        if not due_date_str or not period_start_str:
+            return Decimal('0')
+        try:
+            datetime.fromisoformat(str(due_date_str).replace('Z', '+00:00'))
+            period_start = datetime.fromisoformat(str(period_start_str).replace('Z', '+00:00'))
+        except (ValueError, TypeError):
+            return Decimal('0')
+        if period_start.tzinfo is None:
+            period_start = period_start.replace(tzinfo=timezone.utc)
+        days_in_future = (period_start - datetime.now(timezone.utc)).days
+        if days_in_future > BillingCreditConfig.FUTURE_BILLING_THRESHOLD_DAYS:
+            return amount_paid.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return Decimal('0')
+
+    def _stamped_credit_amount(self, bill: Dict[str, Any], credit_type: CreditType) -> Decimal:
+        """The amount already recorded on the bill for this credit type."""
+        record = bill.get(self.CREDIT_ISSUED_FIELD)
+        if not isinstance(record, dict):
+            return Decimal('0')
+        value = record.get(credit_type.value)
+        if value is None:
+            return Decimal('0')
+        return Decimal(str(value))
+
+    def _write_bill_credit_mark(
+        self,
+        bill_id: str,
+        credit_type: CreditType,
+        total: Decimal,
+    ) -> Optional[Tuple[bool, Any]]:
+        """Record ``total`` on the bill that is stored now.
+
+        Returns ``(had_record, previous_record)`` when the bill is still
+        there, or ``None`` when it is gone. A missing bill is not put back.
+        The stamp is written onto a fresh read so a payment or correction
+        stored after an earlier snapshot is kept.
+        """
+        if bill_id not in self._billing:
+            return None
+        current = self._billing.get(bill_id)
+        if not isinstance(current, dict):
+            return None
+        had_record = self.CREDIT_ISSUED_FIELD in current
+        before = current.get(self.CREDIT_ISSUED_FIELD)
+        if self._stamped_credit_amount(current, credit_type) >= total:
+            return had_record, before
+        record = dict(before) if isinstance(before, dict) else {}
+        record[credit_type.value] = float(total)
+        current[self.CREDIT_ISSUED_FIELD] = record
+        if bill_id not in self._billing:
+            return None
+        self._billing[bill_id] = current
+        return had_record, before
+
+    def _restore_bill_credit_mark(self, bill_id: str, had_record: bool, before: Any) -> None:
+        """Put the previous credit mark back. A bill that is gone stays gone."""
+        if bill_id not in self._billing:
+            return
+        current = self._billing.get(bill_id)
+        if not isinstance(current, dict):
+            return
+        # Writing None is what takes the key off a stored row.
+        current[self.CREDIT_ISSUED_FIELD] = before if had_record else None
+        if bill_id not in self._billing:
+            return
+        self._billing[bill_id] = current
+        if not had_record:
+            current.pop(self.CREDIT_ISSUED_FIELD, None)
+
+    def _note_bill_credited(self, bill_id: str) -> None:
+        if self.on_bill_credited is None:
+            return
+        try:
+            self.on_bill_credited()
+        except Exception as hook_error:
+            logger.error(f"Bill {bill_id}: the credit mark was not queued for saving: {hook_error}")
+
     def _issue_bill_credit(self, customer_id: str, bill_id: str, bill: Dict[str, Any],
                            credit_type: CreditType, detected: Decimal, **credit_fields) -> Decimal:
-        """Issue the part of ``detected`` this bill has not been credited yet.
+        """Issue the part of the bill's current credit that has not been issued yet.
 
         Returns the amount issued now (zero when the bill is already credited
-        in full). The bill is marked before the credit is created. When the
-        credit is then not created, the mark is taken back and the error is
-        raised; if the process stops between the two, the bill says credited
-        and no second credit is issued for it.
+        in full, or when the bill is gone). The amount is read from the bill
+        as it is stored at issuance, under the same bill lock a payment takes,
+        and the stamp is written onto that read. The bill is marked before the
+        credit is created. When the credit is then not created, the mark is
+        taken back and the error is raised; if the process stops between the
+        two, the bill says credited and no second credit is issued for it.
+        When the book already covers the amount, the bill is still stamped so
+        a restart does not issue it again.
         """
+        from services.savings_pipeline_service import named_row_lock
+
         with self._lock:
-            current = self._billing.get(bill_id) or bill
-            issued = self._credit_issued_for_bill(bill_id, current, credit_type)
-            due = (detected - issued).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-            if due <= 0:
-                return Decimal('0')
-            had_record = self.CREDIT_ISSUED_FIELD in current
-            before = current.get(self.CREDIT_ISSUED_FIELD)
-            record = dict(before or {})
-            record[credit_type.value] = float(issued + due)
-            current[self.CREDIT_ISSUED_FIELD] = record
-            self._billing[bill_id] = current
-            credits_before = len(self._credits)
-            try:
-                self.create_credit(
-                    customer_id=customer_id,
-                    amount=float(due),
-                    credit_type=credit_type,
-                    source_bill_id=bill_id,
-                    **credit_fields
-                )
-            except Exception:
-                if len(self._credits) == credits_before:
-                    # Writing None is what takes the key off a stored row.
-                    current[self.CREDIT_ISSUED_FIELD] = before if had_record else None
-                    self._billing[bill_id] = current
-                    if not had_record:
-                        current.pop(self.CREDIT_ISSUED_FIELD, None)
-                raise
-            if self.on_bill_credited is not None:
+            with named_row_lock(f"bill:{bill_id}"):
+                current = self._billing.get(bill_id)
+                if not isinstance(current, dict) or current.get('customer_id') != customer_id:
+                    return Decimal('0')
+                detected = self._credit_due_on_bill(current, credit_type)
+                issued = self._credit_issued_for_bill(bill_id, current, credit_type)
+                due = (detected - issued).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                if due <= 0:
+                    if issued > 0 and self._stamped_credit_amount(current, credit_type) < issued:
+                        if self._write_bill_credit_mark(bill_id, credit_type, issued) is not None:
+                            self._note_bill_credited(bill_id)
+                    return Decimal('0')
+                marked = self._write_bill_credit_mark(bill_id, credit_type, issued + due)
+                if marked is None:
+                    return Decimal('0')
+                had_record, before = marked
+                credits_before = len(self._credits)
                 try:
-                    self.on_bill_credited()
-                except Exception as hook_error:
-                    logger.error(f"Bill {bill_id}: the credit mark was not queued for saving: {hook_error}")
-            return due
+                    self.create_credit(
+                        customer_id=customer_id,
+                        amount=float(due),
+                        credit_type=credit_type,
+                        source_bill_id=bill_id,
+                        **credit_fields
+                    )
+                except Exception:
+                    if len(self._credits) == credits_before:
+                        self._restore_bill_credit_mark(bill_id, had_record, before)
+                    raise
+                self._note_bill_credited(bill_id)
+                return due
     
     def validate_customer_billing(
         self,
