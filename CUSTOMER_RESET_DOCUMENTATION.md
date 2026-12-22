@@ -192,14 +192,16 @@ A helper script is available at `scripts/reset_customer_asaf.py`:
 # Dry run (show what would be reset)
 python scripts/reset_customer_asaf.py --dry-run --production
 
-# Execute reset
-python scripts/reset_customer_asaf.py --production
+# Execute reset (the route answers only an admin session)
+PHINS_ADMIN_TOKEN=<admin session token> python scripts/reset_customer_asaf.py --production
 ```
 
 ## Security
 
 ### Access Control
-- Endpoint requires admin role
+- The endpoint answers only an admin session (`Authorization: Bearer <token>`).
+  Every other caller, signed in or not, receives 403
+  `{"error": "Unauthorized. Admin access required."}` and nothing is reset.
 - Audit trail maintained
 - NFT token generated for compliance
 

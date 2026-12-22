@@ -13,7 +13,11 @@ This script resets the following data for the customer:
 RESTRICTED TO: CUST-ASAF-001 (asaf@assurance.co.il) ONLY
 
 Usage:
-    python scripts/reset_customer_asaf.py [--dry-run] [--production]
+    PHINS_ADMIN_TOKEN=<admin session token> python scripts/reset_customer_asaf.py [--dry-run] [--production]
+
+The reset route answers only an admin session. Sign in as an admin and pass
+that session token in PHINS_ADMIN_TOKEN. A dry run does not call the route
+and needs no token.
 
 Options:
     --dry-run     Show what would be reset without making changes
@@ -22,6 +26,7 @@ Options:
 
 import argparse
 import json
+import os
 import sys
 import requests
 from datetime import datetime
@@ -34,6 +39,8 @@ TARGET_CUSTOMER_EMAIL = 'asaf@assurance.co.il'
 # Server URLs
 LOCAL_URL = 'http://localhost:5000'
 PRODUCTION_URL = 'https://phins-portal-production.up.railway.app'
+
+ADMIN_TOKEN = os.environ.get('PHINS_ADMIN_TOKEN', '').strip()
 
 
 def get_server_url(production: bool) -> str:
@@ -102,10 +109,16 @@ def perform_reset(base_url: str, dry_run: bool = False) -> dict:
         'keep_ledger': True  # Keep audit trail
     }
     
+    if not ADMIN_TOKEN:
+        print("\n✗ PHINS_ADMIN_TOKEN is not set. The reset route answers only an admin session.")
+        print("  Usage: PHINS_ADMIN_TOKEN=<admin session token> python scripts/reset_customer_asaf.py")
+        return {'error': 'PHINS_ADMIN_TOKEN is not set', 'status': 403}
+
     try:
         resp = requests.post(
             f'{base_url}/api/admin/reset-customer-account',
             json=payload,
+            headers={'Authorization': f'Bearer {ADMIN_TOKEN}'},
             timeout=30
         )
         
@@ -138,9 +151,8 @@ def perform_reset(base_url: str, dry_run: bool = False) -> dict:
             return result
         
         elif resp.status_code == 403:
-            print("\n✗ Authentication required")
-            print("  This endpoint requires admin access.")
-            print("  Please authenticate first or run with proper credentials.")
+            print("\n✗ Admin access required")
+            print("  The session in PHINS_ADMIN_TOKEN is not an admin session, or it has ended.")
             return {'error': 'Authentication required', 'status': 403}
         
         elif resp.status_code == 404:
@@ -213,11 +225,12 @@ def main():
     # Perform reset
     result = perform_reset(base_url, args.dry_run)
     
+    done = bool(result.get('success', False) or result.get('dry_run', False))
     print("\n" + "=" * 60)
-    print("RESET COMPLETE")
+    print("RESET COMPLETE" if done else "RESET NOT DONE")
     print("=" * 60)
-    
-    return 0 if result.get('success', False) or result.get('dry_run', False) else 1
+
+    return 0 if done else 1
 
 
 if __name__ == '__main__':

@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import threading
 
 logger = logging.getLogger('phins.billing_credit')
@@ -258,6 +258,10 @@ class BillingCreditService:
         # get_customer_credit_balance, which acquires it again from the same
         # thread — a plain Lock deadlocks the request thread forever)
         self._lock = threading.RLock()
+
+        # Called after a bill is marked with the credit issued for it, so the
+        # owner of the billing store can save the mark.
+        self.on_bill_credited: Optional[Callable[[], None]] = None
         
         logger.info("Billing credit service initialized")
     
@@ -736,6 +740,177 @@ class BillingCreditService:
         }
     
     # ========== BILLING VALIDATION ==========
+
+    # Where a bill records the credit already issued for it, by credit type.
+    CREDIT_ISSUED_FIELD = 'credit_issued'
+
+    def _credit_issued_for_bill(self, bill_id: str, bill: Dict[str, Any], credit_type: CreditType) -> Decimal:
+        """What has already been credited for this bill and credit type.
+
+        The bill carries the amount (``credit_issued``), so a restart or a
+        second instance knows it. The credits on the book are counted too,
+        for one issued before the bill carried that record. The larger of the
+        two is what has been issued. A record that cannot be read as an
+        amount raises: nothing is issued against it.
+        """
+        stamped = Decimal('0')
+        record = bill.get(self.CREDIT_ISSUED_FIELD)
+        if record is not None:
+            if not isinstance(record, dict):
+                raise ValueError(f'Bill {bill_id}: the credit already issued cannot be read')
+            value = record.get(credit_type.value)
+            if value is not None:
+                try:
+                    stamped = Decimal(str(value))
+                except (ArithmeticError, ValueError):
+                    stamped = None
+                if isinstance(value, bool) or stamped is None or not stamped.is_finite() or stamped < 0:
+                    raise ValueError(f'Bill {bill_id}: the credit already issued cannot be read')
+        on_book = sum(
+            (credit.amount for credit in self._credits.values()
+             if credit.source_bill_id == bill_id and credit.credit_type == credit_type),
+            Decimal('0'))
+        return max(stamped, on_book)
+
+    def _credit_due_on_bill(self, bill: Dict[str, Any], credit_type: CreditType) -> Decimal:
+        """The credit this bill currently supports, read from the bill itself."""
+        amount_due = Decimal(str(bill.get('amount', bill.get('amount_due', 0)) or 0))
+        amount_paid = Decimal(str(bill.get('amount_paid', 0) or 0))
+        if credit_type == CreditType.OVERPAYMENT:
+            if amount_paid > amount_due:
+                return (amount_paid - amount_due).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            return Decimal('0')
+        if credit_type != CreditType.BILLING_ERROR:
+            return Decimal('0')
+        if str(bill.get('status', '')).lower() != 'paid':
+            return Decimal('0')
+        due_date_str = bill.get('due_date')
+        period_start_str = (bill.get('billing_period') or {}).get('start')
+        if not due_date_str or not period_start_str:
+            return Decimal('0')
+        try:
+            datetime.fromisoformat(str(due_date_str).replace('Z', '+00:00'))
+            period_start = datetime.fromisoformat(str(period_start_str).replace('Z', '+00:00'))
+        except (ValueError, TypeError):
+            return Decimal('0')
+        if period_start.tzinfo is None:
+            period_start = period_start.replace(tzinfo=timezone.utc)
+        days_in_future = (period_start - datetime.now(timezone.utc)).days
+        if days_in_future > BillingCreditConfig.FUTURE_BILLING_THRESHOLD_DAYS:
+            return amount_paid.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return Decimal('0')
+
+    def _stamped_credit_amount(self, bill: Dict[str, Any], credit_type: CreditType) -> Decimal:
+        """The amount already recorded on the bill for this credit type."""
+        record = bill.get(self.CREDIT_ISSUED_FIELD)
+        if not isinstance(record, dict):
+            return Decimal('0')
+        value = record.get(credit_type.value)
+        if value is None:
+            return Decimal('0')
+        return Decimal(str(value))
+
+    def _write_bill_credit_mark(
+        self,
+        bill_id: str,
+        credit_type: CreditType,
+        total: Decimal,
+    ) -> Optional[Tuple[bool, Any]]:
+        """Record ``total`` on the bill that is stored now.
+
+        Returns ``(had_record, previous_record)`` when the bill is still
+        there, or ``None`` when it is gone. A missing bill is not put back.
+        The stamp is written onto a fresh read so a payment or correction
+        stored after an earlier snapshot is kept.
+        """
+        if bill_id not in self._billing:
+            return None
+        current = self._billing.get(bill_id)
+        if not isinstance(current, dict):
+            return None
+        had_record = self.CREDIT_ISSUED_FIELD in current
+        before = current.get(self.CREDIT_ISSUED_FIELD)
+        if self._stamped_credit_amount(current, credit_type) >= total:
+            return had_record, before
+        record = dict(before) if isinstance(before, dict) else {}
+        record[credit_type.value] = float(total)
+        current[self.CREDIT_ISSUED_FIELD] = record
+        if bill_id not in self._billing:
+            return None
+        self._billing[bill_id] = current
+        return had_record, before
+
+    def _restore_bill_credit_mark(self, bill_id: str, had_record: bool, before: Any) -> None:
+        """Put the previous credit mark back. A bill that is gone stays gone."""
+        if bill_id not in self._billing:
+            return
+        current = self._billing.get(bill_id)
+        if not isinstance(current, dict):
+            return
+        # Writing None is what takes the key off a stored row.
+        current[self.CREDIT_ISSUED_FIELD] = before if had_record else None
+        if bill_id not in self._billing:
+            return
+        self._billing[bill_id] = current
+        if not had_record:
+            current.pop(self.CREDIT_ISSUED_FIELD, None)
+
+    def _note_bill_credited(self, bill_id: str) -> None:
+        if self.on_bill_credited is None:
+            return
+        try:
+            self.on_bill_credited()
+        except Exception as hook_error:
+            logger.error(f"Bill {bill_id}: the credit mark was not queued for saving: {hook_error}")
+
+    def _issue_bill_credit(self, customer_id: str, bill_id: str, bill: Dict[str, Any],
+                           credit_type: CreditType, detected: Decimal, **credit_fields) -> Decimal:
+        """Issue the part of the bill's current credit that has not been issued yet.
+
+        Returns the amount issued now (zero when the bill is already credited
+        in full, or when the bill is gone). The amount is read from the bill
+        as it is stored at issuance, under the same bill lock a payment takes,
+        and the stamp is written onto that read. The bill is marked before the
+        credit is created. When the credit is then not created, the mark is
+        taken back and the error is raised; if the process stops between the
+        two, the bill says credited and no second credit is issued for it.
+        When the book already covers the amount, the bill is still stamped so
+        a restart does not issue it again.
+        """
+        from services.savings_pipeline_service import named_row_lock
+
+        with self._lock:
+            with named_row_lock(f"bill:{bill_id}"):
+                current = self._billing.get(bill_id)
+                if not isinstance(current, dict) or current.get('customer_id') != customer_id:
+                    return Decimal('0')
+                detected = self._credit_due_on_bill(current, credit_type)
+                issued = self._credit_issued_for_bill(bill_id, current, credit_type)
+                due = (detected - issued).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                if due <= 0:
+                    if issued > 0 and self._stamped_credit_amount(current, credit_type) < issued:
+                        if self._write_bill_credit_mark(bill_id, credit_type, issued) is not None:
+                            self._note_bill_credited(bill_id)
+                    return Decimal('0')
+                marked = self._write_bill_credit_mark(bill_id, credit_type, issued + due)
+                if marked is None:
+                    return Decimal('0')
+                had_record, before = marked
+                credits_before = len(self._credits)
+                try:
+                    self.create_credit(
+                        customer_id=customer_id,
+                        amount=float(due),
+                        credit_type=credit_type,
+                        source_bill_id=bill_id,
+                        **credit_fields
+                    )
+                except Exception:
+                    if len(self._credits) == credits_before:
+                        self._restore_bill_credit_mark(bill_id, had_record, before)
+                    raise
+                self._note_bill_credited(bill_id)
+                return due
     
     def validate_customer_billing(
         self,
@@ -757,6 +932,10 @@ class BillingCreditService:
         
         Returns:
             BillingValidationResult with errors and detected credits
+
+        A credit is issued once for a bill. Validating again reports the
+        same finding and issues nothing; when the overpayment has grown,
+        only the difference is issued.
         """
         result = BillingValidationResult(is_valid=True)
         
@@ -787,19 +966,21 @@ class BillingCreditService:
                     'bill_id': bill_id,
                     'amount': float(overpayment),
                     'type': CreditType.OVERPAYMENT.value,
-                    'reason': f'Overpayment on bill {bill_id}'
+                    'reason': f'Overpayment on bill {bill_id}',
+                    'issued': 0.0
                 }
                 result.credits_detected.append(credit_info)
                 
                 if auto_create_credits:
-                    self.create_credit(
-                        customer_id=customer_id,
-                        amount=float(overpayment),
-                        credit_type=CreditType.OVERPAYMENT,
-                        reason=f'Overpayment detected on bill {bill_id}',
-                        source_bill_id=bill_id,
-                        source_policy_id=bill.get('policy_id')
-                    )
+                    try:
+                        credit_info['issued'] = float(self._issue_bill_credit(
+                            customer_id, bill_id, bill, CreditType.OVERPAYMENT, overpayment,
+                            reason=f'Overpayment detected on bill {bill_id}',
+                            source_policy_id=bill.get('policy_id')
+                        ))
+                    except ValueError as unreadable:
+                        result.is_valid = False
+                        result.errors.append(f'{unreadable}; no credit was issued')
             
             # Check for future billing
             due_date_str = bill.get('due_date')
@@ -837,23 +1018,24 @@ class BillingCreditService:
                                     'bill_id': bill_id,
                                     'amount': float(amount_paid),
                                     'type': CreditType.BILLING_ERROR.value,
-                                    'reason': f'Future billing error - charged {days_in_future} days early'
+                                    'reason': f'Future billing error - charged {days_in_future} days early',
+                                    'issued': 0.0
                                 }
                                 result.credits_detected.append(credit_info)
                                 result.is_valid = False
                                 
                                 if auto_create_credits:
-                                    self.create_credit(
-                                        customer_id=customer_id,
-                                        amount=float(amount_paid),
-                                        credit_type=CreditType.BILLING_ERROR,
-                                        reason=f'Billing error: Charged for future period starting {period_start.date()}',
-                                        source_bill_id=bill_id,
-                                        source_policy_id=policy_id,
-                                        description=f'You were billed ${amount_paid:.2f} for a billing period '
-                                                   f'{days_in_future} days in the future. This credit has been '
-                                                   f'added to your account. You may withdraw or apply to future bills.'
-                                    )
+                                    try:
+                                        credit_info['issued'] = float(self._issue_bill_credit(
+                                            customer_id, bill_id, bill, CreditType.BILLING_ERROR, amount_paid,
+                                            reason=f'Billing error: Charged for future period starting {period_start.date()}',
+                                            source_policy_id=policy_id,
+                                            description=f'You were billed ${amount_paid:.2f} for a billing period '
+                                                       f'{days_in_future} days in the future. This credit has been '
+                                                       f'added to your account. You may withdraw or apply to future bills.'
+                                        ))
+                                    except ValueError as unreadable:
+                                        result.errors.append(f'{unreadable}; no credit was issued')
                             else:
                                 result.warnings.append(
                                     f"Bill {bill_id}: Due for future period ({days_in_future} days from now)"

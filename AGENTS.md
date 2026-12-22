@@ -1980,10 +1980,25 @@ referenced files, commands, paths, and ports still exist.
   The `/api/admin/` prefix check is not a role check: it lets every staff
   role through and leaves a caller with no session to the route. A route
   under that prefix names its own roles (`require_role`), the way
-  `POST /api/admin/cleanup-customer-pipeline` answers only an admin.
+  `POST /api/admin/cleanup-customer-pipeline` and
+  `POST /api/admin/reset-customer-account` answer only an admin
+  (`scripts/reset_customer_asaf.py` and `cleanup_and_push_pipeline.py` send
+  the admin session in `PHINS_ADMIN_TOKEN`).
   `POST /api/billing/credits/apply-to-bill` calls `_enforce_customer_write`
   with staff allowed: the customer applies their own credit, billing staff
   apply it for them, and the bill must be that customer's.
+  `POST /api/billing/validate` makes the same call, because the check
+  issues credit. `POST /api/billing/credits` calls `_enforce_customer_read`.
+  `POST /api/billing/create` is for operational staff
+  (`_enforce_staff_billing_write`): a customer or an agent is refused, and a
+  caller with no session is served only in test mode.
+  A bill is credited once for an overpayment or a future-period charge
+  (`validate_customer_billing`): the amount issued is recorded on the bill
+  as `credit_issued` by credit type, a later check issues only what is
+  above it, and a record that cannot be read issues nothing. The credit
+  book itself is still in process memory (`export_credits` /
+  `import_credits` are not wired to a save), so a credit a restart loses is
+  not issued again by a check.
   The unified-payment routes take the customer from the request body.
   `POST /api/unified-payment/deposit` calls
   `_enforce_customer_write(..., allow_staff=False)` before any money moves,

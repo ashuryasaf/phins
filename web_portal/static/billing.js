@@ -3652,8 +3652,14 @@ async function validateMyBilling() {
       
       let message = `Found ${errors.length} billing issue(s)`;
       if (credits.length > 0) {
-        const totalCredit = credits.reduce((sum, c) => sum + (c.amount || 0), 0);
-        message += `. $${totalCredit.toFixed(2)} in credits created.`;
+        // `issued` is what this check created; a bill is credited once.
+        const totalCredit = credits.reduce((sum, c) => sum + (Number(c.issued) || 0), 0);
+        const refused = errors.some((e) => String(e).includes('no credit was issued'));
+        if (totalCredit > 0) {
+          message += `. $${totalCredit.toFixed(2)} in credits created.`;
+        } else if (!refused) {
+          message += '. The credit for these was already issued.';
+        }
       }
       showNotification(message, 'warning');
       
