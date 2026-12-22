@@ -37,6 +37,7 @@ import math
 import random
 import hashlib
 from datetime import datetime, timedelta
+from decimal import Decimal
 import threading
 from typing import Callable, Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass, field, asdict
@@ -317,6 +318,91 @@ def credit_account_balance(account: Dict[str, Any], amount: float) -> Optional[f
     with account_book_lock(account):
         account['balance'] = round(float(account.get('balance', 0) or 0) + credit, 2)
         return account['balance']
+
+
+def split_invested_amount(
+    amount: Any, index_pct: Any, bonds_pct: Any, crypto_pct: Any,
+) -> Tuple[float, float, float]:
+    """Divide an amount across index, bonds, and crypto to the cent.
+
+    The three parts add up to the amount and none is negative. A mix that
+    is not three percents between 0 and 100 summing to 100 is replaced by
+    the canonical 60/30/10.
+    """
+    mix = bounded_distribution(index_pct, bonds_pct, crypto_pct)
+    if mix is None:
+        canonical = AllocationConfig()
+        mix = (canonical.index_pct, canonical.bonds_pct, canonical.crypto_pct)
+    cents = int(round(_safe_amount(amount) * 100))
+    if cents <= 0:
+        return (0.0, 0.0, 0.0)
+    weights = [Decimal(repr(part)) for part in mix]
+    total = sum(weights)
+    shares = [cents * weight / total for weight in weights]
+    parts = [int(share) for share in shares]
+    # A cent the floors left over goes to the part that was cut the most.
+    by_cut = sorted(range(3), key=lambda at: (parts[at] - shares[at], at))
+    for at in by_cut[:max(0, cents - sum(parts))]:
+        parts[at] += 1
+    return (parts[0] / 100.0, parts[1] / 100.0, parts[2] / 100.0)
+
+
+def _add_whole_cents(stored: Any, cents_amount: float) -> float:
+    """Add an amount in whole cents to a stored figure.
+
+    A premium's savings slice is written unrounded, so a holding can carry
+    a fraction of a cent. Rounding the sum would move that fraction and the
+    position would change by a cent more or less than the amount. The sum is
+    tidied to cents only when it already is one.
+    """
+    total = float(stored or 0) + cents_amount
+    nearest = round(total, 2)
+    return nearest if abs(nearest - total) < 1e-9 else total
+
+
+def credit_invested_deposit(
+    account: Dict[str, Any],
+    amount: Any,
+    index_pct: Any,
+    bonds_pct: Any,
+    crypto_pct: Any,
+) -> Optional[Dict[str, float]]:
+    """Land a deposit that is invested by the customer's mix.
+
+    The position grows by the amount and the unallocated cash stays as it
+    was, on either row shape. A flagged row takes the amount on its
+    holdings only, because a reader adds those to ``balance``. An older row
+    stores the position in ``balance``, so it takes the amount there and the
+    parts as the breakdown inside it.
+
+    Returns None, with the row unchanged, when the row or the amount cannot
+    be used. A stored figure that cannot be read raises before any line is
+    written.
+    """
+    if not isinstance(account, dict):
+        return None
+    credit = round(_safe_amount(amount), 2)
+    if credit <= 0:
+        return None
+    index, bonds, crypto = split_invested_amount(credit, index_pct, bonds_pct, crypto_pct)
+    with account_book_lock(account):
+        written = {
+            'index_balance': _add_whole_cents(account.get('index_balance'), index),
+            'bonds_balance': _add_whole_cents(account.get('bonds_balance'), bonds),
+            'crypto_balance': _add_whole_cents(account.get('crypto_balance'), crypto),
+        }
+        if not account.get('balance_is_unallocated_cash'):
+            written['balance'] = round(float(account.get('balance') or 0) + credit, 2)
+        account.update(written)
+        books = investment_books(account)
+    return {
+        'amount': credit,
+        'index': index,
+        'bonds': bonds,
+        'crypto': crypto,
+        'position': books['position'],
+        'cash': books['cash'],
+    }
 
 
 _algo_credit_locks: Dict[str, threading.RLock] = {}

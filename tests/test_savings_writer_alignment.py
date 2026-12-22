@@ -733,6 +733,337 @@ def test_legacy_total_is_not_added_to_its_own_breakdown():
     assert books["unallocated_cash"] is False
 
 
+def _cents(value):
+    return int(round(value * 100))
+
+
+@pytest.mark.parametrize("mix", [(60.0, 30.0, 10.0), (50.0, 50.0, 0.0), (33.33, 33.33, 33.34), (0.0, 0.0, 100.0),
+                                 (70.0, 0.0, 30.0), (0.0, 50.0, 50.0)])
+def test_an_invested_amount_is_divided_to_the_cent_and_no_part_is_negative(mix):
+    from services.savings_pipeline_service import split_invested_amount
+
+    for cents in list(range(100, 400)) + [1001, 3333, 99999, 100000000]:
+        amount = cents / 100.0
+        parts = split_invested_amount(amount, *mix)
+        assert sum(_cents(part) for part in parts) == cents, (amount, parts)
+        assert all(part >= 0 for part in parts), (amount, parts)
+        for part, percent in zip(parts, mix):
+            assert abs(part - amount * percent / 100.0) < 0.01 + 1e-9, (amount, parts)
+            if percent == 0:
+                assert part == 0.0, (amount, parts)
+
+
+@pytest.mark.parametrize("mix", [(150.0, -50.0, 0.0), (10000.0, 30.0, 10.0), (60.0, 30.0, 30.0), (0.0, 0.0, 0.0),
+                                 ("sixty", 30.0, 10.0), (None, None, None), (float("nan"), 30.0, 10.0)])
+def test_a_mix_that_is_not_three_percents_summing_to_100_is_divided_60_30_10(mix):
+    from services.savings_pipeline_service import split_invested_amount
+
+    assert split_invested_amount(200.0, *mix) == (120.0, 60.0, 20.0)
+
+
+def test_an_invested_deposit_raises_the_position_by_its_amount_on_either_row_shape():
+    from services.savings_pipeline_service import credit_invested_deposit
+
+    flagged = {"balance": 40.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0,
+               "balance_is_unallocated_cash": True}
+    older = {"balance": 50.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0,
+             "deposits": [{"amount": 10.0, "index_amount": 6.0, "bonds_amount": 3.0, "crypto_amount": 1.0}]}
+    assert investment_books(flagged)["position"] == investment_books(older)["position"] == 50.0
+
+    for row in (flagged, older):
+        landed = credit_invested_deposit(row, 5.0, 60.0, 30.0, 10.0)
+        assert landed == {"amount": 5.0, "index": 3.0, "bonds": 1.5, "crypto": 0.5, "position": 55.0, "cash": 40.0}
+        books = investment_books(row)
+        assert (books["cash"], books["invested"], books["position"]) == (40.0, 15.0, 55.0)
+
+    # The cash on a flagged row is not touched. An older row keeps its total in balance.
+    assert flagged["balance"] == 40.0 and older["balance"] == 55.0
+    assert "balance_is_unallocated_cash" not in older
+
+    # An older row reads the same after it is peeled as the flagged row does now.
+    older["deposits"].append({"amount": 5.0, "index_amount": 3.0, "bonds_amount": 1.5, "crypto_amount": 0.5})
+    mark_unallocated_cash(older)
+    for field in ("balance", "index_balance", "bonds_balance", "crypto_balance"):
+        assert older[field] == flagged[field], field
+
+
+def test_an_invested_deposit_does_not_move_the_fraction_of_a_cent_a_holding_carries():
+    """A premium's savings slice is written unrounded. Rounding it away would change the position by 4.99."""
+    from services.savings_pipeline_service import credit_invested_deposit
+
+    row = {"balance": 40.0, "index_balance": 6.004, "bonds_balance": 3.004, "crypto_balance": 1.004,
+           "balance_is_unallocated_cash": True}
+    assert investment_books(row)["position"] == 50.01
+
+    landed = credit_invested_deposit(row, 5.0, 60.0, 30.0, 10.0)
+
+    assert landed["position"] == investment_books(row)["position"] == 55.01
+    held = row["index_balance"] + row["bonds_balance"] + row["crypto_balance"]
+    assert abs(held - 15.012) < 1e-9
+    # A holding that is in whole cents stays in whole cents.
+    tidy = {"balance": 0.0, "index_balance": 0.1, "bonds_balance": 0.2, "crypto_balance": 0.7,
+            "balance_is_unallocated_cash": True}
+    credit_invested_deposit(tidy, 1.0, 20.0, 10.0, 70.0)
+    assert (tidy["index_balance"], tidy["bonds_balance"], tidy["crypto_balance"]) == (0.3, 0.3, 1.4)
+
+
+@pytest.mark.parametrize("amount", [0, -5.0, float("nan"), float("inf"), None, "ten", 0.004])
+def test_an_invested_deposit_that_has_no_amount_lands_nothing(amount):
+    from services.savings_pipeline_service import credit_invested_deposit
+
+    row = {"balance": 40.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0,
+           "balance_is_unallocated_cash": True}
+    before = dict(row)
+    assert credit_invested_deposit(row, amount, 60.0, 30.0, 10.0) is None
+    assert credit_invested_deposit(None, 5.0, 60.0, 30.0, 10.0) is None
+    assert row == before
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_an_invested_deposit_on_a_row_it_cannot_read_writes_none_of_it(flag):
+    from services.savings_pipeline_service import credit_invested_deposit
+
+    row = {"balance": 40.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": "unreadable"}
+    if flag:
+        row["balance_is_unallocated_cash"] = True
+    before = dict(row)
+    with pytest.raises(ValueError):
+        credit_invested_deposit(row, 5.0, 60.0, 30.0, 10.0)
+    assert row == before
+
+
+def _investment_deposit_books(portal, monkeypatch, customer_id, row, wallet=100.0):
+    _keep_injected_portal_state()
+    monkeypatch.setitem(portal.INVESTMENT_ACCOUNTS, customer_id, row)
+    monkeypatch.setitem(portal.HEALTH_WALLETS, customer_id, {"balance": wallet, "transactions": []})
+    monkeypatch.delitem(portal.CUSTOMER_ALLOCATIONS, customer_id, raising=False)
+    return _trade_session(portal, "phins_invdep_" + customer_id.lower(), "customer", customer_id)
+
+
+def _total_assets(customer_id, as_owner):
+    status, body = _post_json("/api/unified-payment/balances", {"customer_id": customer_id}, as_owner)
+    assert status == 200, body
+    return body["total_assets"], body["balances"]["investment"]
+
+
+def test_a_transfer_into_the_investment_account_is_counted_once(monkeypatch):
+    """A row whose ``balance`` is unallocated cash took the amount there and again on its holdings."""
+    import web_portal.server as portal
+
+    customer_id = "CUST-INVDEP-1"
+    row = {"balance": 40.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0,
+           "allocations": [], "balance_is_unallocated_cash": True}
+    as_owner = _investment_deposit_books(portal, monkeypatch, customer_id, row)
+    total_before, investment_before = _total_assets(customer_id, as_owner)
+    assert investment_before["balance"] == 50.0 and investment_before["cash_balance"] == 40.0
+    rows, record = [], portal.record_transaction
+
+    def recorded(**row):
+        rows.append(row)
+        return record(**row)
+
+    monkeypatch.setattr(portal, "record_transaction", recorded)
+
+    status, body = _post_json("/api/unified-payment/deposit", {
+        "customer_id": customer_id, "amount": 5.0, "destination": "investment",
+        "payment_method": "internal_transfer", "source_account": "health_wallet"}, as_owner)
+
+    assert status == 200 and body["success"] is True, body
+    assert portal.HEALTH_WALLETS[customer_id]["balance"] == 95.0
+    # The money is invested by the mix. The unallocated cash is not touched.
+    assert (row["balance"], row["index_balance"], row["bonds_balance"], row["crypto_balance"]) == (40.0, 9.0, 4.5, 1.5)
+    assert body["investment_allocation"] == {"index": 3.0, "bonds": 1.5, "crypto": 0.5}
+    assert body["destination_new_balance"] == 55.0
+    # The row had no deposit list. The deposit is still recorded, with the parts it landed as.
+    assert [(d["id"], d["amount"], d["index_amount"], d["bonds_amount"], d["crypto_amount"], d["source"])
+            for d in row["deposits"]] == [(body["transaction_id"], 5.0, 3.0, 1.5, 0.5, "health_wallet")]
+
+    total_after, investment_after = _total_assets(customer_id, as_owner)
+    assert investment_after["balance"] == 55.0 and investment_after["cash_balance"] == 40.0
+    # Moving money between a customer's own accounts does not change what they hold.
+    assert total_after == total_before
+    assert [(made["tx_type"], made["amount"], made["metadata"]["new_balance"]) for made in rows] == [
+        ("internal_transfer", 5.0, 55.0)]
+
+
+def test_a_card_deposit_into_the_investment_account_is_counted_once_in_the_customers_mix(monkeypatch):
+    import web_portal.server as portal
+
+    customer_id = "CUST-INVDEP-2"
+    row = {"balance": 0.0, "index_balance": 0.0, "bonds_balance": 0.0, "crypto_balance": 0.0,
+           "deposits": [], "balance_is_unallocated_cash": True}
+    as_owner = _investment_deposit_books(portal, monkeypatch, customer_id, row, wallet=0.0)
+    monkeypatch.setitem(portal.CUSTOMER_ALLOCATIONS, customer_id, {"index_pct": 50.0, "bonds_pct": 50.0,
+                                                                  "crypto_pct": 0.0})
+    total_before, _investment = _total_assets(customer_id, as_owner)
+
+    status, body = _post_json("/api/unified-payment/deposit", {
+        "customer_id": customer_id, "amount": 1.01, "destination": "investment",
+        "payment_method": "credit_card"}, as_owner)
+
+    assert status == 200 and body["success"] is True and body.get("status") == "completed", body
+    parts = body["investment_allocation"]
+    assert sorted([parts["index"], parts["bonds"]]) == [0.5, 0.51] and parts["crypto"] == 0.0
+    assert row["balance"] == 0.0 and row["crypto_balance"] == 0.0
+    assert _cents(row["index_balance"]) + _cents(row["bonds_balance"]) == 101
+    assert body["destination_new_balance"] == 1.01
+    total_after, investment_after = _total_assets(customer_id, as_owner)
+    assert investment_after["balance"] == 1.01
+    assert _cents(total_after) - _cents(total_before) == 101
+
+
+def test_a_transfer_into_an_older_investment_row_still_lands_in_its_total(monkeypatch):
+    import web_portal.server as portal
+
+    customer_id = "CUST-INVDEP-3"
+    row = {"balance": 50.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0, "deposits": []}
+    as_owner = _investment_deposit_books(portal, monkeypatch, customer_id, row)
+    total_before, _investment = _total_assets(customer_id, as_owner)
+
+    status, body = _post_json("/api/unified-payment/deposit", {
+        "customer_id": customer_id, "amount": 5.0, "destination": "investment",
+        "payment_method": "internal_transfer", "source_account": "health_wallet"}, as_owner)
+
+    assert status == 200 and body["success"] is True, body
+    assert (row["balance"], row["index_balance"], row["bonds_balance"], row["crypto_balance"]) == (55.0, 9.0, 4.5, 1.5)
+    assert "balance_is_unallocated_cash" not in row
+    assert body["destination_new_balance"] == 55.0
+    total_after, investment_after = _total_assets(customer_id, as_owner)
+    assert investment_after["balance"] == 55.0 and total_after == total_before
+
+
+def test_a_transfer_the_investment_row_cannot_take_goes_back_to_the_wallet(monkeypatch):
+    import web_portal.server as portal
+
+    customer_id = "CUST-INVDEP-6"
+    row = {"balance": 40.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": "unreadable",
+           "deposits": [], "balance_is_unallocated_cash": True}
+    as_owner = _investment_deposit_books(portal, monkeypatch, customer_id, row)
+    before = dict(row)
+    rows = []
+    monkeypatch.setattr(portal, "record_transaction", lambda **made: rows.append(made) or {})
+
+    status, body = _post_json("/api/unified-payment/deposit", {
+        "customer_id": customer_id, "amount": 5.0, "destination": "investment",
+        "payment_method": "internal_transfer", "source_account": "health_wallet"}, as_owner)
+
+    assert status == 500 and set(body) == {"error"}, body
+    assert portal.HEALTH_WALLETS[customer_id]["balance"] == 100.0
+    assert row == before and rows == []
+
+    # A credit that does not land opens no row for a customer who had none.
+    stranger = "CUST-INVDEP-7"
+    monkeypatch.delitem(portal.INVESTMENT_ACCOUNTS, stranger, raising=False)
+    import services.savings_pipeline_service as pipeline
+
+    monkeypatch.setattr(pipeline, "credit_invested_deposit", lambda *_row_and_amount: None)
+    as_stranger = _trade_session(portal, "phins_invdep_stranger", "customer", stranger)
+    status, body = _post_json("/api/unified-payment/deposit", {
+        "customer_id": stranger, "amount": 5.0, "destination": "investment",
+        "payment_method": "credit_card"}, as_stranger)
+    assert status == 500 and body == {"error": "Investment deposit was not credited"}, body
+    assert stranger not in portal.INVESTMENT_ACCOUNTS and rows == []
+
+
+def test_an_added_investment_deposit_is_counted_once(monkeypatch):
+    """``POST /api/customer/investment/deposit`` wrote the same two lines for one amount."""
+    import web_portal.server as portal
+
+    customer_id = "CUST-INVDEP-4"
+    row = {"balance": 40.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0,
+           "allocations": [], "balance_is_unallocated_cash": True}
+    as_owner = _investment_deposit_books(portal, monkeypatch, customer_id, row)
+    request = {"customer_id": customer_id, "amount": 20.0, "deposit_type": "additional_savings"}
+    rows, record = [], portal.record_transaction
+
+    def recorded(**made):
+        rows.append(made)
+        return record(**made)
+
+    monkeypatch.setattr(portal, "record_transaction", recorded)
+
+    status, body = _post_json("/api/customer/investment/deposit", request, as_owner)
+
+    assert status == 200 and body["success"] is True, body
+    assert [(made["tx_type"], made["amount"], made["metadata"]["new_balance"]) for made in rows] == [
+        ("investment_deposit", 20.0, 70.0)]
+    assert (row["balance"], row["index_balance"], row["bonds_balance"], row["crypto_balance"]) == (40.0, 18.0, 9.0, 3.0)
+    assert body["investment_breakdown"] == {"index": 12.0, "bonds": 6.0, "crypto": 2.0}
+    assert body["account_balance"] == 70.0
+    assert body["account_details"] == {"index_balance": 18.0, "bonds_balance": 9.0, "crypto_balance": 3.0}
+    assert [(d["amount"], d["index_amount"], d["bonds_amount"], d["crypto_amount"]) for d in row["deposits"]] == [
+        (20.0, 12.0, 6.0, 2.0)]
+    status, account = _post_json("/api/customer/investment/account", {"customer_id": customer_id}, as_owner)
+    assert status == 200 and (account["total_balance"], account["cash_balance"]) == (70.0, 40.0), account
+    _total, investment = _total_assets(customer_id, as_owner)
+    assert investment["balance"] == 70.0 and investment["cash_balance"] == 40.0
+
+    # An amount that is not a number lands nothing.
+    before = {key: value for key, value in row.items() if key != "deposits"}
+    deposits_before = len(row["deposits"])
+    status, body = _post_json("/api/customer/investment/deposit", dict(request, amount=float("nan")), as_owner)
+    assert status == 400 and set(body) == {"error"}, body
+    assert {key: value for key, value in row.items() if key != "deposits"} == before
+    assert len(row["deposits"]) == deposits_before and len(rows) == 1
+
+    # And it opens no row for a customer who had none.
+    stranger = "CUST-INVDEP-8"
+    monkeypatch.delitem(portal.INVESTMENT_ACCOUNTS, stranger, raising=False)
+    as_stranger = _trade_session(portal, "phins_invdep_added_stranger", "customer", stranger)
+    status, body = _post_json("/api/customer/investment/deposit",
+                              {"customer_id": stranger, "amount": float("nan")}, as_stranger)
+    assert status == 400 and set(body) == {"error"}, body
+    assert stranger not in portal.INVESTMENT_ACCOUNTS and len(rows) == 1
+
+
+def test_an_added_investment_deposit_on_an_older_row_still_lands_in_its_total(monkeypatch):
+    import web_portal.server as portal
+
+    customer_id = "CUST-INVDEP-5"
+    row = {"balance": 50.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0, "deposits": []}
+    as_owner = _investment_deposit_books(portal, monkeypatch, customer_id, row)
+
+    status, body = _post_json("/api/customer/investment/deposit", {
+        "customer_id": customer_id, "amount": 20.0, "deposit_type": "additional_savings"}, as_owner)
+
+    assert status == 200 and body["success"] is True, body
+    assert (row["balance"], row["index_balance"], row["bonds_balance"], row["crypto_balance"]) == (70.0, 18.0, 9.0, 3.0)
+    assert body["account_balance"] == 70.0
+
+
+def test_an_added_investment_deposit_is_recorded_at_the_amount_that_was_credited(monkeypatch):
+    """The credit is in whole cents. The deposit row and the ledger row say the same amount."""
+    import web_portal.server as portal
+
+    customer_id = "CUST-INVDEP-10"
+    row = {"balance": 40.0, "index_balance": 6.0, "bonds_balance": 3.0, "crypto_balance": 1.0,
+           "deposits": [], "balance_is_unallocated_cash": True}
+    as_owner = _investment_deposit_books(portal, monkeypatch, customer_id, row)
+    rows, record = [], portal.record_transaction
+
+    def recorded(**made):
+        rows.append(made)
+        return record(**made)
+
+    monkeypatch.setattr(portal, "record_transaction", recorded)
+
+    status, body = _post_json("/api/customer/investment/deposit",
+                              {"customer_id": customer_id, "amount": 20.014}, as_owner)
+
+    assert status == 200 and body["success"] is True, body
+    assert body["account_balance"] == 70.01 and body["deposit"]["amount"] == 20.01
+    assert [d["amount"] for d in row["deposits"]] == [20.01]
+    assert [(made["amount"], made["metadata"]["new_balance"]) for made in rows] == [(20.01, 70.01)]
+    parts = body["investment_breakdown"]
+    assert _cents(parts["index"]) + _cents(parts["bonds"]) + _cents(parts["crypto"]) == 2001
+
+    # Less than a cent is not a deposit.
+    status, body = _post_json("/api/customer/investment/deposit",
+                              {"customer_id": customer_id, "amount": 0.004}, as_owner)
+    assert status == 400 and set(body) == {"error"}, body
+    assert len(row["deposits"]) == 1 and len(rows) == 1
+
+
 def test_withdrawal_takes_flagged_cash_before_holdings():
     account = {
         "balance": 100.0,
