@@ -8672,6 +8672,8 @@ def test_a_bill_is_credited_once_however_often_it_is_checked(monkeypatch):
     first = bills["first"]
     callers = _payment_gate_sessions(portal, owner, other)
     marks = []
+    # The server's own service sends the record on the bill to the next save.
+    assert service.on_bill_credited is portal.mark_ledger_dirty
     monkeypatch.setattr(service, "on_bill_credited", lambda: marks.append(1))
 
     def balance():
@@ -8727,7 +8729,8 @@ def test_a_bill_is_credited_once_however_often_it_is_checked(monkeypatch):
         assert sum(row[2] for row in _credit_rows(portal, owner)) == 21.5
 
         # A record that cannot be read issues nothing, is left as it is, and is reported.
-        for unreadable in ("15", {"overpayment": "a lot"}, {"overpayment": -1}, {"overpayment": float("inf")}):
+        for unreadable in ("15", 0, [15.0], {"overpayment": "a lot"}, {"overpayment": -1},
+                           {"overpayment": float("inf")}):
             portal.BILLING[bills["theirs"]] = dict(portal.BILLING[bills["theirs"]], credit_issued=unreadable)
             found = service.validate_customer_billing(other, auto_create_credits=True).to_dict()
             assert found["is_valid"] is False and "no credit was issued" in found["errors"][-1], (unreadable, found)
