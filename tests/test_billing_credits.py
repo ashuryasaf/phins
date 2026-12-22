@@ -808,7 +808,15 @@ class TestBillingCreditService:
         # A spend that is refused changes nothing, so nothing is stored.
         assert credit_service.withdraw_credit('CUST-001', 10_000.00)['success'] is False
 
-        assert [free for free, _actions in seen] == [[True, True, True, True]] * 5
+        # The credit lock is free for every store. A transfer keeps the wallet
+        # row, and an apply keeps the bill, until that store has finished.
+        assert [free for free, _actions in seen] == [
+            [True, True, True, True],
+            [True, True, True, True],
+            [True, True, True, False],
+            [True, False, True, True],
+            [True, True, True, True],
+        ]
         assert [actions[-1] for _free, actions in seen] == [
             'create', 'withdraw', 'transfer_to_wallet', 'apply_to_bill', 'create']
 
@@ -937,6 +945,37 @@ class TestBillingCreditService:
         assert found.credits_detected[0]['issued'] == 10.0 and len(credit_service._credits) == 3
         assert billing_data['BILL-002']['credit_issued'] == {'overpayment': 80.0}
         assert credit_service.create_credit('CUST-001', 5.00, CreditType.LOYALTY, 'Still issued').credit_id
+
+    def test_a_spend_that_is_not_stored_is_put_back(self, credit_service, billing_data, health_wallets):
+        """A failed store used to leave the bill paid and the credit spent only in memory."""
+        from services.billing_credit_service import CreditType, NOT_STORED
+
+        credit_service._notify_credit_available = lambda *args, **kwargs: None
+        credit_service.create_credit('CUST-001', 40.00, CreditType.OVERPAYMENT, 'Spend')
+        credit_service.store_book = lambda: False
+        before_credit = credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance']
+        before_bill = dict(billing_data['BILL-001'])
+        before_wallet = dict(health_wallets['CUST-001'])
+        before_wallet['transactions'] = list(health_wallets['CUST-001']['transactions'])
+        before_tx = list(credit_service._credit_transactions)
+
+        withdrawn = credit_service.withdraw_credit('CUST-001', 5.00)
+        transferred = credit_service.transfer_to_wallet('CUST-001', 5.00)
+        applied = credit_service.apply_to_bill('CUST-001', 'BILL-001', 5.00)
+
+        assert withdrawn == {'success': False, 'error': NOT_STORED}
+        assert transferred == {'success': False, 'error': NOT_STORED}
+        assert applied == {'success': False, 'error': NOT_STORED}
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == before_credit
+        assert billing_data['BILL-001'] == before_bill
+        assert health_wallets['CUST-001']['balance'] == before_wallet['balance']
+        assert health_wallets['CUST-001']['transactions'] == before_wallet['transactions']
+        assert credit_service._credit_transactions == before_tx
+
+        credit_service.store_book = lambda: True
+        assert credit_service.apply_to_bill('CUST-001', 'BILL-001', 5.00)['success']
+        assert billing_data['BILL-001']['amount_paid'] == 5.00
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == before_credit - 5.00
 
 
 class TestBillingCreditIntegration:

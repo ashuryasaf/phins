@@ -2008,14 +2008,19 @@ referenced files, commands, paths, and ports still exist.
   database copy, and a copy that is not `ok` leaves the bill unmarked for a
   later check. With `ENABLE_LEDGER_PERSISTENCE` off the book stays in
   memory. Lock order: the bill lock (`named_row_lock("bill:<id>")`), then
-  the wallet row, then the credit `_lock`; the save takes its own lock and
-  then `_lock`. Do not store the book, call `on_bill_credited`, or notify
-  while holding any of them. A bill is deleted only through
+  the wallet row, then the money unit, then the credit `_lock`; the save
+  takes its own lock and then `_lock`. Issuance stores the book, marks the
+  bill, and notifies only after those locks are released. A spend releases
+  the credit lock before the store and keeps the bill or wallet lock until
+  the store finishes. Do not call `on_bill_credited` or notify while
+  holding any of them. A bill is deleted only through
   `_remove_bill` (the bill lock), so a writer that read it does not put it
   back. A spend is refused unless the amount is a positive, finite number;
   a transfer goes to the health wallet only and takes no credit when the
-  wallet is not credited. A spend is not one database transaction with the
-  bill or wallet it moves.
+  wallet is not credited. A spend stores the credit book with the bill or
+  the wallet it moves: with the database on, both are one transaction, and
+  a store that fails puts the credit back and leaves the bill or wallet as
+  it was. A withdrawal is refused the same way when the book is not stored.
   The unified-payment routes take the customer from the request body.
   `POST /api/unified-payment/deposit` calls
   `_enforce_customer_write(..., allow_staff=False)` before any money moves,

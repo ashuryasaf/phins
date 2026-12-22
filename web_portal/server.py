@@ -10291,6 +10291,16 @@ def _credit_records_health() -> Dict[str, Any]:
     }
 
 
+def _credit_spend_status(result: Dict[str, Any]) -> int:
+    """200 when the spend is stored, 503 when the book was not stored, else 400."""
+    if result.get('success'):
+        return 200
+    from services.billing_credit_service import NOT_STORED
+    if result.get('error') == NOT_STORED:
+        return 503
+    return 400
+
+
 def _credit_book_copy_stored() -> bool:
     """Whether the save just made left the credit book where a restart reads it.
 
@@ -10311,17 +10321,48 @@ def _credit_book_copy_stored() -> bool:
 def _store_credit_book() -> bool:
     """Save the snapshot after a billing credit was issued or spent.
 
-    The change is already on the book. A bill is marked as credited only
-    after this says the book is stored. A save that fails leaves the books
-    marked for the next save; it does not undo the change or fail the request.
+    Issuance marks the bill only after this says the book is stored. A spend
+    puts the credit back, and the bill or wallet with it, when this is false.
+    Inside a money unit the snapshot file is not written: a rollback would
+    leave the file showing a spend the database undid. The database copy is
+    written on the unit's session, and the file is saved after the unit commits.
     """
     try:
+        unit = _open_money_unit()
+        if unit is not None:
+            return _store_credit_book_in_unit(unit)
         if save_ledger_data(force_db=True) and _credit_book_copy_stored():
             return True
     except Exception as exc:
         print(f"[PERSISTENCE] Billing credit book not stored: {type(exc).__name__}")
     mark_ledger_dirty()
     return False
+
+
+def _store_credit_book_in_unit(unit) -> bool:
+    """Write the spent credit book into the open money unit.
+
+    The file waits until the unit has committed. When the database copy is
+    the restart source, that copy has to land in this transaction. When there
+    is no database copy, the file is written now and rewritten if the unit
+    rolls back.
+    """
+    if not PERSISTENCE_ENABLED:
+        return True
+    frozen = []
+    if not _save_ledger_data_file(False, frozen, write_file=False) or not frozen:
+        return False
+    snapshot = frozen[0]
+    store = _ledger_snapshot_store
+    if store is not None and store.enabled:
+        outcome = store.offer(snapshot, force=True)
+        if outcome != 'written':
+            return False
+        _save_ledger_after_unit(unit, wait=True, force_db=True)
+        return True
+    # No database copy: the file is the only place a restart reads. Write it
+    # now. If the unit rolls back, the spend puts the book back and saves again.
+    return bool(_save_ledger_data_file(False, [], write_file=True))
 
 
 def _remove_bill(bill_id: str) -> bool:
@@ -10877,6 +10918,7 @@ def _save_ledger_data_file(
     _snapshot_out: list,
     *,
     fiduciary_books: Optional[Dict[str, Any]] = None,
+    write_file: bool = True,
 ):
     global _persistence_dirty, _trading_records_stored_digest
     # The design document has its own checksummed row. Seal it even when the
@@ -11021,6 +11063,10 @@ def _save_ledger_data_file(
             if snapshot is None:
                 raise freeze_err or RuntimeError("ledger snapshot failed")
             _snapshot_out.append(snapshot)
+            if not write_file:
+                # The caller stores this freeze in the open unit. The file
+                # is written after that unit commits.
+                return True
             temp_file = LEDGER_PERSISTENCE_FILE + '.tmp'
             with open(temp_file, 'w') as f:
                 json.dump(snapshot, f, default=str, indent=2)
@@ -70473,7 +70519,7 @@ For claims or questions, please contact:
                         metadata={'withdrawal_id': result.get('withdrawal_id')}
                     )
                 
-                self._set_json_headers(200 if result.get('success') else 400)
+                self._set_json_headers(_credit_spend_status(result))
                 self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
             except Exception as e:
                 self._set_json_headers(500)
@@ -70530,7 +70576,7 @@ For claims or questions, please contact:
                         metadata={'transfer_id': result.get('transfer_id'), 'wallet_type': wallet_type}
                     )
                 
-                self._set_json_headers(200 if result.get('success') else 400)
+                self._set_json_headers(_credit_spend_status(result))
                 self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
             except Exception as e:
                 self._set_json_headers(500)
@@ -70591,7 +70637,7 @@ For claims or questions, please contact:
                         metadata={'bill_id': bill_id, 'apply_id': result.get('apply_id')}
                     )
                 
-                self._set_json_headers(200 if result.get('success') else 400)
+                self._set_json_headers(_credit_spend_status(result))
                 self.wfile.write(json.dumps(result, default=str).encode('utf-8'))
             except Exception as e:
                 self._set_json_headers(500)
