@@ -10324,6 +10324,21 @@ def _store_credit_book() -> bool:
     return False
 
 
+def _remove_bill(bill_id: str) -> bool:
+    """Take a bill off the billing book. Says whether there was one.
+
+    A payment, a credit applied to the bill, and the credit check read a
+    bill and write it back under that bill's lock. The delete takes the
+    same lock, so none of them puts back a bill deleted between their read
+    and their write. No holder of a bill lock waits for ``STATE_LOCK``,
+    which the callers of this hold.
+    """
+    from services.savings_pipeline_service import named_row_lock
+
+    with named_row_lock(f"bill:{bill_id}"):
+        return BILLING.pop(bill_id, None) is not None
+
+
 def verify_persistence_writable() -> bool:
     """Probe the ledger persistence path at startup.
 
@@ -45274,8 +45289,8 @@ For claims or questions, please contact:
                         cust_id = bill.get('customer_id', '')
                         is_test_bill = looks_like_demo_text(bill.get('description', ''))
                         
-                        if is_test_bill and cust_id not in PROTECTED_CUSTOMERS and cust_id not in sandbox_snapshot:
-                            del BILLING[bill_id]
+                        if (is_test_bill and cust_id not in PROTECTED_CUSTOMERS and cust_id not in sandbox_snapshot
+                                and _remove_bill(bill_id)):
                             cleanup_results['demo_bills_removed'] += 1
                             cleanup_results['details'].append(f"Removed test bill: {bill_id}")
                     
@@ -45312,8 +45327,7 @@ For claims or questions, please contact:
                             del CLAIMS[clm_id]
                             cleanup_results['sandbox_claims_deleted'] += 1
                     for bill_id, bill in list(BILLING.items()):
-                        if _is_sandbox_record(bill_id, bill):
-                            del BILLING[bill_id]
+                        if _is_sandbox_record(bill_id, bill) and _remove_bill(bill_id):
                             cleanup_results['sandbox_bills_deleted'] += 1
                     for uw_id, uw in list(UNDERWRITING_APPLICATIONS.items()):
                         if _is_sandbox_record(uw_id, uw):
@@ -57060,7 +57074,11 @@ For claims or questions, please contact:
                     CLAIMS.clear()
                     CUSTOMERS.clear()
                     UNDERWRITING_APPLICATIONS.clear()
-                    BILLING.clear()
+                    # One bill at a time, under its lock. A preserved bill stays
+                    # on the book throughout.
+                    for _reset_bill_id in list(BILLING.keys()):
+                        if _reset_bill_id not in preserved_billing:
+                            _remove_bill(_reset_bill_id)
                     ACTUARIAL_TABLES.clear()
                     TOKEN_REGISTRY.clear()
                     
@@ -57552,7 +57570,7 @@ For claims or questions, please contact:
                     # 4. Remove all bills for this customer
                     bills_to_remove = [bid for bid, b in BILLING.items() if b.get('customer_id') == customer_id]
                     for bid in bills_to_remove:
-                        if BILLING.pop(bid, None) is not None:
+                        if _remove_bill(bid):
                             result['removed']['bills'] += 1
                     
                     # 5. Reset investment accounts (set balance to 0)

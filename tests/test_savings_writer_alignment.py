@@ -9134,7 +9134,7 @@ def test_a_credit_route_refuses_an_amount_or_a_wallet_that_moves_nothing(monkeyp
             return copy.deepcopy((
                 [credit.to_dict() for credit in service._credits.values() if credit.customer_id == owner],
                 [row for row in service._credit_transactions if row["customer_id"] == owner],
-                portal.HEALTH_WALLETS[owner], portal.BILLING[bills["first"]]))
+                dict(portal.HEALTH_WALLETS[owner]), dict(portal.BILLING[bills["first"]])))
 
         before = books()
         for route, extra in (
@@ -9165,6 +9165,75 @@ def test_a_credit_route_refuses_an_amount_or_a_wallet_that_moves_nothing(monkeyp
     finally:
         _close_payment_gate_sessions(portal)
         _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_bill_is_deleted_under_its_lock_so_a_writer_that_read_it_does_not_put_it_back(monkeypatch):
+    """The delete took no lock, so it could land between a credit check's read of the bill and its write."""
+    import threading
+    from decimal import Decimal
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+    from services.savings_pipeline_service import named_row_lock
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    keep, default = "CUST-RESET-LOCK-1", "CUST-ASAF-001"
+    added = _reset_books(portal, keep, default)
+    admin = _trade_session(portal, "phins_reset_lock_admin", "admin")
+    monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: True)
+    service = portal.billing_credit_service
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    bill_id, other_bill = "BILL-RESET-GATE-1", "BILL-RESET-GATE-2"
+    answers = []
+
+    def reset():
+        answers.append(_post_json(RESET_ROUTE, {"customer_id": keep}, headers=admin))
+
+    try:
+        # A writer holds the bill's lock: the reset waits for it and the bill is still on the book.
+        with named_row_lock(f"bill:{bill_id}"):
+            running = threading.Thread(target=reset)
+            running.start()
+            running.join(1.0)
+            assert running.is_alive() and answers == [] and bill_id in portal.BILLING
+            assert service._write_bill_credit_mark(bill_id, CreditType.OVERPAYMENT, Decimal("5.00")) is not None
+        running.join(30)
+        assert answers[0][0] == 200 and answers[0][1]["removed"]["bills"] == 1, answers
+        assert bill_id not in portal.BILLING and other_bill in portal.BILLING
+
+        # After the delete a writer finds no bill and writes none.
+        assert service._write_bill_credit_mark(bill_id, CreditType.OVERPAYMENT, Decimal("5.00")) is None
+        assert service.apply_to_bill(keep, bill_id) == {"success": False, "error": "Bill not found"}
+        assert bill_id not in portal.BILLING
+
+        # The helper every delete goes through waits the same way, and says whether there was a bill.
+        with named_row_lock(f"bill:{other_bill}"):
+            removed = []
+            running = threading.Thread(target=lambda: removed.append(portal._remove_bill(other_bill)))
+            running.start()
+            running.join(0.5)
+            assert running.is_alive() and other_bill in portal.BILLING
+        running.join(30)
+        assert removed == [True] and other_bill not in portal.BILLING
+        assert portal._remove_bill(other_bill) is False
+    finally:
+        portal.SESSIONS.pop("phins_reset_lock_admin", None)
+        _drop_reset_books(portal, keep, added)
+
+
+def test_no_bill_is_deleted_without_its_lock():
+    """Every delete of a bill in the portal goes through the helper that takes the bill lock."""
+    import re
+    from pathlib import Path
+
+    import web_portal.server as portal
+
+    source = Path(portal.__file__).read_text()
+    deletes = re.findall(r"del BILLING\[|BILLING\.(?:pop|popitem|clear)\(", source)
+    assert deletes == ["BILLING.pop("], deletes
+    helper = source[source.index("def _remove_bill("):source.index("def verify_persistence_writable(")]
+    assert 'named_row_lock(f"bill:{bill_id}")' in helper and "BILLING.pop(bill_id, None)" in helper
 
 
 def test_a_bill_is_created_only_by_staff(monkeypatch):
