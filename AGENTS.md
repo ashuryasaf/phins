@@ -1931,6 +1931,15 @@ referenced files, commands, paths, and ports still exist.
   is `/trading-terminal.html` (`ADMIN_OPEN_CUSTOMER_PAGES`): it trades the
   platform's broker account and its order routes need an admin session, so
   admin opens it too. Other staff roles do not.
+  The unified-payment routes take the customer from the request body.
+  `POST /api/unified-payment/deposit` calls
+  `_enforce_customer_write(..., allow_staff=False)` before any money moves,
+  and a `bill_id` it names must be that customer's bill (403).
+  `POST /api/unified-payment/balances`, `/validate`, and `/history` call
+  `_enforce_customer_read`: 401 with no session outside test mode, then
+  `authorize_customer_data`, so the customer reads their own and the
+  `CUSTOMER_BOOK_READ_ROLES` read any. `GET /api/balance/nft-tokens` makes
+  the `authorize_customer_data` check the other `/api/balance/` reads make.
   The algo desk trade routes (`POST /api/portfolio/trade`, `/buy`, `/sell`,
   and the manual `POST /api/algo/trade`) take the book from the request
   body, so each one calls `_enforce_customer_write(..., allow_staff=False)`

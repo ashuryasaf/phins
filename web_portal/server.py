@@ -26952,6 +26952,33 @@ class PortalHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
         return False
 
+    def _enforce_customer_read(self, target_customer_id: Any, resource: str = 'account') -> bool:
+        """Guard a read of one customer's money that names the customer in the body.
+
+        The customer reads their own, and the staff roles that read a
+        customer's book read any (``authorize_customer_data``). Authentication
+        is required outside test mode; a tokenless test-mode probe stays
+        allowed, as on ``_enforce_customer_write``.
+
+        Returns ``True`` if the request may proceed. On denial the 401/403
+        JSON response has been written.
+        """
+        session = self._get_session()
+        if not session:
+            if PHINS_TEST_MODE:
+                return True
+            self._set_json_headers(401)
+            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+            return False
+        authorized, _resolved, error = authorize_customer_data(
+            session, target_customer_id or None, resource
+        )
+        if not authorized:
+            self._set_json_headers(403)
+            self.wfile.write(json.dumps({'error': error}).encode('utf-8'))
+            return False
+        return True
+
     def _resolve_reports_user_context(
         self,
         session: Dict[str, Any]
@@ -40478,8 +40505,17 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps({'error': 'Unified balance service unavailable'}).encode('utf-8'))
                 return
             
-            customer_id = qs.get('customer_id', [''])[0]
+            requested_customer_id = qs.get('customer_id', [''])[0]
             limit = int(qs.get('limit', ['100'])[0])
+
+            # SECURITY: Enforce customer data isolation
+            authorized, customer_id, error = authorize_customer_data(
+                session, requested_customer_id, 'NFT tokens'
+            )
+            if not authorized:
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': error}).encode('utf-8'))
+                return
             
             if not customer_id:
                 self._set_json_headers(400)
@@ -63181,6 +63217,12 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
                     return
+
+                # SECURITY: the customer comes from the body, and the route
+                # credits, debits, and moves that customer's money. Only that
+                # customer calls it.
+                if not self._enforce_customer_write(customer_id, 'accounts', allow_staff=False):
+                    return
                 
                 if amount < 1 or amount > 1000000:
                     self._set_json_headers(400)
@@ -63198,6 +63240,18 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': f'Invalid payment method. Must be one of: {valid_methods}'}).encode('utf-8'))
                     return
+
+                # SECURITY: a named bill is settled under this customer's
+                # ledger and its savings part lands in their pipeline, so it
+                # must be their bill. Asked before any money moves.
+                if destination == 'premium' and data.get('bill_id'):
+                    named_bill = BILLING.get(data.get('bill_id'))
+                    if named_bill is not None and str(named_bill.get('customer_id') or '') != str(customer_id):
+                        self._set_json_headers(403)
+                        self.wfile.write(json.dumps(
+                            {'error': 'Access denied - you can only pay your own bill'}
+                        ).encode('utf-8'))
+                        return
                 
                 # Initialize result
                 payment_result = {
@@ -63717,6 +63771,11 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
                     return
+
+                # SECURITY: balances are read by the customer they belong to,
+                # and by the staff roles that read a customer's book.
+                if not self._enforce_customer_read(customer_id, 'account balances'):
+                    return
                 
                 # Get all account balances
                 wallet = HEALTH_WALLETS.get(customer_id, {})
@@ -63812,6 +63871,11 @@ For claims or questions, please contact:
                 destination = data.get('destination')
                 payment_method = data.get('payment_method')
                 source_account = data.get('source_account')
+
+                # SECURITY: the answer carries the source account's balance,
+                # so it has the same readers as the balances.
+                if not self._enforce_customer_read(customer_id, 'account balances'):
+                    return
                 
                 validation = {
                     'valid': True,
@@ -63876,6 +63940,11 @@ For claims or questions, please contact:
                 if not customer_id:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
+                    return
+
+                # SECURITY: a customer's transactions are read by that
+                # customer, and by the staff roles that read a customer's book.
+                if not self._enforce_customer_read(customer_id, 'transactions'):
                     return
                 
                 # Get all transactions for customer

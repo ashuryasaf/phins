@@ -5838,6 +5838,236 @@ def test_non_string_signal_id_is_rejected_before_creating_an_order(monkeypatch):
             portal.TRANSACTION_LEDGER.pop(key, None)
 
 
+PAYMENT_GATE_ROLES = (("owner", "customer"), ("other", "customer"), ("blank", "customer"), ("admin", "admin"),
+                      ("accountant", "accountant"), ("actuary", "actuary"), ("agent", "agent"))
+
+
+def _payment_gate_sessions(portal, owner, other):
+    """One session per caller: the customer, another customer, a customer with no row, and four staff roles."""
+    holders = {"owner": owner, "other": other}
+    return {name: _trade_session(portal, f"phins_pay_{name}", role, holders.get(name))
+            for name, role in PAYMENT_GATE_ROLES}
+
+
+def _close_payment_gate_sessions(portal):
+    for name, _role in PAYMENT_GATE_ROLES:
+        portal.SESSIONS.pop(f"phins_pay_{name}", None)
+
+
+def _payment_gate_money(monkeypatch, portal, owner, other):
+    """A wallet, an investment row, and one outstanding bill for each of the two customers."""
+    bills = {}
+    for number, customer_id in enumerate((owner, other), start=1):
+        monkeypatch.setitem(portal.HEALTH_WALLETS, customer_id, {"balance": 300.0, "transactions": []})
+        monkeypatch.setitem(portal.INVESTMENT_ACCOUNTS, customer_id, {
+            "balance": 0.0, "deposits": [], "balance_is_unallocated_cash": True})
+        bills[customer_id] = f"BILL-PAY-GATE-{number}"
+        monkeypatch.setitem(portal.BILLING, bills[customer_id], {
+            "id": bills[customer_id], "customer_id": customer_id, "amount": 40.0, "amount_paid": 0,
+            "status": "outstanding"})
+    return bills
+
+
+def test_a_unified_payment_is_made_only_by_the_customer_it_names(monkeypatch):
+    import copy
+
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-PAY-GATE-1", "CUST-PAY-GATE-2"
+    bills = _payment_gate_money(monkeypatch, portal, owner, other)
+    callers = _payment_gate_sessions(portal, owner, other)
+    rows, record = [], portal.record_transaction
+
+    def _recorded(customer_id, tx_type, amount, *args, **kwargs):
+        rows.append((customer_id, tx_type, amount))
+        return record(customer_id, tx_type, amount, *args, **kwargs)
+
+    monkeypatch.setattr(portal, "record_transaction", _recorded)
+
+    def books():
+        return copy.deepcopy((
+            {cid: dict(portal.HEALTH_WALLETS[cid]) for cid in (owner, other)},
+            {cid: dict(portal.INVESTMENT_ACCOUNTS[cid]) for cid in (owner, other)},
+            {bill_id: dict(portal.BILLING[bill_id]) for bill_id in bills.values()}))
+
+    as_opened = books()
+    path = "/api/unified-payment/deposit"
+    payments = (
+        {"amount": 50.0, "destination": "investment", "payment_method": "internal_transfer",
+         "source_account": "health_wallet"},
+        {"amount": 50.0, "destination": "health_wallet", "payment_method": "credit_card"},
+        {"amount": 40.0, "destination": "premium", "payment_method": "internal_transfer",
+         "source_account": "health_wallet", "bill_id": bills[owner]},
+    )
+    try:
+        for payment in payments:
+            named = dict(payment, customer_id=owner)
+            for caller in ("other", "blank"):
+                status, body = _post_json(path, named, headers=callers[caller])
+                assert (status, body) == (
+                    403, {"error": "Access denied - you can only modify your own accounts"}), (caller, payment)
+            # The route is customer-private: no staff role makes a customer's payment.
+            for caller in ("admin", "accountant", "actuary", "agent"):
+                status, body = _post_json(path, named, headers=callers[caller])
+                assert (status, body) == (403, {"error": "Access denied"}), (caller, payment)
+            # A customer nobody holds is refused the same way.
+            status, body = _post_json(path, dict(payment, customer_id="CUST-NOT-THERE"), headers=callers["other"])
+            assert (status, body) == (
+                403, {"error": "Access denied - you can only modify your own accounts"}), payment
+        assert books() == as_opened and rows == []
+
+        # A bill is paid by the customer it was issued to, and is asked about before the wallet is debited.
+        theirs = dict(payments[2], customer_id=owner, bill_id=bills[other])
+        status, body = _post_json(path, theirs, headers=callers["owner"])
+        assert (status, body) == (403, {"error": "Access denied - you can only pay your own bill"})
+        assert books() == as_opened and rows == []
+
+        # Signed out, outside test mode: nobody is told whether the customer exists.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for customer_id in (owner, "CUST-NOT-THERE"):
+            status, body = _post_json(path, dict(payments[0], customer_id=customer_id))
+            assert (status, body) == (401, {"error": "Unauthorized"}), customer_id
+        # A request that names no customer is answered as before.
+        status, body = _post_json(path, dict(payments[0], customer_id=""), headers=callers["owner"])
+        assert (status, body) == (400, {"error": "customer_id required"})
+        assert books() == as_opened and rows == []
+
+        # The customer moves their own money and pays their own bill.
+        status, body = _post_json(path, dict(payments[0], customer_id=owner), headers=callers["owner"])
+        assert status == 200 and body["success"] is True, body
+        assert portal.HEALTH_WALLETS[owner]["balance"] == 250.0
+        status, body = _post_json(path, dict(payments[2], customer_id=owner), headers=callers["owner"])
+        assert status == 200 and (body["bill_id"], body["bill_status"]) == (bills[owner], "paid"), body
+        assert portal.HEALTH_WALLETS[owner]["balance"] == 210.0
+        assert rows and {customer_id for customer_id, _type, _amount in rows} == {owner}
+        # The other customer's wallet, investment row, and bill are as they were.
+        now = books()
+        assert [part[other] for part in now[:2]] == [part[other] for part in as_opened[:2]]
+        assert now[2][bills[other]] == as_opened[2][bills[other]]
+    finally:
+        _close_payment_gate_sessions(portal)
+        if portal.unified_balance_enabled:
+            for customer_id in (owner, other):
+                portal.unified_balance_service.algo_trading_balances.pop(customer_id, None)
+
+
+def test_unified_payment_balances_are_read_by_their_customer_and_by_staff_who_read_the_book(monkeypatch):
+    import copy
+
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-PAY-GATE-1", "CUST-PAY-GATE-2"
+    _payment_gate_money(monkeypatch, portal, owner, other)
+    callers = _payment_gate_sessions(portal, owner, other)
+    for number, customer_id in enumerate((owner, other), start=1):
+        monkeypatch.setitem(portal.TRANSACTION_LEDGER, f"TX-PAY-GATE-{number}", {
+            "id": f"TX-PAY-GATE-{number}", "customer_id": customer_id, "type": "deposit", "amount": 300.0,
+            "timestamp": "2026-12-22T08:00:00"})
+    asked = {"customer_id": owner, "amount": 20.0, "destination": "investment",
+             "payment_method": "internal_transfer", "source_account": "health_wallet"}
+    reads = (("/api/unified-payment/balances", "account balances"),
+             ("/api/unified-payment/validate", "account balances"),
+             ("/api/unified-payment/history", "transactions"))
+
+    def answered(path, status, body):
+        assert status == 200, (path, body)
+        if path.endswith("/balances"):
+            assert (body["customer_id"], body["balances"]["health_wallet"]["balance"]) == (owner, 300.0), body
+        elif path.endswith("/validate"):
+            assert (body["valid"], body["source_balance"]) == (True, 300.0), body
+        else:
+            assert [row["id"] for row in body["transactions"]] == ["TX-PAY-GATE-1"], body
+
+    as_opened = copy.deepcopy((dict(portal.HEALTH_WALLETS[owner]), dict(portal.INVESTMENT_ACCOUNTS[owner])))
+    try:
+        for path, resource in reads:
+            status, body = _post_json(path, asked, headers=callers["other"])
+            assert (status, body) == (
+                403, {"error": f"Access denied - you can only access your own {resource}"}), path
+            # A session with no customer row reads nobody's money.
+            for caller in ("blank", "agent"):
+                status, body = _post_json(path, asked, headers=callers[caller])
+                assert (status, body) == (403, {"error": "Customer session invalid - no customer_id"}), (path, caller)
+            # A staff role that does not read a customer's book is refused as well.
+            status, body = _post_json(path, asked, headers=callers["actuary"])
+            assert (status, body) == (403, {"error": "Access denied - invalid role"}), path
+            # The customer, and the staff roles that read a customer's book, are answered.
+            for caller in ("owner", "admin", "accountant"):
+                answered(path, *_post_json(path, asked, headers=callers[caller]))
+            # A tokenless probe in test mode is answered, as it is on the write gate.
+            answered(path, *_post_json(path, asked))
+
+        # Signed out, outside test mode: nobody is told whether the customer exists.
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for path, _resource in reads:
+            for customer_id in (owner, "CUST-NOT-THERE"):
+                status, body = _post_json(path, dict(asked, customer_id=customer_id))
+                assert (status, body) == (401, {"error": "Unauthorized"}), path
+            answered(path, *_post_json(path, asked, headers=callers["owner"]))
+        # Requests that name no customer are answered as before.
+        for path in ("/api/unified-payment/balances", "/api/unified-payment/history"):
+            status, body = _post_json(path, {}, headers=callers["owner"])
+            assert (status, body) == (400, {"error": "customer_id required"}), path
+        status, body = _post_json("/api/unified-payment/validate", dict(asked, customer_id=""),
+                                  headers=callers["owner"])
+        assert status == 200 and (body["valid"], body["errors"][0]) == (False, "Customer ID required"), body
+        # Reading wrote nothing.
+        assert (portal.HEALTH_WALLETS[owner], portal.INVESTMENT_ACCOUNTS[owner]) == as_opened
+    finally:
+        _close_payment_gate_sessions(portal)
+
+
+def test_nft_tokens_are_read_by_their_owner_and_by_staff_who_read_the_book(monkeypatch):
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    if not portal.unified_balance_enabled:
+        pytest.skip("unified balance service is off")
+    # Customers of their own: a payment made by an earlier test leaves its tokens on the ledger.
+    owner, other = "CUST-NFT-GATE-1", "CUST-NFT-GATE-2"
+    callers = _payment_gate_sessions(portal, owner, other)
+    ledger = portal.unified_balance_service.nft_ledger
+    for number, customer_id in enumerate((owner, other), start=1):
+        monkeypatch.setitem(ledger, f"NFT-PAY-GATE-{number}", {
+            "token_id": f"NFT-PAY-GATE-{number}", "owner_id": customer_id, "amount": 10.0 * number,
+            "created_at": "2026-12-22T08:00:00"})
+    as_opened = {token_id: dict(ledger[token_id]) for token_id in ("NFT-PAY-GATE-1", "NFT-PAY-GATE-2")}
+    path = "/api/balance/nft-tokens"
+
+    def tokens(headers, query=f"?customer_id={owner}"):
+        status, body = _get_json(path + query, headers=headers)
+        assert status == 200 and body["customer_id"] == owner, body
+        return [token["token_id"] for token in body["nft_tokens"]]
+
+    try:
+        # Signed out, the same answer the other balance reads give, in test mode too.
+        for query in (f"?customer_id={owner}", "?customer_id=CUST-NOT-THERE", ""):
+            status, body = _get_json(path + query)
+            assert (status, body) == (403, {"error": "Authentication required"}), query
+        status, body = _get_json(f"{path}?customer_id={owner}", headers=callers["other"])
+        assert (status, body) == (403, {"error": "Access denied - you can only access your own NFT tokens"})
+        for caller in ("blank", "agent"):
+            status, body = _get_json(f"{path}?customer_id={owner}", headers=callers[caller])
+            assert (status, body) == (403, {"error": "Customer session invalid - no customer_id"}), caller
+        status, body = _get_json(f"{path}?customer_id={owner}", headers=callers["actuary"])
+        assert (status, body) == (403, {"error": "Access denied - invalid role"})
+
+        # The owner reads their own tokens, named or not, and the book readers read the customer they name.
+        assert tokens(callers["owner"]) == ["NFT-PAY-GATE-1"]
+        assert tokens(callers["owner"], "") == ["NFT-PAY-GATE-1"]
+        for caller in ("admin", "accountant"):
+            assert tokens(callers[caller]) == ["NFT-PAY-GATE-1"], caller
+        status, body = _get_json(path, headers=callers["admin"])
+        assert (status, body) == (400, {"error": "customer_id required"})
+        assert {token_id: dict(ledger[token_id]) for token_id in as_opened} == as_opened
+    finally:
+        _close_payment_gate_sessions(portal)
+
+
 def _owned_savings_books(portal, monkeypatch, owner, other):
     """Two customers with a savings account each, one order on each account and one on the owner's customer id."""
     from services.algo_trading_service import OrderStatus, OrderType, TradeOrder
