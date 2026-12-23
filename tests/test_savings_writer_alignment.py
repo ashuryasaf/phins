@@ -9669,3 +9669,93 @@ def test_a_credit_spend_is_one_transaction_with_the_bill_it_pays(monkeypatch):
     finally:
         _close_payment_gate_sessions(portal)
         _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_file_only_credit_spend_waits_until_the_unit_commits(monkeypatch, _credit_snapshot_file):
+    """With no database copy, the snapshot file used to show the spend before the unit committed."""
+    import os
+
+    import pytest
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType, NOT_STORED
+    if os.environ.get("USE_DATABASE", "false").lower() in ("false", "0", "no") or not portal.USE_DATABASE:
+        pytest.skip("the snapshot file waits for a money unit only with the database on")
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-FILE-1", "CUST-CREDIT-FILE-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    bills["open"] = "BILL-CHECK-FILE-1"
+    portal.BILLING[bills["open"]] = {"id": bills["open"], "customer_id": owner, "amount": 9.0, "amount_due": 9.0,
+                                     "amount_paid": 0.0, "status": "outstanding"}
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    callers = _payment_gate_sessions(portal, owner, other)
+    store = portal._ledger_snapshot_store
+    if store is not None:
+        monkeypatch.setattr(store, "enabled", False)
+
+    def file_remaining():
+        snapshot = _credit_snapshot_file() or {}
+        rows = snapshot.get("billing_credits") or {}
+        mine = [entry["record"] for entry in rows.values()
+                if isinstance(entry, dict) and (entry.get("record") or {}).get("customer_id") == owner]
+        assert len(mine) == 1, mine
+        return mine[0]["remaining_amount"], mine[0]["status"]
+
+    seen = []
+    real_store = portal._store_credit_book_in_unit
+
+    def watching(unit):
+        ok = real_store(unit)
+        seen.append(file_remaining())
+        return ok
+
+    try:
+        credit = service.create_credit(owner, 12.0, CreditType.REFUND, reason="Refund")
+        assert portal.save_ledger_data(force_db=True) is True
+        assert file_remaining() == ("12.00", "active")
+
+        monkeypatch.setattr(portal, "_store_credit_book_in_unit", watching)
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 4},
+                                  headers=callers["owner"])
+        assert status == 200 and body["amount_applied"] == 4.0, body
+        assert seen == [("12.00", "active")]
+        assert file_remaining() == ("8.00", "active")
+        assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+        assert portal.BILLING[bills["open"]]["status"] == "partial"
+
+        def store_then_doom(unit):
+            ok = real_store(unit)
+            seen.append(file_remaining())
+            if ok:
+                unit.doom("file-only rollback")
+            return ok
+
+        seen.clear()
+        monkeypatch.setattr(portal, "_store_credit_book_in_unit", store_then_doom)
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 3},
+                                  headers=callers["owner"])
+        assert status == 503 and body == {"success": False, "error": NOT_STORED}, body
+        assert seen == [("8.00", "active")]
+        assert file_remaining() == ("8.00", "active")
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
+        assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+        assert portal.BILLING[bills["open"]]["status"] == "partial"
+        assert credit.credit_id in service._credits
+
+        monkeypatch.setattr(portal, "_store_credit_book_in_unit", real_store)
+        monkeypatch.setattr(portal, "verify_persistence_writable", lambda: False)
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 2},
+                                  headers=callers["owner"])
+        assert status == 503 and body == {"success": False, "error": NOT_STORED}, body
+        assert file_remaining() == ("8.00", "active")
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
+        assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)

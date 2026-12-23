@@ -10369,10 +10369,11 @@ def _store_credit_book() -> bool:
 def _store_credit_book_in_unit(unit) -> bool:
     """Write the spent credit book into the open money unit.
 
-    The file waits until the unit has committed. When the database copy is
-    the restart source, that copy has to land in this transaction. When there
-    is no database copy, the file is written now and rewritten if the unit
-    rolls back.
+    The file waits until the unit has committed, whether or not a database
+    copy is the restart source. A rollback then leaves the file as it was.
+    When the database copy is on, that copy has to land in this transaction.
+    When there is no database copy, the file is the only place a restart
+    reads, so a path that cannot be written refuses the spend now.
     """
     if not PERSISTENCE_ENABLED:
         return True
@@ -10385,11 +10386,12 @@ def _store_credit_book_in_unit(unit) -> bool:
         outcome = store.offer(snapshot, force=True)
         if outcome != 'written':
             return False
-        _save_ledger_after_unit(unit, wait=True, force_db=True)
-        return True
-    # No database copy: the file is the only place a restart reads. Write it
-    # now. If the unit rolls back, the spend puts the book back and saves again.
-    return bool(_save_ledger_data_file(False, [], write_file=True))
+    elif not verify_persistence_writable():
+        return False
+    # The file is written after the unit commits. A rollback does not
+    # rewrite it, because it was never changed.
+    _save_ledger_after_unit(unit, wait=True, force_db=True)
+    return True
 
 
 def _remove_bill(bill_id: str) -> bool:

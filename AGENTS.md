@@ -2020,7 +2020,10 @@ referenced files, commands, paths, and ports still exist.
   wallet is not credited. A spend stores the credit book with the bill or
   the wallet it moves: with the database on, both are one transaction, and
   a store that fails puts the credit back and leaves the bill or wallet as
-  it was. A withdrawal is refused the same way when the book is not stored.
+  it was. Inside that unit the snapshot file is not written until the unit
+  commits, including when there is no database copy, so a rollback leaves
+  the file showing the credit as it was. A withdrawal is refused the same
+  way when the book is not stored.
   `POST /api/admin/reset-customer-account` removes that customer's credits
   and credit transactions, including a withheld or not-yet-applied record
   that names them, and stores the book before the bills are removed. A
