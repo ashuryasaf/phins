@@ -9337,3 +9337,120 @@ def test_the_billing_routes_with_no_session_still_answer_in_test_mode(monkeypatc
     finally:
         _drop_credit_books(portal, (owner, other), dict(bills, created=created) if created else bills)
         portal.POLICIES.pop(policy_id, None)
+
+
+def test_a_credit_spend_that_is_not_stored_leaves_the_bill_and_the_wallet(monkeypatch):
+    """A spend used to answer success when the credit book was not stored."""
+    import copy
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType, NOT_STORED
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-UNSTORED-1", "CUST-CREDIT-UNSTORED-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    bills["open"] = "BILL-CHECK-GATE-5"
+    portal.BILLING[bills["open"]] = {"id": bills["open"], "customer_id": owner, "amount": 9.0, "amount_due": 9.0,
+                                     "amount_paid": 0.0, "status": "outstanding"}
+    monkeypatch.setitem(portal.HEALTH_WALLETS, owner, {"balance": 100.0, "transactions": []})
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    callers = _payment_gate_sessions(portal, owner, other)
+    ledger = []
+    monkeypatch.setattr(portal, "record_transaction", lambda **row: ledger.append(row))
+    try:
+        service.create_credit(owner, 20.0, CreditType.REFUND, reason="Refund")
+        before = copy.deepcopy((
+            service.get_customer_credit_balance(owner)["total_credit_balance"],
+            dict(portal.BILLING[bills["open"]]),
+            dict(portal.HEALTH_WALLETS[owner]),
+            [row for row in service._credit_transactions if row["customer_id"] == owner],
+        ))
+        monkeypatch.setattr(service, "store_book", lambda: False)
+        for route, body in (
+            ("/api/billing/credits/withdraw", {"customer_id": owner, "amount": 4}),
+            ("/api/billing/credits/transfer-to-wallet", {"customer_id": owner, "amount": 4}),
+            ("/api/billing/credits/apply-to-bill", {"customer_id": owner, "bill_id": bills["open"], "amount": 4}),
+        ):
+            status, answer = _post_json(route, body, headers=callers["owner"])
+            assert status == 503 and answer == {"success": False, "error": NOT_STORED}, (route, status, answer)
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == before[0]
+        assert dict(portal.BILLING[bills["open"]])["amount_paid"] == before[1]["amount_paid"]
+        assert portal.BILLING[bills["open"]]["status"] == "outstanding"
+        assert portal.HEALTH_WALLETS[owner]["balance"] == before[2]["balance"]
+        assert [row for row in service._credit_transactions if row["customer_id"] == owner] == before[3]
+        assert ledger == []
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+        portal.HEALTH_WALLETS.pop(owner, None)
+
+
+def test_a_credit_spend_is_one_transaction_with_the_bill_it_pays(monkeypatch):
+    """With the database on, the paid bill and the spent credit book commit together."""
+    import os
+
+    import pytest
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+    if os.environ.get("USE_DATABASE", "false").lower() in ("false", "0", "no") or not portal.USE_DATABASE:
+        pytest.skip("the bill and the credit book share a transaction only with the database on")
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-UNIT-1", "CUST-CREDIT-UNIT-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    bills["open"] = "BILL-CHECK-UNIT-1"
+    portal.BILLING[bills["open"]] = {"id": bills["open"], "customer_id": owner, "amount": 9.0, "amount_due": 9.0,
+                                     "amount_paid": 0.0, "status": "outstanding"}
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    callers = _payment_gate_sessions(portal, owner, other)
+
+    def stored_remaining():
+        status, snapshot = portal._ledger_snapshot_store.load()
+        assert status == "ok", status
+        rows = (snapshot or {}).get("billing_credits") or {}
+        mine = [entry["record"] for entry in rows.values()
+                if isinstance(entry, dict) and (entry.get("record") or {}).get("customer_id") == owner]
+        assert len(mine) == 1, mine
+        return mine[0]["remaining_amount"], mine[0]["status"]
+
+    def stored_bill():
+        from database.manager import DatabaseManager
+        with DatabaseManager() as db:
+            row = db.billing.get_by_id(bills["open"])
+        return None if row is None else (float(row.amount_paid or 0), str(row.status))
+
+    try:
+        store = portal._ledger_snapshot_store
+        assert store is not None
+        store.enable()
+        credit = service.create_credit(owner, 12.0, CreditType.REFUND, reason="Refund")
+        assert portal.save_ledger_data(force_db=True) is True
+        assert stored_remaining() == ("12.00", "active")
+
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 4},
+                                  headers=callers["owner"])
+        assert status == 200 and body["amount_applied"] == 4.0, body
+        assert stored_remaining() == ("8.00", "active")
+        assert stored_bill() == (4.0, "partial")
+        assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+
+        assert store.enabled
+        monkeypatch.setattr(store, "offer", lambda *args, **kwargs: "error")
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 3},
+                                  headers=callers["owner"])
+        assert status == 503 and body["success"] is False, body
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
+        assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+        assert stored_remaining() == ("8.00", "active")
+        assert stored_bill() == (4.0, "partial")
+        assert credit.credit_id in service._credits
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)

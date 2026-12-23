@@ -22,6 +22,7 @@ Credit Flow:
 
 from __future__ import annotations
 
+import copy
 import os
 import json
 import hashlib
@@ -300,6 +301,11 @@ def spend_amount(amount: Any) -> Optional[Decimal]:
 
 
 NOT_AN_AMOUNT = 'Amount must be a positive number'
+NOT_STORED = 'The billing credit book could not be stored'
+
+
+class _CreditBookNotStored(Exception):
+    """The spend is not stored; the open money unit must roll back."""
 
 
 def _transaction_moment(transaction: Dict[str, Any]) -> datetime:
@@ -401,8 +407,9 @@ class BillingCreditService:
         self.on_bill_credited: Optional[Callable[[], None]] = None
 
         # Stores the credit book where a restart reads it and says whether it
-        # got there. Called after every change, never while ``_lock`` or a
-        # bill lock is held: the save reads this book under ``_lock``.
+        # got there. Called after every change, never while ``_lock`` is held:
+        # the save reads this book under ``_lock``. A spend may still hold the
+        # bill lock or the wallet row, so that row cannot move under the store.
         # ``None`` means the book has no store of its own.
         self.store_book: Optional[Callable[[], bool]] = None
 
@@ -517,7 +524,7 @@ class BillingCreditService:
         return credit
 
     def _store_book(self) -> bool:
-        """Store the credit book. Call with neither ``_lock`` nor a bill lock held."""
+        """Store the credit book. Call with ``_lock`` released."""
         store = self.store_book
         if store is None:
             return True
@@ -526,6 +533,71 @@ class BillingCreditService:
         except Exception as store_error:
             logger.error(f"Billing credit book not stored: {type(store_error).__name__}")
             return False
+
+    def _undo_taken(self, taken: List[Tuple[str, Decimal, Decimal, CreditStatus]], tx_id: str) -> None:
+        """Put back what one spend took, and drop that spend's transaction."""
+        with self._lock:
+            for credit_id, interest_used, principal_used, status_before in taken:
+                credit = self._credits.get(credit_id)
+                if credit is None:
+                    continue
+                credit.interest_accrued += interest_used
+                credit.remaining_amount += principal_used
+                if credit.remaining_amount > 0 or credit.interest_accrued > 0:
+                    credit.status = status_before
+            self._credit_transactions[:] = [
+                row for row in self._credit_transactions if row.get('id') != tx_id
+            ]
+
+    def _finish_spend(
+        self,
+        taken: List[Tuple[str, Decimal, Decimal, CreditStatus]],
+        tx_id: str,
+        undo_books: Callable[[], None],
+    ) -> bool:
+        """Store the spent book. Undo the spend when the store does not land.
+
+        ``undo_books`` puts the bill or the wallet back when no money unit
+        will roll that write back. Inside a unit the bill and the wallet
+        roll back with the transaction; the credit book is put back here,
+        because it lives in memory until the store writes it.
+        """
+        from services.erp.unit_of_work import current_unit
+
+        unit = current_unit()
+        state = {'undone': False, 'books': False}
+
+        def undo(*, books: bool) -> None:
+            if not state['undone']:
+                state['undone'] = True
+                self._undo_taken(taken, tx_id)
+            # A database row rolls back with the unit. A plain dict does not,
+            # so it is put back here even while the unit is still open.
+            if books and not state['books']:
+                state['books'] = True
+                undo_books()
+
+        if unit is not None:
+            unit.on_rollback(lambda: undo(books=not self._spend_books_are_durable()))
+        if self._store_book():
+            return True
+        undo(books=True)
+        if unit is not None:
+            raise _CreditBookNotStored()
+        # The file may already show the spend. Write the book that was put back.
+        self._store_book()
+        return False
+
+    def _spend_failed_to_store(self) -> Dict[str, Any]:
+        return {'success': False, 'error': NOT_STORED}
+
+    def _spend_books_are_durable(self) -> bool:
+        """Whether the bill and the wallet roll back with the open money unit."""
+        from database.data_access import DatabaseDict
+        from services.fiduciary.unit_books import UnitBook
+        billing_durable = isinstance(self._billing, DatabaseDict)
+        wallets_durable = isinstance(self._health_wallets, UnitBook)
+        return billing_durable and wallets_durable
     
     def get_customer_credit_balance(self, customer_id: str) -> Dict[str, Any]:
         """
@@ -587,85 +659,100 @@ class BillingCreditService:
         if amount_decimal is None:
             return {'success': False, 'error': NOT_AN_AMOUNT}
 
-        with self._lock:
-            balance_info = self.get_customer_credit_balance(customer_id)
-            available = Decimal(str(balance_info['total_with_interest']))
-            
-            if amount_decimal > available:
-                return {
-                    'success': False,
-                    'error': 'Insufficient credit balance',
-                    'available_balance': float(available),
-                    'requested_amount': float(amount_decimal)
-                }
-            
-            # Deduct from credits (FIFO)
-            remaining = amount_decimal
-            credits_used = []
-            
-            credit_ids = self._customer_credits.get(customer_id, [])
-            for cid in credit_ids:
-                if remaining <= 0:
-                    break
-                
-                credit = self._credits.get(cid)
-                if not credit or credit.status != CreditStatus.ACTIVE:
-                    continue
-                
-                # Use interest first, then principal
-                total_available = credit.remaining_amount + credit.interest_accrued
-                use_amount = min(remaining, total_available)
-                
-                if use_amount > 0:
-                    # Deduct interest first
-                    interest_used = min(credit.interest_accrued, use_amount)
-                    credit.interest_accrued -= interest_used
-                    remaining -= interest_used
-                    use_amount -= interest_used
-                    
-                    # Then deduct principal
-                    if use_amount > 0:
-                        credit.remaining_amount -= use_amount
-                        remaining -= use_amount
-                    
-                    credits_used.append({
-                        'credit_id': cid,
-                        'amount_used': float(min(remaining, total_available)),
-                        'remaining': float(credit.remaining_amount)
-                    })
-                    
-                    # Mark as withdrawn if fully used
-                    if credit.remaining_amount <= 0 and credit.interest_accrued <= 0:
-                        credit.status = CreditStatus.WITHDRAWN
-            
-            # Record transaction
-            withdrawal_id = f"WDRW-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
-            tx = {
-                'id': withdrawal_id,
-                'customer_id': customer_id,
-                'action': 'withdraw',
-                'amount': float(amount_decimal),
-                'method': withdrawal_method,
-                'timestamp': datetime.now(timezone.utc).isoformat(),
-                'credits_used': credits_used,
-                'status': 'pending_transfer'  # Would be 'completed' after bank confirmation
-            }
-            self._credit_transactions.append(tx)
-        
-        logger.info(f"Withdrawal {withdrawal_id} processed for {customer_id}: ${amount_decimal}")
+        from services.erp.unit_of_work import UnitOfWorkError, money_uow
 
-        self._store_book()
-        
-        return {
-            'success': True,
-            'withdrawal_id': withdrawal_id,
-            'amount': float(amount_decimal),
-            'method': withdrawal_method,
-            'status': 'pending_transfer',
-            'new_balance': float(available - amount_decimal),
-            'credits_used': credits_used,
-            'message': f'Withdrawal of ${amount_decimal:.2f} initiated. Funds will be transferred within 3-5 business days.'
-        }
+        try:
+            with money_uow(label='billing.credit.withdraw'):
+                with self._lock:
+                    balance_info = self.get_customer_credit_balance(customer_id)
+                    available = Decimal(str(balance_info['total_with_interest']))
+
+                    if amount_decimal > available:
+                        return {
+                            'success': False,
+                            'error': 'Insufficient credit balance',
+                            'available_balance': float(available),
+                            'requested_amount': float(amount_decimal)
+                        }
+
+                    # Deduct from credits (FIFO)
+                    remaining = amount_decimal
+                    credits_used = []
+                    taken = []
+
+                    credit_ids = self._customer_credits.get(customer_id, [])
+                    for cid in credit_ids:
+                        if remaining <= 0:
+                            break
+
+                        credit = self._credits.get(cid)
+                        if not credit or credit.status != CreditStatus.ACTIVE:
+                            continue
+
+                        # Use interest first, then principal
+                        total_available = credit.remaining_amount + credit.interest_accrued
+                        use_amount = min(remaining, total_available)
+
+                        if use_amount > 0:
+                            status_before = credit.status
+                            # Deduct interest first
+                            interest_used = min(credit.interest_accrued, use_amount)
+                            credit.interest_accrued -= interest_used
+                            remaining -= interest_used
+                            use_amount -= interest_used
+                            principal_used = use_amount
+
+                            # Then deduct principal
+                            if use_amount > 0:
+                                credit.remaining_amount -= use_amount
+                                remaining -= use_amount
+
+                            taken.append((cid, interest_used, principal_used, status_before))
+                            credits_used.append({
+                                'credit_id': cid,
+                                'amount_used': float(min(remaining, total_available)),
+                                'remaining': float(credit.remaining_amount)
+                            })
+
+                            # Mark as withdrawn if fully used
+                            if credit.remaining_amount <= 0 and credit.interest_accrued <= 0:
+                                credit.status = CreditStatus.WITHDRAWN
+
+                    # Record transaction
+                    withdrawal_id = f"WDRW-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
+                    tx = {
+                        'id': withdrawal_id,
+                        'customer_id': customer_id,
+                        'action': 'withdraw',
+                        'amount': float(amount_decimal),
+                        'method': withdrawal_method,
+                        'timestamp': datetime.now(timezone.utc).isoformat(),
+                        'credits_used': credits_used,
+                        'status': 'pending_transfer'  # Would be 'completed' after bank confirmation
+                    }
+                    self._credit_transactions.append(tx)
+
+                logger.info(f"Withdrawal {withdrawal_id} processed for {customer_id}: ${amount_decimal}")
+
+                if not self._finish_spend(taken, withdrawal_id, lambda: None):
+                    return self._spend_failed_to_store()
+
+                return {
+                    'success': True,
+                    'withdrawal_id': withdrawal_id,
+                    'amount': float(amount_decimal),
+                    'method': withdrawal_method,
+                    'status': 'pending_transfer',
+                    'new_balance': float(available - amount_decimal),
+                    'credits_used': credits_used,
+                    'message': f'Withdrawal of ${amount_decimal:.2f} initiated. Funds will be transferred within 3-5 business days.'
+                }
+        except _CreditBookNotStored:
+            self._store_book()
+            return self._spend_failed_to_store()
+        except UnitOfWorkError:
+            self._store_book()
+            return self._spend_failed_to_store()
     
     def transfer_to_wallet(
         self,
@@ -686,8 +773,10 @@ class BillingCreditService:
 
         The health wallet is the only wallet a credit is moved to. The wallet
         is credited before the credit is taken, and when the wallet cannot be
-        credited nothing is taken. Lock order: the wallet row, then ``_lock``.
+        credited nothing is taken. Lock order: the wallet row, then the money
+        unit, then ``_lock``. The row stays locked until the book is stored.
         """
+        from services.erp.unit_of_work import UnitOfWorkError, current_unit, money_uow
         from services.savings_pipeline_service import account_book_lock, credit_account_balance
 
         amount_decimal = spend_amount(amount)
@@ -696,124 +785,161 @@ class BillingCreditService:
         if wallet_type != "health_wallet":
             return {'success': False, 'error': 'Credit can be transferred to the health wallet only'}
 
-        wallet = self._health_wallets.get(customer_id)
-        opened = wallet is None
+        # The process record is the lock. Inside a unit, ``get`` hands out a
+        # copy, and locking that copy would not hold the row.
+        process_wallet = dict.get(self._health_wallets, customer_id)
+        opened = process_wallet is None
         if opened:
-            wallet = {
+            wallet_lock = {
                 'customer_id': customer_id,
                 'balance': 0,
                 'monthly_deposit': 0,
                 'transactions': []
             }
-        elif not isinstance(wallet, dict):
+        elif not isinstance(process_wallet, dict):
             return {'success': False, 'error': 'The health wallet cannot be read'}
+        else:
+            wallet_lock = process_wallet
 
-        with account_book_lock(wallet), self._lock:
-            balance_info = self.get_customer_credit_balance(customer_id)
-            available = Decimal(str(balance_info['total_with_interest']))
-            
-            if amount_decimal > available:
-                return {
-                    'success': False,
-                    'error': 'Insufficient credit balance',
-                    'available_balance': float(available),
-                    'requested_amount': float(amount_decimal)
-                }
-
-            # The wallet on the book is the one that was locked.
+        def undo_wallet() -> None:
             if opened:
-                if self._health_wallets.setdefault(customer_id, wallet) is not wallet:
-                    return {'success': False, 'error': 'The health wallet changed; send the transfer again'}
-            elif self._health_wallets.get(customer_id) is not wallet:
-                return {'success': False, 'error': 'The health wallet changed; send the transfer again'}
+                self._health_wallets.pop(customer_id, None)
+                return
+            live = self._health_wallets.get(customer_id)
+            if not isinstance(live, dict) or wallet_before is None:
+                return
+            live.clear()
+            live.update(copy.deepcopy(wallet_before))
 
+        with account_book_lock(wallet_lock):
+            wallet_before = None if opened else copy.deepcopy(process_wallet)
             try:
-                held = float(wallet.get('balance', 0) or 0)
-            except (TypeError, ValueError):
-                held = float('nan')
-            new_balance = (
-                credit_account_balance(wallet, float(amount_decimal)) if math.isfinite(held) else None
-            )
-            if new_balance is None:
-                return {'success': False, 'error': 'The health wallet could not be credited'}
-            wallet_balance = new_balance
+                with money_uow(label='billing.credit.transfer'):
+                    with self._lock:
+                        balance_info = self.get_customer_credit_balance(customer_id)
+                        available = Decimal(str(balance_info['total_with_interest']))
 
-            # Record wallet transaction
-            wallet_tx = {
-                'id': f"WAL-CREDIT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}",
-                'type': 'credit_transfer',
-                'amount': float(amount_decimal),
-                'description': 'Transfer from billing credit',
-                'previous_balance': round(float(new_balance) - float(amount_decimal), 2),
-                'balance_after': new_balance,
-                'timestamp': datetime.now(timezone.utc).isoformat()
-            }
-            transactions = wallet.get('transactions')
-            if not isinstance(transactions, list):
-                transactions = wallet['transactions'] = []
-            transactions.append(wallet_tx)
+                        if amount_decimal > available:
+                            return {
+                                'success': False,
+                                'error': 'Insufficient credit balance',
+                                'available_balance': float(available),
+                                'requested_amount': float(amount_decimal)
+                            }
 
-            # Deduct from credits (FIFO)
-            remaining = amount_decimal
-            credits_used = []
-            
-            credit_ids = self._customer_credits.get(customer_id, [])
-            for cid in credit_ids:
-                if remaining <= 0:
-                    break
-                
-                credit = self._credits.get(cid)
-                if not credit or credit.status != CreditStatus.ACTIVE:
-                    continue
-                
-                total_available = credit.remaining_amount + credit.interest_accrued
-                use_amount = min(remaining, total_available)
-                
-                if use_amount > 0:
-                    interest_used = min(credit.interest_accrued, use_amount)
-                    credit.interest_accrued -= interest_used
-                    remaining -= interest_used
-                    use_amount -= interest_used
-                    
-                    if use_amount > 0:
-                        credit.remaining_amount -= use_amount
-                        remaining -= use_amount
-                    
-                    credits_used.append({
-                        'credit_id': cid,
-                        'remaining': float(credit.remaining_amount)
-                    })
-                    
-                    if credit.remaining_amount <= 0 and credit.interest_accrued <= 0:
-                        credit.status = CreditStatus.TRANSFERRED
-            
-            # Record transaction
-            transfer_id = f"TRFR-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
-            tx = {
-                'id': transfer_id,
-                'customer_id': customer_id,
-                'action': 'transfer_to_wallet',
-                'amount': float(amount_decimal),
-                'wallet_type': wallet_type,
-                'timestamp': datetime.now(timezone.utc).isoformat(),
-                'credits_used': credits_used,
-                'status': 'completed'
-            }
-            self._credit_transactions.append(tx)
-        
-        logger.info(f"Transfer {transfer_id} to {wallet_type} for {customer_id}: ${amount_decimal}")
+                        # The process wallet is still the one that was locked.
+                        if opened:
+                            if dict.get(self._health_wallets, customer_id) is not None:
+                                return {'success': False, 'error': 'The health wallet changed; send the transfer again'}
+                            wallet = wallet_lock
+                            self._health_wallets[customer_id] = wallet
+                        else:
+                            if dict.get(self._health_wallets, customer_id) is not wallet_lock:
+                                return {'success': False, 'error': 'The health wallet changed; send the transfer again'}
+                            wallet = self._health_wallets.get(customer_id)
+                            if not isinstance(wallet, dict):
+                                return {'success': False, 'error': 'The health wallet cannot be read'}
 
-        self._store_book()
+                        try:
+                            held = float(wallet.get('balance', 0) or 0)
+                        except (TypeError, ValueError):
+                            held = float('nan')
+                        new_balance = (
+                            credit_account_balance(wallet, float(amount_decimal)) if math.isfinite(held) else None
+                        )
+                        if new_balance is None:
+                            if opened and current_unit() is None:
+                                self._health_wallets.pop(customer_id, None)
+                            return {'success': False, 'error': 'The health wallet could not be credited'}
+                        wallet_balance = new_balance
 
-        return {
-            'success': True,
-            'transfer_id': transfer_id,
-            'amount': float(amount_decimal),
-            'wallet_type': wallet_type,
-            'new_credit_balance': float(available - amount_decimal),
-            'new_wallet_balance': wallet_balance,
-            'message': f'${amount_decimal:.2f} transferred to your {wallet_type.replace("_", " ")}.'
-        }
+                        # Record wallet transaction
+                        wallet_tx = {
+                            'id': f"WAL-CREDIT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}",
+                            'type': 'credit_transfer',
+                            'amount': float(amount_decimal),
+                            'description': 'Transfer from billing credit',
+                            'previous_balance': round(float(new_balance) - float(amount_decimal), 2),
+                            'balance_after': new_balance,
+                            'timestamp': datetime.now(timezone.utc).isoformat()
+                        }
+                        transactions = wallet.get('transactions')
+                        if not isinstance(transactions, list):
+                            transactions = wallet['transactions'] = []
+                        transactions.append(wallet_tx)
+
+                        # Deduct from credits (FIFO)
+                        remaining = amount_decimal
+                        credits_used = []
+                        taken = []
+
+                        credit_ids = self._customer_credits.get(customer_id, [])
+                        for cid in credit_ids:
+                            if remaining <= 0:
+                                break
+
+                            credit = self._credits.get(cid)
+                            if not credit or credit.status != CreditStatus.ACTIVE:
+                                continue
+
+                            total_available = credit.remaining_amount + credit.interest_accrued
+                            use_amount = min(remaining, total_available)
+
+                            if use_amount > 0:
+                                status_before = credit.status
+                                interest_used = min(credit.interest_accrued, use_amount)
+                                credit.interest_accrued -= interest_used
+                                remaining -= interest_used
+                                use_amount -= interest_used
+                                principal_used = use_amount
+
+                                if use_amount > 0:
+                                    credit.remaining_amount -= use_amount
+                                    remaining -= use_amount
+
+                                taken.append((cid, interest_used, principal_used, status_before))
+                                credits_used.append({
+                                    'credit_id': cid,
+                                    'remaining': float(credit.remaining_amount)
+                                })
+
+                                if credit.remaining_amount <= 0 and credit.interest_accrued <= 0:
+                                    credit.status = CreditStatus.TRANSFERRED
+
+                        # Record transaction
+                        transfer_id = f"TRFR-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
+                        tx = {
+                            'id': transfer_id,
+                            'customer_id': customer_id,
+                            'action': 'transfer_to_wallet',
+                            'amount': float(amount_decimal),
+                            'wallet_type': wallet_type,
+                            'timestamp': datetime.now(timezone.utc).isoformat(),
+                            'credits_used': credits_used,
+                            'status': 'completed'
+                        }
+                        self._credit_transactions.append(tx)
+
+                    logger.info(f"Transfer {transfer_id} to {wallet_type} for {customer_id}: ${amount_decimal}")
+
+                    if not self._finish_spend(taken, transfer_id, undo_wallet):
+                        return self._spend_failed_to_store()
+
+                    return {
+                        'success': True,
+                        'transfer_id': transfer_id,
+                        'amount': float(amount_decimal),
+                        'wallet_type': wallet_type,
+                        'new_credit_balance': float(available - amount_decimal),
+                        'new_wallet_balance': wallet_balance,
+                        'message': f'${amount_decimal:.2f} transferred to your {wallet_type.replace("_", " ")}.'
+                    }
+            except _CreditBookNotStored:
+                self._store_book()
+                return self._spend_failed_to_store()
+            except UnitOfWorkError:
+                self._store_book()
+                return self._spend_failed_to_store()
     
     def apply_to_bill(
         self,
@@ -834,123 +960,153 @@ class BillingCreditService:
 
         The bill is read and written under the lock a payment takes, so a
         payment stored meanwhile is not written over and a bill deleted
-        meanwhile is not put back. Lock order: the bill lock, then ``_lock``.
+        meanwhile is not put back. Lock order: the bill lock, then the money
+        unit, then ``_lock``. The bill stays locked until the book is stored.
         """
+        from services.erp.unit_of_work import UnitOfWorkError, money_uow
         from services.savings_pipeline_service import named_row_lock
 
         if amount is not None and spend_amount(amount) is None:
             return {'success': False, 'error': NOT_AN_AMOUNT}
 
-        with named_row_lock(f"bill:{bill_id}"), self._lock:
-            bill = self._billing.get(bill_id)
-            if not isinstance(bill, dict) or not bill:
-                return {'success': False, 'error': 'Bill not found'}
+        bill_before = None
 
-            if bill.get('customer_id') != customer_id:
-                return {'success': False, 'error': 'Bill does not belong to this customer'}
+        def undo_bill() -> None:
+            if bill_before is None:
+                return
+            current = self._billing.get(bill_id)
+            if not isinstance(current, dict):
+                return
+            current.clear()
+            current.update(copy.deepcopy(bill_before))
+            self._billing[bill_id] = current
 
-            bill_status = str(bill.get('status') or '').lower()
-            if bill_status not in ['outstanding', 'partial', 'overdue']:
-                return {'success': False, 'error': f'Bill is not payable (status: {bill_status})'}
+        with named_row_lock(f"bill:{bill_id}"):
+            try:
+                with money_uow(label='billing.credit.apply'):
+                    with self._lock:
+                        bill = self._billing.get(bill_id)
+                        if not isinstance(bill, dict) or not bill:
+                            return {'success': False, 'error': 'Bill not found'}
 
-            balance_info = self.get_customer_credit_balance(customer_id)
-            available = Decimal(str(balance_info['total_with_interest']))
-            
-            # Calculate amount to apply
-            amount_due = Decimal(str(bill.get('amount', bill.get('amount_due', 0))))
-            amount_paid = Decimal(str(bill.get('amount_paid', 0)))
-            remaining_due = amount_due - amount_paid
-            
-            if amount is not None:
-                apply_amount = spend_amount(amount)
-            else:
-                apply_amount = min(available, remaining_due)
-            
-            if apply_amount <= 0:
-                return {'success': False, 'error': 'No amount to apply'}
-            
-            if apply_amount > available:
-                return {
-                    'success': False,
-                    'error': 'Insufficient credit balance',
-                    'available': float(available),
-                    'requested': float(apply_amount)
-                }
-            
-            if apply_amount > remaining_due:
-                apply_amount = remaining_due
-            
-            # Apply to bill
-            bill['amount_paid'] = float(amount_paid + apply_amount)
-            if bill['amount_paid'] >= float(amount_due):
-                bill['status'] = 'paid'
-                bill['paid_date'] = datetime.now(timezone.utc).isoformat()
-            else:
-                bill['status'] = 'partial'
-            
-            bill['last_payment_method'] = 'credit_applied'
-            self._billing[bill_id] = bill
-            bill_status = bill['status']
-            
-            # Deduct from credits (FIFO)
-            remaining = apply_amount
-            credits_used = []
-            
-            credit_ids = self._customer_credits.get(customer_id, [])
-            for cid in credit_ids:
-                if remaining <= 0:
-                    break
-                
-                credit = self._credits.get(cid)
-                if not credit or credit.status != CreditStatus.ACTIVE:
-                    continue
-                
-                total_available = credit.remaining_amount + credit.interest_accrued
-                use_amount = min(remaining, total_available)
-                
-                if use_amount > 0:
-                    interest_used = min(credit.interest_accrued, use_amount)
-                    credit.interest_accrued -= interest_used
-                    remaining -= interest_used
-                    use_amount -= interest_used
-                    
-                    if use_amount > 0:
-                        credit.remaining_amount -= use_amount
-                        remaining -= use_amount
-                    
-                    credits_used.append({'credit_id': cid})
-                    
-                    if credit.remaining_amount <= 0 and credit.interest_accrued <= 0:
-                        credit.status = CreditStatus.APPLIED
-            
-            # Record transaction
-            apply_id = f"APPLY-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
-            tx = {
-                'id': apply_id,
-                'customer_id': customer_id,
-                'action': 'apply_to_bill',
-                'amount': float(apply_amount),
-                'bill_id': bill_id,
-                'timestamp': datetime.now(timezone.utc).isoformat(),
-                'credits_used': credits_used,
-                'status': 'completed'
-            }
-            self._credit_transactions.append(tx)
-        
-        logger.info(f"Applied ${apply_amount} credit to bill {bill_id} for {customer_id}")
+                        if bill.get('customer_id') != customer_id:
+                            return {'success': False, 'error': 'Bill does not belong to this customer'}
 
-        self._store_book()
-        
-        return {
-            'success': True,
-            'apply_id': apply_id,
-            'amount_applied': float(apply_amount),
-            'bill_id': bill_id,
-            'bill_status': bill_status,
-            'bill_remaining': float(remaining_due - apply_amount),
-            'new_credit_balance': float(available - apply_amount),
-            'message': f'${apply_amount:.2f} applied to bill {bill_id}.'
-        }
+                        bill_status = str(bill.get('status') or '').lower()
+                        if bill_status not in ['outstanding', 'partial', 'overdue']:
+                            return {'success': False, 'error': f'Bill is not payable (status: {bill_status})'}
+
+                        balance_info = self.get_customer_credit_balance(customer_id)
+                        available = Decimal(str(balance_info['total_with_interest']))
+
+                        # Calculate amount to apply
+                        amount_due = Decimal(str(bill.get('amount', bill.get('amount_due', 0))))
+                        amount_paid = Decimal(str(bill.get('amount_paid', 0)))
+                        remaining_due = amount_due - amount_paid
+
+                        if amount is not None:
+                            apply_amount = spend_amount(amount)
+                        else:
+                            apply_amount = min(available, remaining_due)
+
+                        if apply_amount <= 0:
+                            return {'success': False, 'error': 'No amount to apply'}
+
+                        if apply_amount > available:
+                            return {
+                                'success': False,
+                                'error': 'Insufficient credit balance',
+                                'available': float(available),
+                                'requested': float(apply_amount)
+                            }
+
+                        if apply_amount > remaining_due:
+                            apply_amount = remaining_due
+
+                        bill_before = copy.deepcopy(dict(bill))
+
+                        # Apply to bill
+                        bill['amount_paid'] = float(amount_paid + apply_amount)
+                        if bill['amount_paid'] >= float(amount_due):
+                            bill['status'] = 'paid'
+                            bill['paid_date'] = datetime.now(timezone.utc).isoformat()
+                        else:
+                            bill['status'] = 'partial'
+
+                        bill['last_payment_method'] = 'credit_applied'
+                        self._billing[bill_id] = bill
+                        bill_status = bill['status']
+
+                        # Deduct from credits (FIFO)
+                        remaining = apply_amount
+                        credits_used = []
+                        taken = []
+
+                        credit_ids = self._customer_credits.get(customer_id, [])
+                        for cid in credit_ids:
+                            if remaining <= 0:
+                                break
+
+                            credit = self._credits.get(cid)
+                            if not credit or credit.status != CreditStatus.ACTIVE:
+                                continue
+
+                            total_available = credit.remaining_amount + credit.interest_accrued
+                            use_amount = min(remaining, total_available)
+
+                            if use_amount > 0:
+                                status_before = credit.status
+                                interest_used = min(credit.interest_accrued, use_amount)
+                                credit.interest_accrued -= interest_used
+                                remaining -= interest_used
+                                use_amount -= interest_used
+                                principal_used = use_amount
+
+                                if use_amount > 0:
+                                    credit.remaining_amount -= use_amount
+                                    remaining -= use_amount
+
+                                taken.append((cid, interest_used, principal_used, status_before))
+                                credits_used.append({'credit_id': cid})
+
+                                if credit.remaining_amount <= 0 and credit.interest_accrued <= 0:
+                                    credit.status = CreditStatus.APPLIED
+
+                        # Record transaction
+                        apply_id = f"APPLY-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
+                        tx = {
+                            'id': apply_id,
+                            'customer_id': customer_id,
+                            'action': 'apply_to_bill',
+                            'amount': float(apply_amount),
+                            'bill_id': bill_id,
+                            'timestamp': datetime.now(timezone.utc).isoformat(),
+                            'credits_used': credits_used,
+                            'status': 'completed'
+                        }
+                        self._credit_transactions.append(tx)
+
+                    logger.info(f"Applied ${apply_amount} credit to bill {bill_id} for {customer_id}")
+
+                    if not self._finish_spend(taken, apply_id, undo_bill):
+                        return self._spend_failed_to_store()
+
+                    return {
+                        'success': True,
+                        'apply_id': apply_id,
+                        'amount_applied': float(apply_amount),
+                        'bill_id': bill_id,
+                        'bill_status': bill_status,
+                        'bill_remaining': float(remaining_due - apply_amount),
+                        'new_credit_balance': float(available - apply_amount),
+                        'message': f'${apply_amount:.2f} applied to bill {bill_id}.'
+                    }
+            except _CreditBookNotStored:
+                self._store_book()
+                return self._spend_failed_to_store()
+            except UnitOfWorkError:
+                self._store_book()
+                return self._spend_failed_to_store()
     
     # ========== BILLING VALIDATION ==========
 
