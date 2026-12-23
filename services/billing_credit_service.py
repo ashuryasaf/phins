@@ -1034,6 +1034,11 @@ class BillingCreditService:
                             bill['status'] = 'partial'
 
                         bill['last_payment_method'] = 'credit_applied'
+                        # The bill commits with the unit. The credit book file
+                        # waits until after that commit, so this stamp is what
+                        # a restart reads when the file is still behind.
+                        already = self._money(bill.get('credit_applied')) or Decimal('0')
+                        bill['credit_applied'] = float(already + apply_amount)
                         self._billing[bill_id] = bill
                         bill_status = bill['status']
 
@@ -1375,6 +1380,130 @@ class BillingCreditService:
                     key=lambda transaction: (_transaction_moment(transaction), transaction['id']),
                 ) + unlisted
         return {'credits': credit_report, 'transactions': transaction_report}
+
+    def _book_spend_for(self, customer_id: str, action: str, bill_id: Optional[str] = None) -> Decimal:
+        spent = Decimal('0')
+        for row in self._credit_transactions:
+            if not isinstance(row, dict) or row.get('customer_id') != customer_id:
+                continue
+            if row.get('action') != action:
+                continue
+            if bill_id is not None and row.get('bill_id') != bill_id:
+                continue
+            amount = self._money(row.get('amount'))
+            if amount is not None:
+                spent += amount
+        return spent
+
+    def _take_reconciled_spend(
+        self,
+        customer_id: str,
+        amount: Decimal,
+        *,
+        action: str,
+        exhausted: CreditStatus,
+        bill_id: Optional[str] = None,
+    ) -> Decimal:
+        """Take a spend the durable bill or wallet already holds. Caller holds ``_lock``."""
+        remaining = amount
+        credits_used = []
+        credit_ids = list(self._customer_credits.get(customer_id, []))
+        for cid in credit_ids:
+            if remaining <= 0:
+                break
+            credit = self._credits.get(cid)
+            if not credit or credit.status != CreditStatus.ACTIVE:
+                continue
+            total_available = credit.remaining_amount + credit.interest_accrued
+            use_amount = min(remaining, total_available)
+            if use_amount <= 0:
+                continue
+            interest_used = min(credit.interest_accrued, use_amount)
+            credit.interest_accrued -= interest_used
+            remaining -= interest_used
+            use_amount -= interest_used
+            if use_amount > 0:
+                credit.remaining_amount -= use_amount
+                remaining -= use_amount
+            credits_used.append({'credit_id': cid})
+            if credit.remaining_amount <= 0 and credit.interest_accrued <= 0:
+                credit.status = exhausted
+        taken = amount - remaining
+        if taken <= 0:
+            return Decimal('0')
+        prefix = 'RECON-APPLY' if action == 'apply_to_bill' else 'RECON-TRFR'
+        tx = {
+            'id': f"{prefix}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}",
+            'customer_id': customer_id,
+            'action': action,
+            'amount': float(taken),
+            'timestamp': datetime.now(timezone.utc).isoformat(),
+            'credits_used': credits_used,
+            'status': 'completed',
+            'reconciled': True,
+        }
+        if bill_id is not None:
+            tx['bill_id'] = bill_id
+        self._credit_transactions.append(tx)
+        return taken
+
+    def reconcile_durable_spends(self) -> Dict[str, Any]:
+        """Take credit a committed bill or wallet already received.
+
+        With the database on, the bill and the health wallet commit with the
+        money unit. The snapshot file is written after that commit. A crash
+        in between restores the unspent credit beside the paid bill or the
+        credited wallet. The stamp on the bill, and the wallet's own
+        ``credit_transfer`` rows, are the durable record of that spend.
+        A bill with no stamp is left as it is. A withheld book is not changed.
+        """
+        report = {'applied': 0.0, 'transferred': 0.0, 'short': []}
+        with self._lock:
+            if self.withheld_credits or self.withheld_transactions:
+                report['book'] = 'withheld'
+                return report
+            for bill_id, bill in list(self._billing.items()):
+                if not isinstance(bill, dict):
+                    continue
+                stamped = self._money(bill.get('credit_applied'))
+                customer_id = bill.get('customer_id')
+                if stamped is None or stamped <= 0 or not isinstance(customer_id, str) or not customer_id:
+                    continue
+                missing = stamped - self._book_spend_for(customer_id, 'apply_to_bill', bill_id)
+                if missing <= 0:
+                    continue
+                taken = self._take_reconciled_spend(
+                    customer_id, missing, action='apply_to_bill',
+                    exhausted=CreditStatus.APPLIED, bill_id=bill_id)
+                report['applied'] = float(Decimal(str(report['applied'])) + taken)
+                if taken < missing:
+                    report['short'].append(customer_id)
+            wallet_spent: Dict[str, Decimal] = {}
+            for customer_id, wallet in list(self._health_wallets.items()):
+                if not isinstance(customer_id, str) or not isinstance(wallet, dict):
+                    continue
+                total = Decimal('0')
+                for row in wallet.get('transactions') or ():
+                    if not isinstance(row, dict) or row.get('type') != 'credit_transfer':
+                        continue
+                    amount = self._money(row.get('amount'))
+                    if amount is not None:
+                        total += amount
+                if total > 0:
+                    wallet_spent[customer_id] = total
+            for customer_id, stamped in wallet_spent.items():
+                missing = stamped - self._book_spend_for(customer_id, 'transfer_to_wallet')
+                if missing <= 0:
+                    continue
+                taken = self._take_reconciled_spend(
+                    customer_id, missing, action='transfer_to_wallet',
+                    exhausted=CreditStatus.TRANSFERRED)
+                report['transferred'] = float(Decimal(str(report['transferred'])) + taken)
+                if taken < missing:
+                    report['short'].append(customer_id)
+        if report['applied'] or report['transferred']:
+            self._store_book()
+        return report
 
     @staticmethod
     def _withheld_customer_id(held: Any) -> Optional[str]:
