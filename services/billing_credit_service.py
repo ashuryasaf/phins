@@ -1376,6 +1376,88 @@ class BillingCreditService:
                 ) + unlisted
         return {'credits': credit_report, 'transactions': transaction_report}
 
+    @staticmethod
+    def _withheld_customer_id(held: Any) -> Optional[str]:
+        """The customer a withheld record names, or ``None`` when it cannot be read."""
+        stored = held.get('stored') if isinstance(held, dict) else None
+        record = stored.get('record') if isinstance(stored, dict) else None
+        customer_id = record.get('customer_id') if isinstance(record, dict) else None
+        return customer_id if isinstance(customer_id, str) and customer_id else None
+
+    def drop_customer_credits(self, customer_id: str) -> Dict[str, Any]:
+        """Take one customer's credits and credit transactions off the book.
+
+        A reset deletes that customer's bills, so a credit left behind would
+        still be spendable against a bill that is gone, and a restart would
+        load it again. Another customer's records stay. A withheld record
+        that does not name its customer stays too: it cannot be shown to be
+        this customer's. The returned copy puts the records back when the
+        book is not stored. Call with ``_lock`` released.
+        """
+        with self._lock:
+            credit_ids = list(self._customer_credits.get(customer_id, []))
+            credits = []
+            seen = set()
+            for credit_id in credit_ids:
+                credit = self._credits.get(credit_id)
+                if credit is not None and credit.customer_id == customer_id:
+                    credits.append(credit)
+                    seen.add(credit_id)
+            for credit_id, credit in self._credits.items():
+                if credit.customer_id == customer_id and credit_id not in seen:
+                    credits.append(credit)
+                    credit_ids.append(credit_id)
+                    seen.add(credit_id)
+            transactions = list(self._credit_transactions)
+            withheld_credits = {
+                slot: held for slot, held in self.withheld_credits.items()
+                if self._withheld_customer_id(held) == customer_id
+            }
+            withheld_transactions = {
+                slot: held for slot, held in self.withheld_transactions.items()
+                if self._withheld_customer_id(held) == customer_id
+            }
+            for credit_id in seen:
+                self._credits.pop(credit_id, None)
+                self._sealed_credits.pop(credit_id, None)
+            self._customer_credits.pop(customer_id, None)
+            self._credit_transactions[:] = [
+                row for row in self._credit_transactions
+                if not (isinstance(row, dict) and row.get('customer_id') == customer_id)
+            ]
+            for row in transactions:
+                transaction_id = row.get('id') if isinstance(row, dict) else None
+                if isinstance(transaction_id, str) and row.get('customer_id') == customer_id:
+                    self._sealed_transactions.pop(transaction_id, None)
+            for slot in withheld_credits:
+                self.withheld_credits.pop(slot, None)
+            for slot in withheld_transactions:
+                self.withheld_transactions.pop(slot, None)
+            return {
+                'customer_id': customer_id,
+                'credits': credits,
+                'credit_ids': credit_ids,
+                'transactions': transactions,
+                'withheld_credits': withheld_credits,
+                'withheld_transactions': withheld_transactions,
+                'removed_credits': len(credits) + len(withheld_credits),
+                'removed_transactions': (
+                    len(transactions) - len(self._credit_transactions) + len(withheld_transactions)
+                ),
+            }
+
+    def put_back_customer_credits(self, dropped: Dict[str, Any]) -> None:
+        """Put back what ``drop_customer_credits`` took. Call with ``_lock`` released."""
+        customer_id = dropped['customer_id']
+        with self._lock:
+            for credit in dropped['credits']:
+                self._credits[credit.credit_id] = credit
+            if dropped['credit_ids']:
+                self._customer_credits[customer_id] = list(dropped['credit_ids'])
+            self._credit_transactions[:] = list(dropped['transactions'])
+            self.withheld_credits.update(dropped['withheld_credits'])
+            self.withheld_transactions.update(dropped['withheld_transactions'])
+
     def validate_customer_billing(
         self,
         customer_id: str,

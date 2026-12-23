@@ -977,6 +977,28 @@ class TestBillingCreditService:
         assert billing_data['BILL-001']['amount_paid'] == 5.00
         assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == before_credit - 5.00
 
+    def test_a_reset_drops_only_that_customers_credits(self, credit_service):
+        """A reset used to leave the credits, and a restart loaded them again."""
+        from services.billing_credit_service import CreditType
+
+        credit_service._notify_credit_available = lambda *args, **kwargs: None
+        mine = credit_service.create_credit('CUST-001', 20.00, CreditType.OVERPAYMENT, 'Mine')
+        theirs = credit_service.create_credit('CUST-002', 7.00, CreditType.REFUND, 'Theirs')
+        credit_service.withdraw_credit('CUST-001', 4.00)
+
+        dropped = credit_service.drop_customer_credits('CUST-001')
+        assert dropped['removed_credits'] == 1
+        assert dropped['removed_transactions'] == 2
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 0.0
+        assert mine.credit_id not in credit_service._credits
+        assert credit_service.get_customer_credit_balance('CUST-002')['total_credit_balance'] == 7.0
+        assert theirs.credit_id in credit_service._credits
+        assert all(row.get('customer_id') != 'CUST-001' for row in credit_service._credit_transactions)
+
+        credit_service.put_back_customer_credits(dropped)
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 16.0
+        assert credit_service.get_customer_credit_balance('CUST-002')['total_credit_balance'] == 7.0
+
 
 class TestBillingCreditIntegration:
     """Integration tests for billing credits with other services"""
