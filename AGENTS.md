@@ -2021,6 +2021,12 @@ referenced files, commands, paths, and ports still exist.
   the wallet it moves: with the database on, both are one transaction, and
   a store that fails puts the credit back and leaves the bill or wallet as
   it was. A withdrawal is refused the same way when the book is not stored.
+  `POST /api/admin/reset-customer-account` removes that customer's credits
+  and credit transactions, including a withheld or not-yet-applied record
+  that names them, and stores the book before the bills are removed. A
+  store that fails puts those records back, leaves the account as it was,
+  and answers 503. Another customer's credits stay. The platform ledger is
+  a separate book and is kept unless the reset is asked to clear it.
   The unified-payment routes take the customer from the request body.
   `POST /api/unified-payment/deposit` calls
   `_enforce_customer_write(..., allow_staff=False)` before any money moves,

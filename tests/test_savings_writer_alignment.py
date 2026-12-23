@@ -8487,7 +8487,7 @@ def test_the_customer_reset_is_run_only_by_an_admin(monkeypatch):
     callers = {role: _trade_session(portal, f"phins_reset_gate_{role}", role) for role in staff + ("admin", "agent")}
     callers["customer"] = _trade_session(portal, "phins_reset_gate_customer", "customer", keep)
     saves = []
-    monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: saves.append(1))
+    monkeypatch.setattr(portal, "save_ledger_data", lambda *args, **kwargs: saves.append(1) or True)
 
     def books():
         return copy.deepcopy((
@@ -8530,6 +8530,89 @@ def test_the_customer_reset_is_run_only_by_an_admin(monkeypatch):
     finally:
         for token in [token for token in portal.SESSIONS if token.startswith("phins_reset_gate_")]:
             portal.SESSIONS.pop(token, None)
+        _drop_reset_books(portal, keep, added)
+
+
+def test_a_customer_reset_removes_that_customers_billing_credits(monkeypatch):
+    """A reset deleted the bills and left the credits, which a restart loaded again."""
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType, NOT_STORED
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    keep, default = "CUST-RESET-CREDIT-1", "CUST-ASAF-001"
+    other = "CUST-RESET-CREDIT-2"
+    added = _reset_books(portal, keep, default)
+    if other not in portal.CUSTOMERS:
+        portal.CUSTOMERS[other] = {"id": other, "name": "Reset Credit"}
+        added.append(other)
+    service = portal.billing_credit_service
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    callers = {"admin": _trade_session(portal, "phins_reset_credit_admin", "admin")}
+    store_credit_book = portal._store_credit_book
+    try:
+        mine = service.create_credit(keep, 20.0, CreditType.OVERPAYMENT, reason="Overpaid")
+        theirs = service.create_credit(other, 6.0, CreditType.REFUND, reason="Refund")
+        monkeypatch.setattr(portal, "_store_credit_book", lambda: False)
+        status, body = _post_json(RESET_ROUTE, {"customer_id": keep}, headers=callers["admin"])
+        assert status == 503 and body == {"error": NOT_STORED}, body
+        assert service.get_customer_credit_balance(keep)["total_credit_balance"] == 20.0
+        assert mine.credit_id in service._credits
+        assert service.get_customer_credit_balance(other)["total_credit_balance"] == 6.0
+        # The store failed before the bills were removed, so the account is as it was.
+        assert "BILL-RESET-GATE-1" in portal.BILLING and "POL-RESET-GATE-1" in portal.POLICIES
+
+        monkeypatch.setattr(portal, "_store_credit_book", store_credit_book)
+        status, body = _post_json(RESET_ROUTE, {"customer_id": keep}, headers=callers["admin"])
+        assert status == 200 and body["success"] is True, body
+        assert body["removed"]["billing_credits"] == 1
+        assert body["removed"]["billing_credit_transactions"] == 1
+        assert service.get_customer_credit_balance(keep)["total_credit_balance"] == 0.0
+        assert mine.credit_id not in service._credits
+        assert service.get_customer_credit_balance(other)["total_credit_balance"] == 6.0
+        assert theirs.credit_id in service._credits
+    finally:
+        for token in [token for token in portal.SESSIONS if token.startswith("phins_reset_credit_")]:
+            portal.SESSIONS.pop(token, None)
+        _drop_credit_books(portal, (keep, other), {})
+        _drop_reset_books(portal, keep, added)
+
+
+def test_a_reset_credit_does_not_come_back_after_a_restart(monkeypatch, _credit_snapshot_file):
+    """The reset has to store the book, or the next boot loads the credit again."""
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    keep, default = "CUST-RESET-CREDIT-3", "CUST-ASAF-001"
+    other = "CUST-RESET-CREDIT-4"
+    added = _reset_books(portal, keep, default)
+    if other not in portal.CUSTOMERS:
+        portal.CUSTOMERS[other] = {"id": other, "name": "Reset Credit"}
+        added.append(other)
+    service = portal.billing_credit_service
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    admin = _trade_session(portal, "phins_reset_credit_restart", "admin")
+    try:
+        mine = service.create_credit(keep, 11.0, CreditType.OVERPAYMENT, reason="Overpaid")
+        theirs = service.create_credit(other, 4.0, CreditType.REFUND, reason="Refund")
+        assert portal.save_ledger_data(force_db=True) is True
+        status, body = _post_json(RESET_ROUTE, {"customer_id": keep}, headers=admin)
+        assert status == 200 and body["removed"]["billing_credits"] == 1, body
+        stored = _credit_snapshot_file()
+        assert mine.credit_id not in stored.get("billing_credits", {})
+        assert theirs.credit_id in stored.get("billing_credits", {})
+
+        _forget_credit_book(portal)
+        portal._unapplied_credit_records.update(
+            {key: stored[key] for key in portal._CREDIT_RECORD_KEYS if key in stored})
+        portal._apply_loaded_credit_records()
+        assert service.get_customer_credit_balance(keep)["total_credit_balance"] == 0.0
+        assert service.get_customer_credit_balance(other)["total_credit_balance"] == 4.0
+    finally:
+        portal.SESSIONS.pop("phins_reset_credit_restart", None)
+        _drop_credit_books(portal, (keep, other), {})
         _drop_reset_books(portal, keep, added)
 
 

@@ -10276,6 +10276,33 @@ def _apply_loaded_credit_records() -> None:
             print(f"[PERSISTENCE] {label}: {record_id} not applied ({reason}); kept as stored")
 
 
+def _drop_unapplied_customer_credits(customer_id: str) -> Dict[str, Any]:
+    """Take one customer's records out of a credit book that boot has not applied.
+
+    Those records are written back on the next save. A reset that left them
+    would put the credits back. Returns the sections as they were, so a
+    failed store can put them back. A record that does not name its customer
+    stays.
+    """
+    previous = {
+        key: dict(section) if isinstance(section, dict) else section
+        for key, section in _unapplied_credit_records.items()
+    }
+    for key in _CREDIT_RECORD_KEYS:
+        section = _unapplied_credit_records.get(key)
+        if not isinstance(section, dict):
+            continue
+        kept = {}
+        for slot, entry in section.items():
+            record = entry.get('record') if isinstance(entry, dict) else None
+            named = record.get('customer_id') if isinstance(record, dict) else None
+            if named == customer_id:
+                continue
+            kept[slot] = entry
+        _unapplied_credit_records[key] = kept
+    return previous
+
+
 def _credit_records_health() -> Dict[str, Any]:
     """Counts only: stored credit records that were not applied, and sections not yet applied."""
     book = _credit_book()
@@ -57532,7 +57559,9 @@ For claims or questions, please contact:
                         'transaction_ledger_entries': 0,
                         'nft_ledger_entries': 0,
                         'claim_files': 0,
-                        'underwriting_files': 0
+                        'underwriting_files': 0,
+                        'billing_credits': 0,
+                        'billing_credit_transactions': 0
                     },
                     'ledger_preserved': keep_ledger,
                     'complete_reset': not keep_ledger,
@@ -57547,6 +57576,25 @@ For claims or questions, please contact:
                     return
                 
                 with STATE_LOCK:
+                    # The bills are about to go, so the credits issued against
+                    # them go first. The book is stored before anything else
+                    # is removed. A store that fails puts the credits back and
+                    # leaves the account as it was.
+                    if billing_credit_service:
+                        dropped_credits = billing_credit_service.drop_customer_credits(customer_id)
+                        unapplied_before = _drop_unapplied_customer_credits(customer_id)
+                        result['removed']['billing_credits'] = dropped_credits['removed_credits']
+                        result['removed']['billing_credit_transactions'] = dropped_credits['removed_transactions']
+                        if not _store_credit_book():
+                            billing_credit_service.put_back_customer_credits(dropped_credits)
+                            _unapplied_credit_records.clear()
+                            _unapplied_credit_records.update(unapplied_before)
+                            self._set_json_headers(503)
+                            self.wfile.write(json.dumps({
+                                'error': 'The billing credit book could not be stored',
+                            }).encode('utf-8'))
+                            return
+
                     # 1. Remove all policies for this customer
                     policies_to_remove = [pid for pid, p in POLICIES.items() if p.get('customer_id') == customer_id]
                     for pid in policies_to_remove:
