@@ -999,6 +999,36 @@ class TestBillingCreditService:
         assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 16.0
         assert credit_service.get_customer_credit_balance('CUST-002')['total_credit_balance'] == 7.0
 
+    def test_a_stamped_bill_whose_credit_is_gone_is_restored_once(self, credit_service, billing_data):
+        """The stamp stayed after the book was lost, and the check issued nothing."""
+        from services.billing_credit_service import CreditType
+
+        credit_service._notify_credit_available = lambda *args, **kwargs: None
+        billing_data['BILL-002']['credit_issued'] = {'overpayment': 50.0}
+        preview = credit_service.stamped_credits_missing_from_book([])
+        assert preview['restorable'] == 1
+        assert preview['items'][0]['missing'] == 50.0
+
+        restored = credit_service.restore_missing_stamped_credits([])
+        assert len(restored['restored']) == 1
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 50.0
+        again = credit_service.restore_missing_stamped_credits([])
+        assert again['restored'] == []
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 50.0
+
+        credit_service._credits.clear()
+        credit_service._customer_credits.clear()
+        credit_service._credit_transactions.clear()
+        blocked = credit_service.stamped_credits_missing_from_book([
+            {'customer_id': 'CUST-001', 'tx_type': 'credit_applied', 'amount': 10},
+        ])
+        assert blocked['restorable'] == 0 and blocked['blocked'] == 1
+        assert credit_service.restore_missing_stamped_credits([
+            {'customer_id': 'CUST-001', 'type': 'credit_applied', 'amount': 10},
+        ])['restored'] == []
+        assert credit_service.get_customer_credit_balance('CUST-001')['total_credit_balance'] == 0.0
+        assert CreditType.OVERPAYMENT.value == 'overpayment'
+
 
 class TestBillingCreditIntegration:
     """Integration tests for billing credits with other services"""

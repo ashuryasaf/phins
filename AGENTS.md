@@ -2027,6 +2027,14 @@ referenced files, commands, paths, and ports still exist.
   store that fails puts those records back, leaves the account as it was,
   and answers 503. Another customer's credits stay. The platform ledger is
   a separate book and is kept unless the reset is asked to clear it.
+  A bill stamped `credit_issued` while the credit book was not yet stored
+  can still say the credit was issued after that credit is gone, and the
+  check then issues nothing. `GET /api/admin/billing/stamped-credits` and
+  `POST /api/admin/billing/restore-stamped-credits` (admin or accountant)
+  list and restore each stamped amount the book does not hold. A customer
+  whose ledger shows a credit spend the book does not hold is left blocked.
+  The stamp stays. A book that is withheld or not yet applied is refused.
+  A store that fails removes the credits just added and answers 503.
   The unified-payment routes take the customer from the request body.
   `POST /api/unified-payment/deposit` calls
   `_enforce_customer_write(..., allow_staff=False)` before any money moves,
