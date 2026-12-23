@@ -1458,6 +1458,188 @@ class BillingCreditService:
             self.withheld_credits.update(dropped['withheld_credits'])
             self.withheld_transactions.update(dropped['withheld_transactions'])
 
+    # Credit types the bill check records on the bill.
+    _STAMPED_CREDIT_TYPES = (CreditType.OVERPAYMENT, CreditType.BILLING_ERROR)
+    _BOOK_SPEND_ACTIONS = frozenset({'withdraw', 'transfer_to_wallet', 'apply_to_bill'})
+    _LEDGER_SPEND_TYPES = frozenset({'credit_withdrawal', 'credit_transfer', 'credit_applied'})
+
+    @staticmethod
+    def _money(value: Any) -> Optional[Decimal]:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            amount = Decimal(str(value))
+        except (ArithmeticError, ValueError):
+            return None
+        if not amount.is_finite() or amount < 0:
+            return None
+        return amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+    def _book_amount_for_bill(self, bill_id: str, credit_type: CreditType) -> Decimal:
+        return sum(
+            (credit.amount for credit in self._credits.values()
+             if credit.source_bill_id == bill_id and credit.credit_type == credit_type),
+            Decimal('0'))
+
+    def _spend_not_on_the_book(self, ledger_rows: Any) -> Dict[str, str]:
+        """Customers whose ledger credit spends are not covered by the credit book.
+
+        A spend that reached the ledger and is gone from the book may have
+        used the missing credit. Restoring that credit would put the money
+        back after it was already spent.
+        """
+        ledger_spent: Dict[str, Decimal] = {}
+        for row in ledger_rows or ():
+            if not isinstance(row, dict):
+                continue
+            if row.get('type') not in self._LEDGER_SPEND_TYPES and row.get('tx_type') not in self._LEDGER_SPEND_TYPES:
+                continue
+            customer_id = row.get('customer_id')
+            amount = self._money(row.get('amount'))
+            if not isinstance(customer_id, str) or not customer_id or amount is None:
+                continue
+            ledger_spent[customer_id] = ledger_spent.get(customer_id, Decimal('0')) + amount
+        book_spent: Dict[str, Decimal] = {}
+        for row in self._credit_transactions:
+            if not isinstance(row, dict) or row.get('action') not in self._BOOK_SPEND_ACTIONS:
+                continue
+            customer_id = row.get('customer_id')
+            amount = self._money(row.get('amount'))
+            if not isinstance(customer_id, str) or not customer_id or amount is None:
+                continue
+            book_spent[customer_id] = book_spent.get(customer_id, Decimal('0')) + amount
+        blocked = {}
+        for customer_id, spent in ledger_spent.items():
+            if spent > book_spent.get(customer_id, Decimal('0')):
+                blocked[customer_id] = (
+                    'a credit spend is on the ledger and not on the credit book')
+        return blocked
+
+    def stamped_credits_missing_from_book(self, ledger_rows: Any = None) -> Dict[str, Any]:
+        """Bills stamped for a credit the book does not hold.
+
+        The bill check records the amount issued on the bill. A check that
+        finds that record issues nothing more, even when the credit itself
+        is gone. This lists each stamped amount the book does not hold.
+        A customer whose ledger shows a credit spend the book does not hold
+        is blocked: that spend may have used the missing credit.
+        """
+        with self._lock:
+            if self.withheld_credits or self.withheld_transactions:
+                return {
+                    'items': [],
+                    'restorable': 0,
+                    'blocked': 0,
+                    'book': 'withheld',
+                }
+            unexplained = self._spend_not_on_the_book(ledger_rows)
+            items = []
+            for bill_id, bill in list(self._billing.items()):
+                if not isinstance(bill, dict):
+                    continue
+                record = bill.get(self.CREDIT_ISSUED_FIELD)
+                if not record:
+                    continue
+                customer_id = bill.get('customer_id')
+                if not isinstance(record, dict) or not isinstance(customer_id, str) or not customer_id:
+                    items.append({
+                        'bill_id': bill_id,
+                        'customer_id': customer_id if isinstance(customer_id, str) else None,
+                        'status': 'blocked',
+                        'reason': 'the credit already issued cannot be read',
+                    })
+                    continue
+                for credit_type in self._STAMPED_CREDIT_TYPES:
+                    if credit_type.value not in record:
+                        continue
+                    stamped = self._money(record.get(credit_type.value))
+                    if stamped is None:
+                        items.append({
+                            'bill_id': bill_id,
+                            'customer_id': customer_id,
+                            'credit_type': credit_type.value,
+                            'status': 'blocked',
+                            'reason': 'the credit already issued cannot be read',
+                        })
+                        continue
+                    on_book = self._book_amount_for_bill(str(bill_id), credit_type)
+                    missing = (stamped - on_book).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                    if missing <= 0:
+                        continue
+                    reason = unexplained.get(customer_id)
+                    items.append({
+                        'bill_id': str(bill_id),
+                        'customer_id': customer_id,
+                        'credit_type': credit_type.value,
+                        'stamped': float(stamped),
+                        'on_book': float(on_book),
+                        'missing': float(missing),
+                        'status': 'blocked' if reason else 'restorable',
+                        'reason': reason,
+                    })
+            return {
+                'items': items,
+                'restorable': sum(1 for item in items if item['status'] == 'restorable'),
+                'blocked': sum(1 for item in items if item['status'] == 'blocked'),
+                'book': 'intact',
+            }
+
+    def restore_missing_stamped_credits(self, ledger_rows: Any = None,
+                                        customer_id: Optional[str] = None) -> Dict[str, Any]:
+        """Put back each stamped credit the book does not hold.
+
+        The bill stamp stays as it is. The caller stores the book. A store
+        that fails removes what this call added. Call with the bill locks
+        released: this takes ``_lock`` only.
+        """
+        preview = self.stamped_credits_missing_from_book(ledger_rows)
+        restored = []
+        if preview['book'] != 'intact':
+            return {'restored': restored, 'preview': preview}
+        for item in preview['items']:
+            if item['status'] != 'restorable':
+                continue
+            if customer_id and item['customer_id'] != customer_id:
+                continue
+            credit = self.create_credit(
+                customer_id=item['customer_id'],
+                amount=item['missing'],
+                credit_type=CreditType(item['credit_type']),
+                reason='Restored: the bill was stamped and the credit was not on the book',
+                source_bill_id=item['bill_id'],
+                stored_by_caller=True,
+            )
+            restored.append({
+                'credit_id': credit.credit_id,
+                'bill_id': item['bill_id'],
+                'customer_id': item['customer_id'],
+                'credit_type': item['credit_type'],
+                'amount': item['missing'],
+            })
+        return {'restored': restored, 'preview': preview}
+
+    def discard_credits(self, credit_ids: List[str]) -> None:
+        """Remove credits this process added and has not stored. Call with ``_lock`` released."""
+        wanted = set(credit_ids)
+        with self._lock:
+            for credit_id in wanted:
+                credit = self._credits.pop(credit_id, None)
+                self._sealed_credits.pop(credit_id, None)
+                if credit is None:
+                    continue
+                held = self._customer_credits.get(credit.customer_id) or []
+                self._customer_credits[credit.customer_id] = [
+                    held_id for held_id in held if held_id != credit_id]
+            kept = []
+            for row in self._credit_transactions:
+                transaction_id = row.get('id') if isinstance(row, dict) else None
+                if isinstance(row, dict) and row.get('credit_id') in wanted and row.get('action') == 'create':
+                    if isinstance(transaction_id, str):
+                        self._sealed_transactions.pop(transaction_id, None)
+                    continue
+                kept.append(row)
+            self._credit_transactions[:] = kept
+
     def validate_customer_billing(
         self,
         customer_id: str,

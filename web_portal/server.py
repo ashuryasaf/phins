@@ -43632,6 +43632,29 @@ For claims or questions, please contact:
             self.wfile.write(json.dumps({'success': True, 'premium_tax': status}, default=str).encode('utf-8'))
             return
 
+        if path == '/api/admin/billing/stamped-credits':
+            if not require_role(session, ['admin', 'accountant']):
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+                return
+            if not billing_credit_enabled or not billing_credit_service:
+                self._set_json_headers(503)
+                self.wfile.write(json.dumps({'error': 'Billing credit service not available'}).encode('utf-8'))
+                return
+            health = _credit_records_health()
+            if health['state'] != 'intact':
+                self._set_json_headers(409)
+                self.wfile.write(json.dumps({
+                    'error': 'The billing credit book is not intact',
+                    'credit_records': health,
+                }).encode('utf-8'))
+                return
+            preview = billing_credit_service.stamped_credits_missing_from_book(
+                list(TRANSACTION_LEDGER.values()))
+            self._set_json_headers()
+            self.wfile.write(json.dumps({'success': True, 'stamped_credits': preview}, default=str).encode('utf-8'))
+            return
+
         if path == '/api/admin/cashflow/kernel-pins':
             if not require_role(session, ['admin', 'accountant', 'actuary']):
                 self._set_json_headers(403)
@@ -57530,6 +57553,60 @@ For claims or questions, please contact:
                 self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
             return
         
+        # A bill stamped while the credit book was not yet stored can still
+        # say the credit was issued after that credit is gone. The check
+        # then issues nothing. This puts the missing credit back.
+        if path == '/api/admin/billing/restore-stamped-credits':
+            if not require_role(session, ['admin', 'accountant']):
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+                return
+            if not billing_credit_enabled or not billing_credit_service:
+                self._set_json_headers(503)
+                self.wfile.write(json.dumps({'error': 'Billing credit service not available'}).encode('utf-8'))
+                return
+            try:
+                data = json.loads(body or '{}')
+            except json.JSONDecodeError:
+                self._set_json_headers(400)
+                self.wfile.write(json.dumps({'error': 'Invalid JSON body'}).encode('utf-8'))
+                return
+            customer_id = data.get('customer_id')
+            if customer_id is not None and (not isinstance(customer_id, str) or not customer_id):
+                self._set_json_headers(400)
+                self.wfile.write(json.dumps({'error': 'customer_id must be a customer id'}).encode('utf-8'))
+                return
+            health = _credit_records_health()
+            if health['state'] != 'intact':
+                self._set_json_headers(409)
+                self.wfile.write(json.dumps({
+                    'error': 'The billing credit book is not intact',
+                    'credit_records': health,
+                }).encode('utf-8'))
+                return
+            result = billing_credit_service.restore_missing_stamped_credits(
+                list(TRANSACTION_LEDGER.values()), customer_id=customer_id)
+            restored_ids = [row['credit_id'] for row in result['restored']]
+            if restored_ids and not _store_credit_book():
+                billing_credit_service.discard_credits(restored_ids)
+                self._set_json_headers(503)
+                self.wfile.write(json.dumps({
+                    'error': 'The billing credit book could not be stored',
+                }).encode('utf-8'))
+                return
+            for row in result['restored']:
+                credit = billing_credit_service._credits.get(row['credit_id'])
+                if credit is not None:
+                    billing_credit_service._notify_credit_available(row['customer_id'], credit)
+            self._set_json_headers(200)
+            self.wfile.write(json.dumps({
+                'success': True,
+                'restored': result['restored'],
+                'stamped_credits': billing_credit_service.stamped_credits_missing_from_book(
+                    list(TRANSACTION_LEDGER.values())),
+            }, default=str).encode('utf-8'))
+            return
+
         # Admin: Reset customer account (remove policies, applications, claims, bills)
         # Keeps customer profile and ledger history for audit trail
         if path == '/api/admin/reset-customer-account':

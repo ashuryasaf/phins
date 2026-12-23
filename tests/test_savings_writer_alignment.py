@@ -8616,6 +8616,138 @@ def test_a_reset_credit_does_not_come_back_after_a_restart(monkeypatch, _credit_
         _drop_reset_books(portal, keep, added)
 
 
+def test_a_stamped_bill_is_restored_only_when_the_missing_credit_was_not_spent(monkeypatch):
+    """The stamp stayed after the book was lost, and the billing check issued nothing."""
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-STAMP-RESTORE-1", "CUST-STAMP-RESTORE-2"
+    for customer_id in (owner, other):
+        portal.CUSTOMERS[customer_id] = {"id": customer_id, "name": "Stamp Restore"}
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    service = portal.billing_credit_service
+    admin = _trade_session(portal, "phins_stamp_restore_admin", "admin")
+    customer = _trade_session(portal, "phins_stamp_restore_owner", "customer", owner)
+    try:
+        status, body = _post_json("/api/billing/validate", {"customer_id": owner}, headers=customer)
+        assert status == 200 and body["credits_detected"][0]["issued"] == 15.0, body
+        status, body = _post_json("/api/billing/validate", {"customer_id": other},
+                                  headers=_trade_session(portal, "phins_stamp_restore_other", "customer", other))
+        assert status == 200 and body["credits_detected"][0]["issued"] == 2.0, body
+        assert portal.BILLING[bills["first"]]["credit_issued"] == {"overpayment": 15.0}
+
+        service._credits.clear()
+        service._customer_credits.clear()
+        service._credit_transactions.clear()
+        found = service.validate_customer_billing(owner, auto_create_credits=True).to_dict()
+        assert found["credits_detected"][0]["issued"] == 0.0
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 0.0
+
+        assert _get_json("/api/admin/billing/stamped-credits")[0] == 403
+        assert _post_json("/api/admin/billing/restore-stamped-credits", {}, headers=customer)[0] == 403
+        accountant = _trade_session(portal, "phins_stamp_restore_accountant", "accountant")
+        status, preview = _get_json("/api/admin/billing/stamped-credits", headers=accountant)
+        assert status == 200 and preview["stamped_credits"]["restorable"] >= 1, preview
+        missing = [row for row in preview["stamped_credits"]["items"] if row.get("bill_id") == bills["first"]]
+        assert missing and missing[0]["status"] == "restorable" and missing[0]["missing"] == 15.0
+
+        service.withheld_credits["CREDIT-STAMP-WITHHELD"] = {"customer_id": owner}
+        assert _get_json("/api/admin/billing/stamped-credits", headers=admin)[0] == 409
+        assert _post_json("/api/admin/billing/restore-stamped-credits",
+                          {"customer_id": owner}, headers=admin)[0] == 409
+        service.withheld_credits.pop("CREDIT-STAMP-WITHHELD", None)
+
+        portal.BILLING[bills["first"]]["credit_issued"] = "unreadable"
+        status, preview = _get_json("/api/admin/billing/stamped-credits", headers=admin)
+        blocked = [row for row in preview["stamped_credits"]["items"] if row.get("bill_id") == bills["first"]]
+        assert blocked and blocked[0]["status"] == "blocked", preview
+        status, body = _post_json("/api/admin/billing/restore-stamped-credits",
+                                  {"customer_id": owner}, headers=admin)
+        assert status == 200 and body["restored"] == [], body
+        portal.BILLING[bills["first"]]["credit_issued"] = {"overpayment": 15.0}
+
+        store_credit_book = portal._store_credit_book
+        monkeypatch.setattr(portal, "_store_credit_book", lambda: False)
+        status, body = _post_json("/api/admin/billing/restore-stamped-credits",
+                                  {"customer_id": owner}, headers=admin)
+        assert status == 503 and body == {"error": "The billing credit book could not be stored"}, body
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 0.0
+        monkeypatch.setattr(portal, "_store_credit_book", store_credit_book)
+
+        status, body = _post_json("/api/admin/billing/restore-stamped-credits",
+                                  {"customer_id": owner}, headers=admin)
+        assert status == 200 and len(body["restored"]) == 1 and body["restored"][0]["amount"] == 15.0, body
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 15.0
+        assert service.get_customer_credit_balance(other)["total_credit_balance"] == 0.0
+        assert portal.BILLING[bills["first"]]["credit_issued"] == {"overpayment": 15.0}
+
+        status, body = _post_json("/api/admin/billing/restore-stamped-credits",
+                                  {"customer_id": owner}, headers=admin)
+        assert status == 200 and body["restored"] == [], body
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 15.0
+
+        # The other customer's credit is still missing, and a spend on the ledger blocks that restore.
+        portal.TRANSACTION_LEDGER["TX-STAMP-RESTORE-SPEND"] = {
+            "id": "TX-STAMP-RESTORE-SPEND", "customer_id": other,
+            "tx_type": "credit_applied", "type": "credit_applied", "amount": 2.0,
+        }
+        status, preview = _get_json("/api/admin/billing/stamped-credits", headers=admin)
+        blocked = [row for row in preview["stamped_credits"]["items"] if row.get("bill_id") == bills["theirs"]]
+        assert blocked and blocked[0]["status"] == "blocked", preview
+        status, body = _post_json("/api/admin/billing/restore-stamped-credits",
+                                  {"customer_id": other}, headers=admin)
+        assert status == 200 and body["restored"] == [], body
+        assert service.get_customer_credit_balance(other)["total_credit_balance"] == 0.0
+    finally:
+        for token in [token for token in portal.SESSIONS if token.startswith("phins_stamp_restore_")]:
+            portal.SESSIONS.pop(token, None)
+        portal.TRANSACTION_LEDGER.pop("TX-STAMP-RESTORE-SPEND", None)
+        _drop_credit_books(portal, (owner, other), bills)
+        for customer_id in (owner, other):
+            portal.CUSTOMERS.pop(customer_id, None)
+
+
+def test_a_restored_stamped_credit_is_still_there_after_a_restart(monkeypatch, _credit_snapshot_file):
+    """The restore has to store the book, or the next boot loses the credit again."""
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-STAMP-RESTORE-3", "CUST-STAMP-RESTORE-4"
+    for customer_id in (owner, other):
+        portal.CUSTOMERS[customer_id] = {"id": customer_id, "name": "Stamp Restore"}
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    service = portal.billing_credit_service
+    admin = _trade_session(portal, "phins_stamp_restore_restart", "admin")
+    customer = _trade_session(portal, "phins_stamp_restore_restart_owner", "customer", owner)
+    try:
+        status, body = _post_json("/api/billing/validate", {"customer_id": owner}, headers=customer)
+        assert status == 200 and body["credits_detected"][0]["issued"] == 15.0, body
+        service._credits.clear()
+        service._customer_credits.clear()
+        service._credit_transactions.clear()
+        status, body = _post_json("/api/admin/billing/restore-stamped-credits",
+                                  {"customer_id": owner}, headers=admin)
+        assert status == 200 and len(body["restored"]) == 1, body
+        stored = _credit_snapshot_file()
+        credit_id = body["restored"][0]["credit_id"]
+        assert credit_id in stored.get("billing_credits", {})
+
+        _forget_credit_book(portal)
+        portal._unapplied_credit_records.update(
+            {key: stored[key] for key in portal._CREDIT_RECORD_KEYS if key in stored})
+        portal._apply_loaded_credit_records()
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 15.0
+        assert portal.BILLING[bills["first"]]["credit_issued"] == {"overpayment": 15.0}
+    finally:
+        for token in [token for token in portal.SESSIONS if token.startswith("phins_stamp_restore_restart")]:
+            portal.SESSIONS.pop(token, None)
+        _drop_credit_books(portal, (owner, other), bills)
+        for customer_id in (owner, other):
+            portal.CUSTOMERS.pop(customer_id, None)
+
+
 def _overpaid_books(monkeypatch, portal, owner, other):
     """The owner overpaid one bill by 15.00; another customer overpaid theirs by 2.00."""
     service = portal.billing_credit_service
