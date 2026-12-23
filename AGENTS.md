@@ -2022,8 +2022,12 @@ referenced files, commands, paths, and ports still exist.
   a store that fails puts the credit back and leaves the bill or wallet as
   it was. Inside that unit the snapshot file is not written until the unit
   commits, including when there is no database copy, so a rollback leaves
-  the file showing the credit as it was. A withdrawal is refused the same
-  way when the book is not stored.
+  the file showing the credit as it was. The bill records `credit_applied`
+  in that same unit, and a wallet transfer leaves a `credit_transfer` row
+  on the wallet. Boot takes any such spend the restored book does not hold,
+  so a crash after commit and before the file save does not put the credit
+  back. A bill with no stamp is left as it is. A withdrawal is refused the
+  same way when the book is not stored.
   `POST /api/admin/reset-customer-account` removes that customer's credits
   and credit transactions, including a withheld or not-yet-applied record
   that names them, and stores the book before the bills are removed. A

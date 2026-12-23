@@ -9725,6 +9725,7 @@ def test_a_file_only_credit_spend_waits_until_the_unit_commits(monkeypatch, _cre
         assert seen == [("12.00", "active")]
         assert file_remaining() == ("8.00", "active")
         assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+        assert float(portal.BILLING[bills["open"]]["credit_applied"]) == 4.0
         assert portal.BILLING[bills["open"]]["status"] == "partial"
 
         def store_then_doom(unit):
@@ -9744,6 +9745,7 @@ def test_a_file_only_credit_spend_waits_until_the_unit_commits(monkeypatch, _cre
         assert file_remaining() == ("8.00", "active")
         assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
         assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+        assert float(portal.BILLING[bills["open"]]["credit_applied"]) == 4.0
         assert portal.BILLING[bills["open"]]["status"] == "partial"
         assert credit.credit_id in service._credits
 
@@ -9756,6 +9758,144 @@ def test_a_file_only_credit_spend_waits_until_the_unit_commits(monkeypatch, _cre
         assert file_remaining() == ("8.00", "active")
         assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
         assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+        assert float(portal.BILLING[bills["open"]]["credit_applied"]) == 4.0
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_committed_credit_spend_is_taken_when_the_book_file_is_still_behind(monkeypatch):
+    """A crash after the bill commits can restore the unspent credit. The bill stamp takes that spend."""
+    import copy
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-RECON-1", "CUST-CREDIT-RECON-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    bills["open"] = "BILL-CHECK-RECON-1"
+    portal.BILLING[bills["open"]] = {"id": bills["open"], "customer_id": owner, "amount": 9.0, "amount_due": 9.0,
+                                     "amount_paid": 0.0, "status": "outstanding"}
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    monkeypatch.setitem(portal.HEALTH_WALLETS, owner, {"balance": 20.0, "transactions": []})
+    callers = _payment_gate_sessions(portal, owner, other)
+    try:
+        credit = service.create_credit(owner, 12.0, CreditType.REFUND, reason="Refund")
+        before = copy.deepcopy(service.export_book_records())
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 4},
+                                  headers=callers["owner"])
+        assert status == 200 and body["amount_applied"] == 4.0, body
+        assert float(portal.BILLING[bills["open"]]["credit_applied"]) == 4.0
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
+
+        # The bill kept the stamp. The book came back as it was before the spend.
+        _forget_credit_book(portal)
+        service.restore_book_records(before)
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 12.0
+        report = service.reconcile_durable_spends()
+        assert report["applied"] == 4.0 and report["transferred"] == 0.0, report
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
+        assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+        assert any(row.get("reconciled") and row.get("bill_id") == bills["open"]
+                   for row in service._credit_transactions)
+
+        again = service.reconcile_durable_spends()
+        assert again["applied"] == 0.0 and again["transferred"] == 0.0, again
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
+
+        # A bill paid with credit before the stamp existed is left as it is.
+        _forget_credit_book(portal)
+        service.restore_book_records(before)
+        portal.BILLING[bills["open"]] = dict(portal.BILLING[bills["open"]], credit_applied=None)
+        report = service.reconcile_durable_spends()
+        assert report["applied"] == 0.0, report
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 12.0
+        assert credit.credit_id in service._credits
+
+        # A wallet transfer that the book missed is taken from the wallet row.
+        portal.BILLING[bills["open"]] = dict(portal.BILLING[bills["open"]], credit_applied=4.0, amount_paid=4.0,
+                                             status="partial")
+        status, body = _post_json("/api/billing/credits/transfer-to-wallet",
+                                  {"customer_id": owner, "amount": 3},
+                                  headers=callers["owner"])
+        assert status == 200 and body["new_wallet_balance"] == 23.0, body
+        _forget_credit_book(portal)
+        service.restore_book_records(before)
+        # The apply stamp is still on the bill, and the wallet still holds the transfer.
+        report = service.reconcile_durable_spends()
+        assert report["applied"] == 4.0 and report["transferred"] == 3.0, report
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 5.0
+        assert portal.HEALTH_WALLETS[owner]["balance"] == 23.0
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+        portal.HEALTH_WALLETS.pop(owner, None)
+
+
+def test_a_file_only_credit_spend_is_reconciled_after_a_crash_before_the_file_save(monkeypatch, _credit_snapshot_file):
+    """With no database copy, a crash after commit left the file showing the credit unspent."""
+    import os
+
+    import pytest
+
+    import web_portal.server as portal
+    from services.billing_credit_service import CreditType
+    if os.environ.get("USE_DATABASE", "false").lower() in ("false", "0", "no") or not portal.USE_DATABASE:
+        pytest.skip("the bill commits apart from the snapshot file only with the database on")
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-CREDIT-CRASH-1", "CUST-CREDIT-CRASH-2"
+    service = portal.billing_credit_service
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    bills["open"] = "BILL-CHECK-CRASH-1"
+    portal.BILLING[bills["open"]] = {"id": bills["open"], "customer_id": owner, "amount": 9.0, "amount_due": 9.0,
+                                     "amount_paid": 0.0, "status": "outstanding"}
+    monkeypatch.setattr(service, "_notify_credit_available", lambda *args, **kwargs: None)
+    callers = _payment_gate_sessions(portal, owner, other)
+    store = portal._ledger_snapshot_store
+    if store is not None:
+        monkeypatch.setattr(store, "enabled", False)
+
+    def file_remaining():
+        snapshot = _credit_snapshot_file() or {}
+        rows = snapshot.get("billing_credits") or {}
+        mine = [entry["record"] for entry in rows.values()
+                if isinstance(entry, dict) and (entry.get("record") or {}).get("customer_id") == owner]
+        assert len(mine) == 1, mine
+        return mine[0]["remaining_amount"], mine[0]["status"]
+
+    try:
+        service.create_credit(owner, 12.0, CreditType.REFUND, reason="Refund")
+        assert portal.save_ledger_data(force_db=True) is True
+        assert file_remaining() == ("12.00", "active")
+        stale = _credit_snapshot_file.path.read_bytes()
+
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 4},
+                                  headers=callers["owner"])
+        assert status == 200 and body["amount_applied"] == 4.0, body
+        assert file_remaining() == ("8.00", "active")
+        assert float(portal.BILLING[bills["open"]]["credit_applied"]) == 4.0
+
+        # The unit committed the bill. The file save did not land.
+        _credit_snapshot_file.path.write_bytes(stale)
+        _forget_credit_book(portal)
+        assert portal.load_ledger_data() is True
+        portal.sync_loaded_algo_data()
+        assert float(portal.BILLING[bills["open"]]["amount_paid"]) == 4.0
+        assert float(portal.BILLING[bills["open"]]["credit_applied"]) == 4.0
+        assert service.get_customer_credit_balance(owner)["total_credit_balance"] == 8.0
+        assert file_remaining() == ("8.00", "active")
+
+        status, body = _post_json("/api/billing/credits/apply-to-bill",
+                                  {"customer_id": owner, "bill_id": bills["open"], "amount": 8.01},
+                                  headers=callers["owner"])
+        assert status == 400 and body["error"] == "Insufficient credit balance", body
     finally:
         _close_payment_gate_sessions(portal)
         _drop_credit_books(portal, (owner, other), bills)

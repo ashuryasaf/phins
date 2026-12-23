@@ -10250,6 +10250,29 @@ def _export_credit_records() -> Dict[str, Any]:
     return sections
 
 
+def _reconcile_credit_spends_after_boot() -> None:
+    """Take a credit spend the bill or wallet kept and the restored book missed.
+
+    The snapshot file is written after the money unit commits. A crash in
+    that gap restores the unspent credit. The bill stamp and the wallet
+    transfer rows commit with the unit, so they are the record used here.
+    """
+    book = _credit_book()
+    if book is None:
+        return
+    try:
+        report = book.reconcile_durable_spends()
+    except Exception as exc:
+        print(f"[PERSISTENCE] Billing credit spend not reconciled ({type(exc).__name__})")
+        return
+    applied = report.get('applied') or 0
+    transferred = report.get('transferred') or 0
+    if applied or transferred:
+        print(f"  - Billing credit spends reconciled: applied {applied}, transferred {transferred}")
+    for customer_id in report.get('short') or ():
+        print(f"[PERSISTENCE] Billing credit spend for {customer_id} is larger than the credit left")
+
+
 def _apply_loaded_credit_records() -> None:
     """Put the billing credit book read at boot into the credit service.
 
@@ -11661,6 +11684,9 @@ def load_ledger_data(allow_db_snapshot: bool = False):
             data,
             prefer_sealed=(_LEDGER_LOAD_SOURCE == 'database'),
         )
+        # Wallets are durable only after that hydrate. A transfer that
+        # committed while the credit file stayed behind is taken here.
+        _reconcile_credit_spends_after_boot()
         if _LEDGER_LOAD_SOURCE == 'file':
             _resume_stale_ledger_snapshot_copy(data)
         _clear_ledger_dirty_after_restore()
@@ -11705,6 +11731,7 @@ def sync_loaded_algo_data():
         print(f"[PERSISTENCE] Error syncing algo data: {e}")
     _apply_loaded_trading_records()
     _apply_loaded_credit_records()
+    _reconcile_credit_spends_after_boot()
 
 def schedule_periodic_save():
     """Schedule periodic saves of ledger data"""
