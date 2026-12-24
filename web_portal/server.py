@@ -27315,6 +27315,64 @@ class PortalHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _billing_projection_customer(self, requested_customer_id: Any, customer_email: Any,
+                                     resource: str = 'billing projections'):
+        """Name the customer a billing projection, summary, or integrity read may see.
+
+        A customer, agent, or supplier reads only their own row, even when the
+        request names someone else. Staff in ``CUSTOMER_BOOK_READ_ROLES`` may
+        name any customer. An email is resolved first so a lookup by address
+        is the same check as a lookup by id. Authentication is required
+        outside test mode; a tokenless test-mode probe stays allowed.
+
+        Returns ``(True, customer_id, email)`` when the request may proceed.
+        On denial the 401/403 JSON response has been written and the first
+        value is ``False``.
+        """
+        session = self._get_session()
+        if not session and not PHINS_TEST_MODE:
+            self._set_json_headers(401)
+            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+            return False, None, None
+
+        role = get_effective_role(session) if session else ''
+        user = get_session_user(session) or {}
+        session_customer_id = (
+            user.get('customer_id')
+            or (session.get('customer_id') if session else None)
+        )
+        if session and role in _CUSTOMER_BOOK_OWN_ROLES:
+            if not session_customer_id:
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({
+                    'error': 'Customer session invalid - no customer_id'
+                }).encode('utf-8'))
+                return False, None, None
+            requested_customer_id = session_customer_id
+            if not customer_email:
+                customer_email = (CUSTOMERS.get(session_customer_id) or {}).get('email')
+
+        resolved = requested_customer_id or None
+        if not resolved and customer_email and billing_projection_service:
+            resolved = billing_projection_service.resolve_customer_id(None, customer_email)
+
+        if resolved:
+            if not self._enforce_customer_read(resolved, resource):
+                return False, None, None
+            return True, resolved, customer_email
+
+        if not requested_customer_id and not customer_email:
+            return True, None, customer_email
+
+        if not session and PHINS_TEST_MODE:
+            return True, requested_customer_id, customer_email
+        if session and role in CUSTOMER_BOOK_READ_ROLES:
+            return True, requested_customer_id, customer_email
+
+        self._set_json_headers(403)
+        self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
+        return False, None, None
+
     def _enforce_billing_platform_book(self, action: str) -> bool:
         """Guard a billing read of the whole book (stats, fraud alerts).
 
@@ -37958,14 +38016,23 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'customer_id unavailable'}).encode('utf-8'))
                 return
+            if role in _CUSTOMER_BOOK_OWN_ROLES and not session_customer_id:
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
+                return
 
-            # Determine which policies belong to this customer
-            if role == 'customer':
+            # A customer, agent, or supplier sees only their own unpaid bills.
+            # Staff who read a customer's book see the next unpaid bill on the book.
+            if role in _CUSTOMER_BOOK_OWN_ROLES:
                 policy_ids = {p.get('id') for p in POLICIES.values() if p.get('customer_id') == session_customer_id}
                 bills = [b for b in BILLING.values()
                          if b.get('policy_id') in policy_ids and not status_eq(b, 'paid')]
-            else:
+            elif role in CUSTOMER_BOOK_READ_ROLES:
                 bills = [b for b in BILLING.values() if not status_eq(b, 'paid')]
+            else:
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
+                return
 
             def _due_ts(b: Dict[str, Any]) -> float:
                 try:
@@ -38003,24 +38070,15 @@ For claims or questions, please contact:
             customer_email = qs.get('customer_email', [None])[0]
             policy_id = qs.get('policy_id', [None])[0]
             projection_months = int(qs.get('months', [12])[0])
-            
-            # SECURITY: Enforce customer data isolation
+
+            allowed, requested_customer_id, customer_email = self._billing_projection_customer(
+                requested_customer_id, customer_email, 'billing projections')
+            if not allowed:
+                return
+
             user = get_session_user(session) or {}
-            role = (user.get('role') or session.get('role', '') if session else '').lower()
+            role = get_effective_role(session) if session else ''
             session_customer_id = user.get('customer_id') or (session.get('customer_id') if session else None)
-            
-            # For customer role, force their own customer_id
-            if role == 'customer':
-                if session_customer_id:
-                    requested_customer_id = session_customer_id
-                    # Also get email for lookup
-                    cust = CUSTOMERS.get(session_customer_id, {})
-                    if not customer_email:
-                        customer_email = cust.get('email')
-                else:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Customer ID not found in session'}).encode('utf-8'))
-                    return
             
             # Require customer_id or email
             if not requested_customer_id and not customer_email:
@@ -38078,22 +38136,11 @@ For claims or questions, please contact:
             
             requested_customer_id = qs.get('customer_id', [None])[0]
             customer_email = qs.get('customer_email', [None])[0]
-            
-            # SECURITY: Enforce customer data isolation
-            user = get_session_user(session) or {}
-            role = (user.get('role') or session.get('role', '') if session else '').lower()
-            session_customer_id = user.get('customer_id') or (session.get('customer_id') if session else None)
-            
-            if role == 'customer':
-                if session_customer_id:
-                    requested_customer_id = session_customer_id
-                    cust = CUSTOMERS.get(session_customer_id, {})
-                    if not customer_email:
-                        customer_email = cust.get('email')
-                else:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Customer ID not found in session'}).encode('utf-8'))
-                    return
+
+            allowed, requested_customer_id, customer_email = self._billing_projection_customer(
+                requested_customer_id, customer_email, 'billing summary')
+            if not allowed:
+                return
             
             if not requested_customer_id and not customer_email:
                 self._set_json_headers(400)
@@ -38124,22 +38171,20 @@ For claims or questions, please contact:
                 return
             
             requested_customer_id = qs.get('customer_id', [None])[0]
-            
-            # SECURITY: Enforce role requirements
+
+            session = self._get_session()
+            role = get_effective_role(session) if session else ''
             user = get_session_user(session) or {}
-            role = (user.get('role') or session.get('role', '') if session else '').lower()
             session_customer_id = user.get('customer_id') or (session.get('customer_id') if session else None)
-            
-            # For customer role, force their own customer_id
-            if role == 'customer':
+            if session and role in _CUSTOMER_BOOK_OWN_ROLES:
                 requested_customer_id = session_customer_id
-            
-            # For system-wide validation, require admin/accountant role
-            if not requested_customer_id and role not in ['admin', 'accountant']:
-                self._set_json_headers(403)
-                self.wfile.write(json.dumps({
-                    'error': 'Admin or accountant role required for system-wide integrity check'
-                }).encode('utf-8'))
+
+            if requested_customer_id:
+                allowed, requested_customer_id, _email = self._billing_projection_customer(
+                    requested_customer_id, None, 'billing integrity')
+                if not allowed:
+                    return
+            elif not self._enforce_billing_platform_book('billing integrity'):
                 return
             
             try:
@@ -70588,22 +70633,15 @@ For claims or questions, please contact:
             policy_id = data.get('policy_id')
             projection_months = int(data.get('months', 12))
             include_all_policies = data.get('include_all_policies', True)
-            
-            # SECURITY: Enforce customer data isolation
+
+            allowed, requested_customer_id, customer_email = self._billing_projection_customer(
+                requested_customer_id, customer_email, 'billing projections')
+            if not allowed:
+                return
+
             user = get_session_user(session) or {}
-            role = (user.get('role') or session.get('role', '') if session else '').lower()
+            role = get_effective_role(session) if session else ''
             session_customer_id = user.get('customer_id') or (session.get('customer_id') if session else None)
-            
-            if role == 'customer':
-                if session_customer_id:
-                    requested_customer_id = session_customer_id
-                    cust = CUSTOMERS.get(session_customer_id, {})
-                    if not customer_email:
-                        customer_email = cust.get('email')
-                else:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Customer ID not found in session'}).encode('utf-8'))
-                    return
             
             if not requested_customer_id and not customer_email:
                 self._set_json_headers(400)
@@ -70680,6 +70718,9 @@ For claims or questions, please contact:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'prepaid_months must be at least 1'}).encode('utf-8'))
                 return
+
+            if not self._enforce_customer_read(customer_id, 'billing prepaid discount'):
+                return
             
             # SECURITY: Verify customer owns this policy
             policy = POLICIES.get(policy_id, {})
@@ -70720,20 +70761,20 @@ For claims or questions, please contact:
                 data = {}
             
             requested_customer_id = data.get('customer_id')
-            
-            # SECURITY: Enforce role requirements
+
+            session = self._get_session()
+            role = get_effective_role(session) if session else ''
             user = get_session_user(session) or {}
-            role = (user.get('role') or session.get('role', '') if session else '').lower()
             session_customer_id = user.get('customer_id') or (session.get('customer_id') if session else None)
-            
-            if role == 'customer':
+            if session and role in _CUSTOMER_BOOK_OWN_ROLES:
                 requested_customer_id = session_customer_id
-            
-            if not requested_customer_id and role not in ['admin', 'accountant']:
-                self._set_json_headers(403)
-                self.wfile.write(json.dumps({
-                    'error': 'Admin or accountant role required for system-wide integrity check'
-                }).encode('utf-8'))
+
+            if requested_customer_id:
+                allowed, requested_customer_id, _email = self._billing_projection_customer(
+                    requested_customer_id, None, 'billing integrity')
+                if not allowed:
+                    return
+            elif not self._enforce_billing_platform_book('billing integrity'):
                 return
             
             try:
