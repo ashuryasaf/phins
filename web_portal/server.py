@@ -63163,18 +63163,54 @@ For claims or questions, please contact:
 
                     transaction_id = str(transaction_id).strip()
 
+                    session = self._get_session()
+                    if not session and not PHINS_TEST_MODE:
+                        self._set_json_headers(401)
+                        self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+                        return
+
                     transaction = billing_engine.get_transaction(transaction_id)
-                    if transaction:
-                        if not self._enforce_customer_write(
-                            transaction.get('customer_id'), 'billing refund'
-                        ):
-                            return
-                    else:
-                        session = self._get_session()
-                        if not session and not PHINS_TEST_MODE:
-                            self._set_json_headers(401)
-                            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
-                            return
+                    if not transaction:
+                        # A miss must not reach refund_payment: a row that
+                        # appears after the lookup would otherwise be refunded
+                        # with no customer check. Staff still see not found;
+                        # anyone else is refused so a missing id cannot be
+                        # probed against another customer's transaction.
+                        if session:
+                            user = get_session_user(session) or {}
+                            role = (
+                                user.get('role')
+                                or session.get('role')
+                                or ''
+                            ).lower()
+                            if not is_operational_staff_role(role):
+                                self._set_json_headers(403)
+                                self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
+                                return
+                        self._set_json_headers(400)
+                        self.wfile.write(json.dumps({
+                            'success': False,
+                            'error': f'Transaction not found: {transaction_id}',
+                        }).encode('utf-8'))
+                        return
+
+                    if not self._enforce_customer_write(
+                        transaction.get('customer_id'), 'billing refund'
+                    ):
+                        return
+
+                    current = billing_engine.get_transaction(transaction_id)
+                    if (
+                        not current
+                        or str(current.get('customer_id') or '')
+                        != str(transaction.get('customer_id') or '')
+                    ):
+                        self._set_json_headers(400)
+                        self.wfile.write(json.dumps({
+                            'success': False,
+                            'error': f'Transaction not found: {transaction_id}',
+                        }).encode('utf-8'))
+                        return
 
                     print(f"[REFUND_API] Processing refund for transaction_id={transaction_id!r}, amount={amount}, reason={reason!r}")
                     result = billing_engine.refund_payment(transaction_id, amount, reason)

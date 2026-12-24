@@ -1999,7 +1999,9 @@ referenced files, commands, paths, and ports still exist.
   Named billing writes (`POST /api/billing/charge`, `/payment-method`,
   `/customer-refund`, `/auto-pay/configure`) call `_enforce_customer_write`
   with staff allowed. `POST /api/billing/refund` looks up the transaction
-  and writes only for that customer or billing staff. Platform
+  and writes only for that customer or billing staff. A missing id is not
+  refunded: staff see not found, and any other signed-in caller is refused.
+  Platform
   `GET`/`POST /api/billing/stats` and `POST /api/billing/fraud-alerts` stay
   admin or accountant. `GET`/`POST /api/billing/transactions` require a
   session outside test mode; a customer sees only their own rows.

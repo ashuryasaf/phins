@@ -10113,6 +10113,16 @@ def test_remaining_billing_routes_are_closed_to_the_named_customer_or_staff(monk
             assert _post_json(path, body, headers=callers["agent"]) == (403, {"error": "Access denied"}), path
         assert _post_json("/api/billing/refund", {"transaction_id": txn_id}, headers=callers["other"]) == (
             403, not_yours_write["refund"])
+        missing_refund = {"transaction_id": "TXN-BILL-OPEN-MISSING"}
+        assert _post_json("/api/billing/refund", missing_refund, headers=callers["other"]) == (
+            403, {"error": "Access denied"})
+        assert _post_json("/api/billing/refund", missing_refund, headers=callers["owner"]) == (
+            403, {"error": "Access denied"})
+        assert _post_json("/api/billing/refund", missing_refund, headers=callers["agent"]) == (
+            403, {"error": "Access denied"})
+        status, body = _post_json("/api/billing/refund", missing_refund, headers=callers["accountant"])
+        assert status == 400 and body == {
+            "success": False, "error": "Transaction not found: TXN-BILL-OPEN-MISSING"}, body
         for path, body, key in (
             ("/api/billing/history", {"customer_id": owner}, "history"),
             ("/api/billing/statement", {"customer_id": owner}, "statement"),
@@ -10147,6 +10157,7 @@ def test_remaining_billing_routes_are_closed_to_the_named_customer_or_staff(monk
             ("/api/billing/payment-methods", {"customer_id": owner}),
             ("/api/billing/payment-method", {"customer_id": owner, **card}),
             ("/api/billing/refund", {"transaction_id": txn_id}),
+            ("/api/billing/refund", {"transaction_id": "TXN-BILL-OPEN-MISSING"}),
             ("/api/billing/customer-refund", {"customer_id": owner, "bill_id": bill_id}),
             ("/api/billing/auto-pay/configure", {"customer_id": owner, "policy_id": policy_id}),
             ("/api/billing/auto-pay/settings", {"policy_id": policy_id}),
