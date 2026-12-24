@@ -1173,6 +1173,74 @@ class TestBillingListAndAutoPayReportsAreClosed:
             assert status == 401, (path, status, body)
 
 
+class TestBillingValidateCard:
+    """POST /api/billing/validate-card uses the module-level SecurityValidator."""
+
+    BASE_URL = os.environ.get('TEST_BASE_URL') or f"http://127.0.0.1:{os.environ.get('TEST_PORT', '8000')}"
+    VALID_VISA = '4532015112830366'
+
+    @pytest.fixture
+    def session(self):
+        import web_portal.server as portal
+        token = 'phins_validate_card_owner'
+        portal.SESSIONS[token] = portal._stamp_session_payload(
+            {'username': token, 'role': 'customer', 'customer_id': 'CUST-VALIDATE-CARD-1',
+             'expires': '2099-01-01T00:00:00'})
+        portal.USERS[token] = {**portal.hash_password('does-not-matter'), 'role': 'customer',
+                               'customer_id': 'CUST-VALIDATE-CARD-1'}
+        marked = getattr(portal, '_TEST_PORTS_INITIALIZED', None)
+        if isinstance(marked, set):
+            marked.add(int(os.environ.get('TEST_PORT', '8000')))
+        try:
+            yield portal, {'Authorization': f'Bearer {token}'}
+        finally:
+            portal.SESSIONS.pop(token, None)
+            portal.USERS.pop(token, None)
+
+    def _post(self, payload, headers=None):
+        import requests
+        response = requests.post(
+            self.BASE_URL + '/api/billing/validate-card',
+            json=payload,
+            headers=headers or {},
+        )
+        try:
+            body = response.json()
+        except ValueError:
+            body = {'error': response.text}
+        return response.status_code, body
+
+    def test_signed_validate_card_returns_masked_result(self, session):
+        portal, headers = session
+        status, body = self._post(
+            {'card_number': self.VALID_VISA, 'card_type': 'visa'}, headers=headers)
+        assert status == 200, body
+        assert body.get('valid') is True, body
+        assert body.get('card_type') == 'visa', body
+        masked = str(body.get('card_number_masked') or '')
+        assert self.VALID_VISA not in json.dumps(body)
+        assert masked.endswith(self.VALID_VISA[-4:])
+        assert 'SecurityValidator' not in json.dumps(body)
+
+        status, body = self._post({'card_number': '1234567890123456'}, headers=headers)
+        assert status == 200, body
+        assert body.get('valid') is False, body
+        assert body.get('errors'), body
+        assert '1234567890123456' not in json.dumps(body)
+
+    def test_unsigned_validate_card_is_refused_outside_test_mode(self, session, monkeypatch):
+        portal, headers = session
+        monkeypatch.setattr(portal, 'PHINS_TEST_MODE', False)
+        status, body = self._post({'card_number': self.VALID_VISA})
+        assert status == 401, body
+        assert self.VALID_VISA not in json.dumps(body)
+
+        status, body = self._post({'card_number': self.VALID_VISA}, headers=headers)
+        assert status == 200, body
+        assert body.get('valid') is True, body
+        assert self.VALID_VISA not in json.dumps(body)
+
+
 def main():
     """Run tests"""
     pytest.main([__file__, '-v', '--tb=short'])

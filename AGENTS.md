@@ -2018,6 +2018,10 @@ referenced files, commands, paths, and ports still exist.
   own row, staff who read a customer's book may name any customer, and an
   unnamed list stays admin, accountant, or underwriter. Auto-pay reports
   still require a session in test mode.
+  `POST /api/billing/validate-card` requires a session outside test mode
+  and returns the `SecurityValidator` result with the masked number only.
+  `do_POST` uses the module-level `SecurityValidator`; a nested import of
+  that name makes it local to the whole handler and the route 500s.
   `POST /api/billing/pay` collects the amount paid and books premium cash,
   revenue, and savings only for the portion that settles the bill. The
   excess stays on `amount_paid` and is issued as overpayment credit.
