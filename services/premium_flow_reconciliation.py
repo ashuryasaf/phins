@@ -346,6 +346,14 @@ def _token_amount(token: Mapping[str, Any]) -> Decimal:
     return _money(token.get("amount")).copy_abs()
 
 
+def _premium_token_amount(token: Mapping[str, Any]) -> Decimal:
+    """Premium cash on a sealed collection. An overpayment is not premium."""
+    metadata = token.get("metadata") if isinstance(token.get("metadata"), dict) else {}
+    if metadata.get("premium_amount") is not None:
+        return _money(metadata.get("premium_amount")).copy_abs()
+    return _token_amount(token)
+
+
 def _booked_split(record: Mapping[str, Any]) -> Tuple[Optional[Decimal], Optional[Decimal]]:
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     allocation = record.get("premium_allocation")
@@ -371,10 +379,22 @@ def _booked_split(record: Mapping[str, Any]) -> Tuple[Optional[Decimal], Optiona
 
 
 def _bill_cash(bill: Mapping[str, Any]) -> Decimal:
+    cash = Decimal("0.00")
+    found = False
     for key in ("amount_paid", "paid_amount", "final_amount", "total_amount", "amount"):
         if bill.get(key) is not None:
-            return _money(bill.get(key))
-    return Decimal("0.00")
+            cash = _money(bill.get(key))
+            found = True
+            break
+    if not found:
+        return Decimal("0.00")
+    due_raw = bill.get("amount", bill.get("amount_due"))
+    if due_raw is not None:
+        due = _money(due_raw)
+        # amount_paid can include an overpayment that is credited separately.
+        if due > 0 and cash > due:
+            return due
+    return cash
 
 
 def _bill_month(bill: Mapping[str, Any]) -> Optional[str]:
@@ -849,7 +869,7 @@ def reconcile_customer(
         tx_type = str(token.get("transaction_type") or "")
         if tx_type not in _PREMIUM_TYPES or not month:
             continue
-        amount = _token_amount(token)
+        amount = _premium_token_amount(token)
         premium_by_month[month] = (premium_by_month.get(month, Decimal("0.00")) + amount).quantize(_CENT)
         if _cash_is_unpinned(token):
             unpinned_nft_by_month[month] = (unpinned_nft_by_month.get(month, Decimal("0.00")) + amount).quantize(_CENT)

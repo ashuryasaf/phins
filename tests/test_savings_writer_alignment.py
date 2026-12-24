@@ -9899,3 +9899,144 @@ def test_a_file_only_credit_spend_is_reconciled_after_a_crash_before_the_file_sa
     finally:
         _close_payment_gate_sessions(portal)
         _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_a_billing_ledger_report_is_read_only_by_its_customer_or_by_staff(monkeypatch):
+    """The default refresh can issue credit, so a named report is a write."""
+    import copy
+
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-LEDGER-GATE-1", "CUST-LEDGER-GATE-2"
+    path = "/api/billing/ledger-report"
+    bills = _overpaid_books(monkeypatch, portal, owner, other)
+    callers = _payment_gate_sessions(portal, owner, other)
+
+    def books():
+        return copy.deepcopy((_credit_rows(portal, owner), _credit_rows(portal, other),
+                              {bill_id: dict(portal.BILLING[bill_id]) for bill_id in bills.values()}))
+
+    as_opened = books()
+    try:
+        for customer_id in (owner, "CUST-NOT-THERE"):
+            assert _post_json(path, {"customer_id": customer_id}, headers=callers["other"]) == (403, NOT_YOUR_CREDIT)
+        assert _post_json(path, {"customer_id": owner}, headers=callers["blank"]) == (403, NOT_YOUR_CREDIT)
+        assert _post_json(path, {"customer_id": owner}, headers=callers["agent"]) == (
+            403, {"error": "Access denied"})
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        assert _post_json(path, {"customer_id": owner}) == (401, SIGNED_OUT)
+        assert _post_json(path, {}) == (403, {"error": "Admin or accountant role required for full ledger report"})
+        assert books() == as_opened
+
+        status, body = _post_json(path, {"customer_id": owner}, headers=callers["owner"])
+        assert status == 200 and body["customer_id"] == owner, body
+        assert _credit_rows(portal, owner) == [(bills["first"], "overpayment", 15.0)]
+        status, body = _post_json(path, {"customer_id": other}, headers=callers["accountant"])
+        assert status == 200 and body["customer_id"] == other, body
+        assert _credit_rows(portal, other) == [(bills["theirs"], "overpayment", 2.0)]
+        assert _credit_rows(portal, owner) == [(bills["first"], "overpayment", 15.0)]
+    finally:
+        _close_payment_gate_sessions(portal)
+        _drop_credit_books(portal, (owner, other), bills)
+
+
+def test_an_outstanding_bill_notice_is_sent_only_for_its_customer_or_by_staff(monkeypatch):
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-NOTICE-GATE-1", "CUST-NOTICE-GATE-2"
+    path = "/api/billing/notify-outstanding"
+    bills = {"owner": "BILL-NOTICE-GATE-1", "other": "BILL-NOTICE-GATE-2"}
+    for name, customer_id in (("owner", owner), ("other", other)):
+        portal.BILLING[bills[name]] = {
+            "id": bills[name], "customer_id": customer_id, "amount": 10.0, "amount_due": 10.0,
+            "amount_paid": 0.0, "status": "outstanding"}
+    callers = _payment_gate_sessions(portal, owner, other)
+    noticed = []
+    service = portal.billing_credit_service
+    original = service.check_and_notify_outstanding_bills
+
+    def _noticed(customer_id=None):
+        noticed.append(customer_id)
+        return original(customer_id=customer_id)
+
+    monkeypatch.setattr(service, "check_and_notify_outstanding_bills", _noticed)
+    not_yours = {"error": "Access denied - you can only modify your own billing notice"}
+    try:
+        for customer_id in (owner, "CUST-NOT-THERE"):
+            assert _post_json(path, {"customer_id": customer_id}, headers=callers["other"]) == (403, not_yours)
+        assert _post_json(path, {"customer_id": owner}, headers=callers["blank"]) == (403, not_yours)
+        assert _post_json(path, {"customer_id": owner}, headers=callers["agent"]) == (
+            403, {"error": "Access denied"})
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        assert _post_json(path, {"customer_id": owner}) == (401, SIGNED_OUT)
+        assert _post_json(path, {}) == (
+            403, {"error": "Admin or accountant role required for system-wide notifications"})
+        assert noticed == []
+
+        status, body = _post_json(path, {"customer_id": owner}, headers=callers["owner"])
+        assert status == 200 and body["success"] is True, body
+        status, body = _post_json(path, {"customer_id": other}, headers=callers["admin"])
+        assert status == 200 and body["success"] is True, body
+        assert noticed == [owner, other]
+    finally:
+        _close_payment_gate_sessions(portal)
+        for bill_id in bills.values():
+            portal.BILLING.pop(bill_id, None)
+
+
+def test_a_bill_overpayment_is_not_booked_as_premium(monkeypatch):
+    """The cash collected stays on the bill. Only the amount still due is premium."""
+    import web_portal.server as portal
+    from services.financial_unification_service import ledger_cash_total
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner = "CUST-OVERPAY-BOOK-1"
+    bill_id = "BILL-OVERPAY-BOOK-1"
+    monkeypatch.setitem(portal.HEALTH_WALLETS, owner, {"balance": 100.0, "transactions": []})
+    monkeypatch.setitem(portal.BILLING, bill_id, {
+        "id": bill_id, "customer_id": owner, "amount": 10.0, "amount_due": 10.0,
+        "amount_paid": 0.0, "status": "outstanding"})
+    monkeypatch.setattr(portal.billing_credit_service, "_notify_credit_available", lambda *args, **kwargs: None)
+    caller = _trade_session(portal, "phins_overpay_book", "customer", owner)
+    booked = []
+    original = portal.record_premium_cash_books
+
+    def _books(**kwargs):
+        booked.append(kwargs.get("amount"))
+        return original(**kwargs)
+
+    monkeypatch.setattr(portal, "record_premium_cash_books", _books)
+    revenue_before = float(portal.PHINS_BALANCE_SHEET.get("total_revenue") or 0.0)
+    try:
+        status, body = _post_json("/api/billing/pay", {
+            "bill_id": bill_id, "amount": 25.0, "payment_method": "health_wallet"}, headers=caller)
+        assert status == 200, body
+        assert (body["amount_paid"], body["premium_amount"], body["overpayment_amount"]) == (25.0, 10.0, 15.0)
+        assert body["overpayment_credit"] == 15.0
+        assert portal.HEALTH_WALLETS[owner]["balance"] == 75.0
+        assert portal.BILLING[bill_id]["amount_paid"] == 25.0
+        assert portal.BILLING[bill_id]["status"] == "paid"
+        assert booked == [10.0]
+        assert round(float(portal.PHINS_BALANCE_SHEET.get("total_revenue") or 0.0) - revenue_before, 2) == 10.0
+        rows = [row for row in portal.TRANSACTION_LEDGER.values()
+                if isinstance(row, dict) and row.get("customer_id") == owner
+                and row.get("type") in ("premium_payment", "bill_payment")]
+        assert len(rows) == 1 and rows[0]["amount"] == 25.0
+        assert rows[0]["metadata"]["premium_amount"] == 10.0
+        assert ledger_cash_total(rows, ("premium_payment", "bill_payment"))["total"] == 10.0
+        assert _credit_rows(portal, owner) == [(bill_id, "overpayment", 15.0)]
+
+        # A later check does not credit the same overpayment again, and books no more premium.
+        status, body = _post_json("/api/billing/validate", {"customer_id": owner}, headers=caller)
+        assert status == 200 and body["credits_detected"][0]["issued"] == 0.0, body
+        assert _credit_rows(portal, owner) == [(bill_id, "overpayment", 15.0)]
+        assert booked == [10.0]
+    finally:
+        portal.SESSIONS.pop("phins_overpay_book", None)
+        _drop_credit_books(portal, (owner,), {"bill": bill_id})
+        portal.HEALTH_WALLETS.pop(owner, None)
