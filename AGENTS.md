@@ -1993,6 +1993,18 @@ referenced files, commands, paths, and ports still exist.
   `POST /api/billing/notify-outstanding` makes it for a named customer.
   A call with no customer stays admin or accountant. `POST /api/billing/credits`
   calls `_enforce_customer_read`.
+  Named billing reads (`POST /api/billing/history`, `/statement`,
+  `/payment-methods`, `GET /api/billing/refundable`,
+  `POST /api/billing/auto-pay/settings`) call `_enforce_customer_read`.
+  Named billing writes (`POST /api/billing/charge`, `/payment-method`,
+  `/customer-refund`, `/auto-pay/configure`) call `_enforce_customer_write`
+  with staff allowed. `POST /api/billing/refund` looks up the transaction
+  and writes only for that customer or billing staff. A missing id is not
+  refunded: staff see not found, and any other signed-in caller is refused.
+  Platform
+  `GET`/`POST /api/billing/stats` and `POST /api/billing/fraud-alerts` stay
+  admin or accountant. `GET`/`POST /api/billing/transactions` require a
+  session outside test mode; a customer sees only their own rows.
   `POST /api/billing/pay` collects the amount paid and books premium cash,
   revenue, and savings only for the portion that settles the bill. The
   excess stays on `amount_paid` and is issued as overpayment credit.

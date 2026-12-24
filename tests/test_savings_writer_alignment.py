@@ -10040,3 +10040,185 @@ def test_a_bill_overpayment_is_not_booked_as_premium(monkeypatch):
         portal.SESSIONS.pop("phins_overpay_book", None)
         _drop_credit_books(portal, (owner,), {"bill": bill_id})
         portal.HEALTH_WALLETS.pop(owner, None)
+
+
+def test_remaining_billing_routes_are_closed_to_the_named_customer_or_staff(monkeypatch):
+    """Charge, refund, history, statement, methods, auto-pay, stats, and transactions."""
+    import copy
+
+    import web_portal.server as portal
+
+    _keep_injected_portal_state()
+    monkeypatch.setattr(portal, "MAX_REQUESTS_PER_MINUTE", 10_000)
+    owner, other = "CUST-BILL-OPEN-1", "CUST-BILL-OPEN-2"
+    policy_id, other_policy = "POL-BILL-OPEN-1", "POL-BILL-OPEN-2"
+    bill_id, other_bill = "BILL-BILL-OPEN-1", "BILL-BILL-OPEN-2"
+    txn_id = "TXN-BILL-OPEN-1"
+    for customer_id, policy, bill in (
+        (owner, policy_id, bill_id),
+        (other, other_policy, other_bill),
+    ):
+        portal.CUSTOMERS[customer_id] = {
+            "id": customer_id, "name": customer_id, "email": f"{customer_id.lower()}@example.com"}
+        portal.POLICIES[policy] = {
+            "id": policy, "customer_id": customer_id, "status": "active",
+            "annual_premium": 120.0, "monthly_premium": 10.0,
+            "payment_setup": {"auto_pay": True, "card_last4": "4242", "card_type": "visa",
+                              "payment_method": "credit_card", "billing_frequency": "monthly"}}
+        portal.BILLING[bill] = {
+            "id": bill, "customer_id": customer_id, "policy_id": policy, "amount": 10.0,
+            "amount_due": 10.0, "amount_paid": 10.0, "status": "paid",
+            "paid_date": "2026-12-20T10:00:00", "created_date": "2026-12-01T10:00:00"}
+        portal.HEALTH_WALLETS[customer_id] = {"customer_id": customer_id, "balance": 0.0, "transactions": []}
+    portal.billing_engine.transactions[txn_id] = {
+        "transaction_id": txn_id, "customer_id": owner, "policy_id": policy_id,
+        "amount": 5.0, "status": "success", "timestamp": "2026-12-20T10:00:00"}
+    callers = _payment_gate_sessions(portal, owner, other)
+    not_yours_write = {
+        "charge": {"error": "Access denied - you can only modify your own billing charge"},
+        "payment method": {"error": "Access denied - you can only modify your own billing payment method"},
+        "refund": {"error": "Access denied - you can only modify your own billing refund"},
+        "auto-pay settings": {"error": "Access denied - you can only modify your own auto-pay settings"},
+    }
+    not_yours_read = {
+        "history": {"error": "Access denied - you can only access your own billing history"},
+        "statement": {"error": "Access denied - you can only access your own billing statement"},
+        "methods": {"error": "Access denied - you can only access your own billing payment methods"},
+        "refunds": {"error": "Access denied - you can only access your own billing refunds"},
+        "auto-pay": {"error": "Access denied - you can only access your own auto-pay settings"},
+    }
+    card = {
+        "card_number": "4242424242424242", "cardholder_name": "Owner", "cvv": "123",
+        "expiry_month": "12", "expiry_year": "2030", "card_type": "visa"}
+
+    def books():
+        return copy.deepcopy((
+            {bill: dict(portal.BILLING[bill]) for bill in (bill_id, other_bill)},
+            {cid: dict(portal.HEALTH_WALLETS[cid]) for cid in (owner, other)},
+            dict(portal.billing_engine.transactions.get(txn_id) or {}),
+            dict(portal.POLICIES[policy_id].get("payment_setup") or {}),
+        ))
+
+    as_opened = books()
+    try:
+        for path, body, key in (
+            ("/api/billing/charge", {"customer_id": owner, "policy_id": policy_id, "amount": 1.0}, "charge"),
+            ("/api/billing/payment-method", {"customer_id": owner, **card}, "payment method"),
+            ("/api/billing/customer-refund", {"customer_id": owner, "bill_id": bill_id, "amount": 1.0}, "refund"),
+            ("/api/billing/auto-pay/configure",
+             {"customer_id": owner, "policy_id": policy_id, "enabled": False}, "auto-pay settings"),
+        ):
+            assert _post_json(path, body, headers=callers["other"]) == (403, not_yours_write[key]), path
+            assert _post_json(path, body, headers=callers["blank"]) == (403, not_yours_write[key]), path
+            assert _post_json(path, body, headers=callers["agent"]) == (403, {"error": "Access denied"}), path
+        assert _post_json("/api/billing/refund", {"transaction_id": txn_id}, headers=callers["other"]) == (
+            403, not_yours_write["refund"])
+        missing_refund = {"transaction_id": "TXN-BILL-OPEN-MISSING"}
+        assert _post_json("/api/billing/refund", missing_refund, headers=callers["other"]) == (
+            403, {"error": "Access denied"})
+        assert _post_json("/api/billing/refund", missing_refund, headers=callers["owner"]) == (
+            403, {"error": "Access denied"})
+        assert _post_json("/api/billing/refund", missing_refund, headers=callers["agent"]) == (
+            403, {"error": "Access denied"})
+        status, body = _post_json("/api/billing/refund", missing_refund, headers=callers["accountant"])
+        assert status == 400 and body == {
+            "success": False, "error": "Transaction not found: TXN-BILL-OPEN-MISSING"}, body
+        for path, body, key in (
+            ("/api/billing/history", {"customer_id": owner}, "history"),
+            ("/api/billing/statement", {"customer_id": owner}, "statement"),
+            ("/api/billing/payment-methods", {"customer_id": owner}, "methods"),
+            ("/api/billing/auto-pay/settings", {"customer_id": owner, "policy_id": policy_id}, "auto-pay"),
+        ):
+            assert _post_json(path, body, headers=callers["other"]) == (403, not_yours_read[key]), path
+            assert _post_json(path, body, headers=callers["blank"]) == (
+                403, {"error": "Customer session invalid - no customer_id"}), path
+        assert _get_json(f"/api/billing/refundable?customer_id={owner}", headers=callers["other"]) == (
+            403, not_yours_read["refunds"])
+        assert _get_json(f"/api/billing/refundable?customer_id={owner}", headers=callers["blank"]) == (
+            403, {"error": "Customer session invalid - no customer_id"})
+        assert _get_json("/api/billing/stats", headers=callers["owner"]) == (
+            403, {"error": "Admin or accountant role required for billing stats"})
+        assert _post_json("/api/billing/stats", {}, headers=callers["owner"]) == (
+            403, {"error": "Admin or accountant role required for billing stats"})
+        assert _post_json("/api/billing/fraud-alerts", {}, headers=callers["owner"]) == (
+            403, {"error": "Admin or accountant role required for billing fraud alerts"})
+        status, body = _get_json("/api/billing/transactions", headers=callers["owner"])
+        assert status == 200, body
+        assert {row.get("customer_id") for row in body["transactions"]} <= {owner}
+        assert other_bill not in {row.get("transaction_id") for row in body["transactions"]}
+        status, body = _post_json("/api/billing/transactions", {}, headers=callers["owner"])
+        assert status == 200, body
+        assert {row.get("customer_id") for row in body["transactions"]} <= {owner}
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+        for path, body in (
+            ("/api/billing/charge", {"customer_id": owner, "policy_id": policy_id, "amount": 1.0}),
+            ("/api/billing/history", {"customer_id": owner}),
+            ("/api/billing/statement", {"customer_id": owner}),
+            ("/api/billing/payment-methods", {"customer_id": owner}),
+            ("/api/billing/payment-method", {"customer_id": owner, **card}),
+            ("/api/billing/refund", {"transaction_id": txn_id}),
+            ("/api/billing/refund", {"transaction_id": "TXN-BILL-OPEN-MISSING"}),
+            ("/api/billing/customer-refund", {"customer_id": owner, "bill_id": bill_id}),
+            ("/api/billing/auto-pay/configure", {"customer_id": owner, "policy_id": policy_id}),
+            ("/api/billing/auto-pay/settings", {"policy_id": policy_id}),
+            ("/api/billing/stats", {}),
+            ("/api/billing/transactions", {}),
+            ("/api/billing/fraud-alerts", {}),
+        ):
+            assert _post_json(path, body) == (401, SIGNED_OUT), path
+        assert _get_json("/api/billing/stats") == (401, SIGNED_OUT)
+        assert _get_json("/api/billing/transactions") == (401, SIGNED_OUT)
+        assert _get_json(f"/api/billing/refundable?customer_id={owner}") == (401, SIGNED_OUT)
+        assert books() == as_opened
+
+        monkeypatch.setattr(portal, "PHINS_TEST_MODE", True)
+        status, body = _post_json("/api/billing/history", {"customer_id": owner}, headers=callers["owner"])
+        assert status == 200 and "transactions" in body, body
+        status, body = _post_json("/api/billing/statement", {"customer_id": owner}, headers=callers["accountant"])
+        assert status == 200, body
+        status, body = _post_json("/api/billing/payment-methods", {"customer_id": owner}, headers=callers["owner"])
+        assert status == 200 and "payment_methods" in body, body
+        status, body = _get_json(f"/api/billing/refundable?customer_id={owner}", headers=callers["owner"])
+        assert status == 200 and body["count"] >= 1, body
+        status, body = _post_json(
+            "/api/billing/auto-pay/settings", {"policy_id": policy_id, "customer_id": owner},
+            headers=callers["owner"])
+        assert status == 200 and body["customer_id"] == owner, body
+        status, body = _get_json("/api/billing/stats", headers=callers["admin"])
+        assert status == 200 and "total_billed" in body, body
+        status, body = _post_json("/api/billing/fraud-alerts", {}, headers=callers["accountant"])
+        assert status == 200 and "alerts" in body, body
+        status, body = _post_json(
+            "/api/billing/auto-pay/configure",
+            {"customer_id": owner, "policy_id": policy_id, "enabled": False},
+            headers=callers["owner"])
+        assert status == 200, body
+        status, body = _post_json(
+            "/api/billing/charge",
+            {"customer_id": owner, "policy_id": policy_id, "amount": 1.0},
+            headers=callers["admin"])
+        assert status in (200, 400), body
+        status, body = _post_json(
+            "/api/billing/payment-method", {"customer_id": owner, **card}, headers=callers["owner"])
+        assert status == 200 and body.get("success") is True, body
+        status, body = _post_json(
+            "/api/billing/customer-refund",
+            {"customer_id": owner, "bill_id": bill_id, "amount": 1.0},
+            headers=callers["owner"])
+        assert status == 200 and body.get("success") is True, body
+        status, body = _post_json(
+            "/api/billing/refund", {"transaction_id": txn_id, "reason": "gate"},
+            headers=callers["accountant"])
+        assert status == 200 and body.get("success") is True, body
+    finally:
+        _close_payment_gate_sessions(portal)
+        for customer_id in (owner, other):
+            portal.CUSTOMERS.pop(customer_id, None)
+            portal.HEALTH_WALLETS.pop(customer_id, None)
+            portal.billing_engine.payment_methods.pop(customer_id, None)
+            portal.billing_engine.billing_history.pop(customer_id, None)
+        for key in (policy_id, other_policy):
+            portal.POLICIES.pop(key, None)
+        for key in (bill_id, other_bill):
+            portal.BILLING.pop(key, None)
+        portal.billing_engine.transactions.pop(txn_id, None)
