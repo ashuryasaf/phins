@@ -27373,6 +27373,76 @@ class PortalHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
         return False, None, None
 
+    def _billing_list_scope(self, requested_customer_id: Any, resource: str,
+                            *, require_session: bool = False):
+        """Name the customer a billing list or auto-pay report may see.
+
+        A customer, agent, or supplier reads only their own row. Staff in
+        ``CUSTOMER_BOOK_READ_ROLES`` may name any customer. An unnamed list
+        stays admin, accountant, or underwriter. Authentication is required
+        outside test mode; auto-pay reports still require a session in test
+        mode. A tokenless test-mode probe of ``GET /api/billing`` stays
+        allowed.
+
+        Returns ``(True, customer_id)`` when the request may proceed.
+        ``customer_id`` is ``None`` for the whole book. On denial the
+        401/403 JSON response has been written and the first value is
+        ``False``.
+        """
+        session = self._get_session()
+        if not session:
+            if require_session or not PHINS_TEST_MODE:
+                self._set_json_headers(401)
+                error = 'Authentication required' if require_session else 'Unauthorized'
+                self.wfile.write(json.dumps({'error': error}).encode('utf-8'))
+                return False, None
+
+        role = get_effective_role(session) if session else ''
+        user = get_session_user(session) or {}
+        session_customer_id = (
+            user.get('customer_id')
+            or (session.get('customer_id') if session else None)
+        )
+        requested = str(requested_customer_id).strip() if requested_customer_id else ''
+
+        if session and role in _CUSTOMER_BOOK_OWN_ROLES:
+            if not session_customer_id:
+                self._set_json_headers(403)
+                missing = (
+                    'Customer session invalid'
+                    if role == 'customer'
+                    else 'Customer session invalid - no customer_id'
+                )
+                self.wfile.write(json.dumps({'error': missing}).encode('utf-8'))
+                return False, None
+            if requested and requested != session_customer_id:
+                self._set_json_headers(403)
+                if role == 'customer' and resource == 'billing':
+                    message = 'Access denied - you can only view your own billing'
+                elif role == 'customer':
+                    message = 'Access denied - you can only view your own reports'
+                else:
+                    message = f'Access denied - you can only access your own {resource}'
+                self.wfile.write(json.dumps({'error': message}).encode('utf-8'))
+                return False, None
+            return True, str(session_customer_id)
+
+        if requested:
+            if not self._enforce_customer_read(requested, resource):
+                return False, None
+            return True, requested
+
+        if role in ('admin', 'accountant', 'underwriter'):
+            return True, None
+        self._set_json_headers(403)
+        denied = (
+            'Access denied - customer_id required'
+            if resource == 'billing'
+            else 'Access denied'
+        )
+        self.wfile.write(json.dumps({'error': denied}).encode('utf-8'))
+        return False, None
+
     def _enforce_billing_platform_book(self, action: str) -> bool:
         """Guard a billing read of the whole book (stats, fraud alerts).
 
@@ -37195,44 +37265,18 @@ For claims or questions, please contact:
 
         # Customer billing list - GET /api/billing?customer_id=XXX
         if path == '/api/billing':
-            if not session and not PHINS_TEST_MODE:
-                self._set_json_headers(401)
-                self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+            requested_customer_id = qs.get('customer_id', [None])[0]
+            scoped, customer_id = self._billing_list_scope(
+                requested_customer_id, 'billing'
+            )
+            if not scoped:
                 return
 
-            requested_customer_id = qs.get('customer_id', [None])[0]
-            
-            # SECURITY: Enforce customer data isolation
-            user = get_session_user(session) or {}
-            role = (user.get('role') or session.get('role', '') if session else '').lower()
-            session_customer_id = user.get('customer_id') or (session.get('customer_id') if session else None)
-            
-            # For customer role, force their own customer_id
-            if role == 'customer':
-                if not session_customer_id:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Customer session invalid'}).encode('utf-8'))
-                    return
-                if requested_customer_id and requested_customer_id != session_customer_id:
-                    print(f"⚠️ ACCESS VIOLATION: Customer attempted to access billing for '{requested_customer_id}'")
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Access denied - you can only view your own billing'}).encode('utf-8'))
-                    return
-                customer_id = session_customer_id
-            else:
-                customer_id = requested_customer_id
-            
-            # Filter bills by customer if provided
             if customer_id:
                 bills_list = [b for b in BILLING.values() if b.get('customer_id') == customer_id]
             else:
-                # Admins can see all bills if no customer_id specified
-                if role not in ['admin', 'accountant', 'underwriter']:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Access denied - customer_id required'}).encode('utf-8'))
-                    return
                 bills_list = list(BILLING.values())
-            
+
             self._set_json_headers()
             self.wfile.write(json.dumps({'bills': bills_list}).encode('utf-8'))
             return
@@ -37240,31 +37284,11 @@ For claims or questions, please contact:
         if path == '/api/billing/auto-pay/reports':
             requested_customer_id = qs.get('customer_id', [None])[0]
             report_id = qs.get('report_id', [None])[0]
-            user = get_session_user(session) or {}
-            role = (user.get('role') or session.get('role', '') if session else '').lower()
-            session_customer_id = user.get('customer_id') or (session.get('customer_id') if session else None)
-
-            if not session:
-                self._set_json_headers(401)
-                self.wfile.write(json.dumps({'error': 'Authentication required'}).encode('utf-8'))
+            scoped, customer_id = self._billing_list_scope(
+                requested_customer_id, 'auto-pay reports', require_session=True
+            )
+            if not scoped:
                 return
-
-            if role == 'customer':
-                if not session_customer_id:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Customer session invalid'}).encode('utf-8'))
-                    return
-                if requested_customer_id and requested_customer_id != session_customer_id:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Access denied - you can only view your own reports'}).encode('utf-8'))
-                    return
-                customer_id = session_customer_id
-            else:
-                customer_id = requested_customer_id
-                if not customer_id and role not in ['admin', 'accountant', 'underwriter']:
-                    self._set_json_headers(403)
-                    self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
-                    return
 
             reports = list(AUTO_PAY_RUN_REPORTS.values())
             reports.sort(key=lambda item: item.get('executed_at', ''), reverse=True)

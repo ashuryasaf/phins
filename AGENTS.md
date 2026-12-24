@@ -2013,6 +2013,11 @@ referenced files, commands, paths, and ports still exist.
   accountant. `GET /api/billing/next-due` still requires a session; a
   customer, agent, or supplier sees only their own unpaid bills, and staff
   who read a customer's book see the next unpaid bill on the book.
+  `GET /api/billing` and `GET /api/billing/auto-pay/reports` use
+  `_billing_list_scope`: a customer, agent, or supplier reads only their
+  own row, staff who read a customer's book may name any customer, and an
+  unnamed list stays admin, accountant, or underwriter. Auto-pay reports
+  still require a session in test mode.
   `POST /api/billing/pay` collects the amount paid and books premium cash,
   revenue, and savings only for the portion that settles the bill. The
   excess stays on `amount_paid` and is issued as overpayment credit.

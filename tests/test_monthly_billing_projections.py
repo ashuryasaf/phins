@@ -1013,6 +1013,166 @@ class TestProjectionRoutesAreClosed:
             assert status == 401, (path, status, body)
 
 
+class TestBillingListAndAutoPayReportsAreClosed:
+    """GET /api/billing and auto-pay reports stay on the named customer or staff."""
+
+    BASE_URL = os.environ.get('TEST_BASE_URL') or f"http://127.0.0.1:{os.environ.get('TEST_PORT', '8000')}"
+
+    @pytest.fixture
+    def books(self):
+        import web_portal.server as portal
+        owner, other = 'CUST-BILL-LIST-1', 'CUST-BILL-LIST-2'
+        policy, other_policy = 'POL-BILL-LIST-1', 'POL-BILL-LIST-2'
+        bill, other_bill = 'BILL-BILL-LIST-1', 'BILL-BILL-LIST-2'
+        report_id = 'APR-BILL-LIST-1'
+        for customer_id, policy_id, bill_id in (
+            (owner, policy, bill),
+            (other, other_policy, other_bill),
+        ):
+            portal.CUSTOMERS[customer_id] = {
+                'id': customer_id, 'name': customer_id, 'email': f'{customer_id.lower()}@example.com'}
+            portal.POLICIES[policy_id] = {
+                'id': policy_id, 'customer_id': customer_id, 'status': 'active',
+                'monthly_premium': 120.0, 'annual_premium': 1440.0}
+            portal.BILLING[bill_id] = {
+                'id': bill_id, 'bill_id': bill_id, 'policy_id': policy_id, 'customer_id': customer_id,
+                'amount_due': 120.0, 'amount_paid': 0.0, 'status': 'outstanding',
+                'due_date': '2026-12-01T00:00:00'}
+        portal.AUTO_PAY_RUN_REPORTS[report_id] = {
+            'report_id': report_id,
+            'executed_at': '2026-12-01T06:15:00',
+            'payments': [
+                {'customer_id': owner, 'policy_id': policy, 'amount': 120.0},
+                {'customer_id': other, 'policy_id': other_policy, 'amount': 80.0},
+            ],
+            'failed': [],
+            'notifications': [],
+            'policy_updates': [],
+            'processed': 2,
+            'failed_count': 0,
+            'total_amount': 200.0,
+        }
+        marked = getattr(portal, '_TEST_PORTS_INITIALIZED', None)
+        if isinstance(marked, set):
+            marked.add(int(os.environ.get('TEST_PORT', '8000')))
+        tokens = {}
+        for name, role, customer_id in (
+            ('owner', 'customer', owner),
+            ('other', 'customer', other),
+            ('agent', 'agent', None),
+            ('agent_owner', 'agent', owner),
+            ('supplier', 'supplier', None),
+            ('claims', 'claims_adjuster', None),
+            ('admin', 'admin', None),
+            ('accountant', 'accountant', None),
+            ('underwriter', 'underwriter', None),
+        ):
+            token = f'phins_bill_list_{name}'
+            portal.SESSIONS[token] = portal._stamp_session_payload(
+                {'username': token, 'role': role, 'customer_id': customer_id,
+                 'expires': '2099-01-01T00:00:00'})
+            portal.USERS[token] = {**portal.hash_password('does-not-matter'), 'role': role,
+                                   'customer_id': customer_id}
+            tokens[name] = {'Authorization': f'Bearer {token}'}
+        try:
+            yield portal, owner, other, bill, other_bill, report_id, tokens
+        finally:
+            for token in [f'phins_bill_list_{name}' for name in tokens]:
+                portal.SESSIONS.pop(token, None)
+                portal.USERS.pop(token, None)
+            portal.AUTO_PAY_RUN_REPORTS.pop(report_id, None)
+            for key in (bill, other_bill):
+                portal.BILLING.pop(key, None)
+            for key in (policy, other_policy):
+                portal.POLICIES.pop(key, None)
+            for key in (owner, other):
+                portal.CUSTOMERS.pop(key, None)
+
+    def _get(self, path, headers=None):
+        import requests
+        response = requests.get(self.BASE_URL + path, headers=headers or {})
+        try:
+            body = response.json()
+        except ValueError:
+            body = {'error': response.text}
+        return response.status_code, body
+
+    def test_named_billing_list_stays_on_the_customer_or_staff(self, books):
+        portal, owner, other, bill, other_bill, report_id, tokens = books
+        status, body = self._get(f'/api/billing?customer_id={owner}', headers=tokens['owner'])
+        assert status == 200, body
+        assert {row['id'] for row in body['bills']} == {bill}
+
+        status, body = self._get(f'/api/billing?customer_id={owner}', headers=tokens['other'])
+        assert status == 403, body
+
+        status, body = self._get(f'/api/billing?customer_id={owner}', headers=tokens['agent'])
+        assert status == 403, body
+        status, body = self._get(f'/api/billing?customer_id={owner}', headers=tokens['supplier'])
+        assert status == 403, body
+        status, body = self._get(f'/api/billing?customer_id={other}', headers=tokens['agent_owner'])
+        assert status == 403, body
+        status, body = self._get('/api/billing', headers=tokens['agent_owner'])
+        assert status == 200, body
+        assert {row['id'] for row in body['bills']} == {bill}
+
+        status, body = self._get(f'/api/billing?customer_id={owner}', headers=tokens['claims'])
+        assert status == 200, body
+        assert {row['id'] for row in body['bills']} == {bill}
+        status, body = self._get('/api/billing', headers=tokens['accountant'])
+        assert status == 200, body
+        ids = {row['id'] for row in body['bills']}
+        assert bill in ids and other_bill in ids
+        status, body = self._get('/api/billing', headers=tokens['claims'])
+        assert status == 403, body
+
+    def test_named_autopay_reports_stay_on_the_customer_or_staff(self, books):
+        portal, owner, other, bill, other_bill, report_id, tokens = books
+        status, body = self._get('/api/billing/auto-pay/reports', headers=tokens['owner'])
+        assert status == 200, body
+        payments = [p for item in body['items'] for p in item.get('payments', [])]
+        assert payments and all(p['customer_id'] == owner for p in payments)
+
+        status, body = self._get(
+            f'/api/billing/auto-pay/reports?customer_id={owner}', headers=tokens['other'])
+        assert status == 403, body
+        status, body = self._get(
+            f'/api/billing/auto-pay/reports?customer_id={owner}', headers=tokens['agent'])
+        assert status == 403, body
+        status, body = self._get(
+            f'/api/billing/auto-pay/reports?customer_id={owner}', headers=tokens['supplier'])
+        assert status == 403, body
+        status, body = self._get(
+            f'/api/billing/auto-pay/reports?customer_id={other}', headers=tokens['agent_owner'])
+        assert status == 403, body
+
+        status, body = self._get(
+            f'/api/billing/auto-pay/reports?customer_id={owner}', headers=tokens['claims'])
+        assert status == 200, body
+        payments = [p for item in body['items'] for p in item.get('payments', [])]
+        assert payments and all(p['customer_id'] == owner for p in payments)
+
+        status, body = self._get('/api/billing/auto-pay/reports', headers=tokens['accountant'])
+        assert status == 200, body
+        payments = [p for item in body['items'] for p in item.get('payments', [])]
+        assert {p['customer_id'] for p in payments} >= {owner, other}
+
+        status, body = self._get('/api/billing/auto-pay/reports', headers=tokens['claims'])
+        assert status == 403, body
+
+    def test_unsigned_billing_list_and_reports_are_refused_outside_test_mode(self, books, monkeypatch):
+        portal, owner, other, bill, other_bill, report_id, tokens = books
+        monkeypatch.setattr(portal, 'PHINS_TEST_MODE', False)
+        for path in (
+            '/api/billing',
+            f'/api/billing?customer_id={owner}',
+            '/api/billing/auto-pay/reports',
+            f'/api/billing/auto-pay/reports?customer_id={owner}',
+        ):
+            status, body = self._get(path)
+            assert status == 401, (path, status, body)
+
+
 def main():
     """Run tests"""
     pytest.main([__file__, '-v', '--tb=short'])
