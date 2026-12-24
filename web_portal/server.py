@@ -59570,18 +59570,20 @@ For claims or questions, please contact:
                 if payment_info:
                     card_number = payment_info.get('card_number', '')
                     if card_number:
-                        # Validate card using SecurityValidator
+                        # Validate card using the module-level SecurityValidator.
+                        # A nested import here would make SecurityValidator local
+                        # to do_POST and break /api/billing/validate-card.
                         try:
-                            from billing_engine import SecurityValidator
-                            validation_result = SecurityValidator.validate_card_number(card_number)
-                            if validation_result.get('valid'):
-                                # Create secure token (hash the card)
-                                card_last4 = card_number[-4:]
-                                card_type = validation_result.get('card_type', 'unknown')
-                                payment_token = SecurityValidator.hash_sensitive_data(card_number)
-                            else:
-                                # Log validation failure but don't block application
-                                print(f"Card validation warning: {validation_result.get('errors', [])}")
+                            if billing_enabled:
+                                validation_result = SecurityValidator.validate_card_number(card_number)
+                                if validation_result.get('valid'):
+                                    # Create secure token (hash the card)
+                                    card_last4 = card_number[-4:]
+                                    card_type = validation_result.get('card_type', 'unknown')
+                                    payment_token = SecurityValidator.hash_sensitive_data(card_number)
+                                else:
+                                    # Log validation failure but don't block application
+                                    print(f"Card validation warning: {validation_result.get('errors', [])}")
                         except Exception as e:
                             print(f"Payment processing error: {e}")
                     
@@ -63498,11 +63500,23 @@ For claims or questions, please contact:
             # Validate card number (enhanced with Mastercard 16-digit check)
             if path == '/api/billing/validate-card':
                 try:
-                    data = json.loads(body)
+                    session = self._get_session()
+                    if not session and not PHINS_TEST_MODE:
+                        self._set_json_headers(401)
+                        self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+                        return
+                    data = json.loads(body) if body else {}
+                    if not isinstance(data, dict):
+                        self._set_json_headers(400)
+                        self.wfile.write(json.dumps({
+                            'valid': False, 'errors': ['Invalid request body']
+                        }).encode('utf-8'))
+                        return
                     card_number = data.get('card_number', '')
                     expected_type = data.get('card_type')
                     
-                    # Use enhanced SecurityValidator
+                    # Use the module-level SecurityValidator. The response
+                    # carries only the masked number, never the digits posted.
                     validation_result = SecurityValidator.validate_card_number(card_number, expected_type)
                     
                     self._set_json_headers()
