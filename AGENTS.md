@@ -1988,7 +1988,14 @@ referenced files, commands, paths, and ports still exist.
   with staff allowed: the customer applies their own credit, billing staff
   apply it for them, and the bill must be that customer's.
   `POST /api/billing/validate` makes the same call, because the check
-  issues credit. `POST /api/billing/credits` calls `_enforce_customer_read`.
+  issues credit. `POST /api/billing/ledger-report` makes the same call
+  when a customer is named: the default refresh can issue credit.
+  `POST /api/billing/notify-outstanding` makes it for a named customer.
+  A call with no customer stays admin or accountant. `POST /api/billing/credits`
+  calls `_enforce_customer_read`.
+  `POST /api/billing/pay` collects the amount paid and books premium cash,
+  revenue, and savings only for the portion that settles the bill. The
+  excess stays on `amount_paid` and is issued as overpayment credit.
   `POST /api/billing/create` is for operational staff
   (`_enforce_staff_billing_write`): a customer or an agent is refused, and a
   caller with no session is served only in test mode.

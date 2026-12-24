@@ -69367,6 +69367,9 @@ For claims or questions, please contact:
             _wallet_hold = None
             _bill_before = None
             _unit_durable = False
+            premium_amount = 0.0
+            overpayment_amount = 0.0
+            response_data = None
             from services.erp.unit_of_work import money_uow, money_unit_refusal
             try:
                 data = json.loads(body)
@@ -69485,7 +69488,13 @@ For claims or questions, please contact:
                                 'wallet_tx_id': wallet_tx['id']
                             }
 
-                        prev_paid = bill.get('amount_paid', 0.0)
+                        prev_paid = safe_float(bill.get('amount_paid', 0.0), 0.0)
+                        amount_due = safe_float(bill.get('amount', bill.get('amount_due', 0)), 0.0)
+                        remaining_due = max(0.0, round(amount_due - prev_paid, 2))
+                        # Cash collected stays on the bill and the wallet.
+                        # Only the portion that settles the bill is premium.
+                        premium_amount = min(round(float(amount), 2), remaining_due)
+                        overpayment_amount = round(float(amount) - premium_amount, 2)
                         _bill_before = {
                             'amount_paid': bill.get('amount_paid', 0.0),
                             'status': bill.get('status'),
@@ -69493,7 +69502,6 @@ For claims or questions, please contact:
                             'payment_method': bill.get('payment_method'),
                         }
                         bill['amount_paid'] = prev_paid + amount
-                        amount_due = bill.get('amount', bill.get('amount_due', 0))
                         if bill['amount_paid'] >= amount_due:
                             bill['status'] = 'paid'
                             bill['paid_date'] = datetime.now().isoformat()
@@ -69515,6 +69523,8 @@ For claims or questions, please contact:
                                 'amount_paid_total': bill['amount_paid'],
                                 'bill_status': bill['status'],
                                 'prev_paid': prev_paid,
+                                'premium_amount': premium_amount,
+                                'overpayment_amount': overpayment_amount,
                                 'wallet_deduction': wallet_deduction_info
                             }
                         )
@@ -69524,12 +69534,13 @@ For claims or questions, please contact:
                             _wallet_hold = None
                             _bill_before = None
                         try:
-                            record_premium_revenue(
-                                customer_id=customer_id,
-                                policy_id=policy_id,
-                                amount=amount,
-                                description=f"Premium payment for {bill_id} via {payment_method}"
-                            )
+                            if premium_amount > 0:
+                                record_premium_revenue(
+                                    customer_id=customer_id,
+                                    policy_id=policy_id,
+                                    amount=premium_amount,
+                                    description=f"Premium payment for {bill_id} via {payment_method}"
+                                )
                         except Exception as bs_err:
                             if _unit_durable and money_unit_refusal(bs_err) is not None:
                                 raise
@@ -69543,14 +69554,15 @@ For claims or questions, please contact:
                         except Exception as notify_err:
                             print(f"[REFERRAL] Error notifying paid customer: {notify_err}")
                     save_ledger_data()
-                    record_premium_cash_books(
-                        customer_id=customer_id,
-                        policy_id=policy_id,
-                        amount=amount,
-                        bills_paid=[str(bill_id)],
-                        source_tx_id=str(payment_tx.get('id') or ''),
-                        bill_payments={str(bill_id): float(amount)},
-                    )
+                    if premium_amount > 0:
+                        record_premium_cash_books(
+                            customer_id=customer_id,
+                            policy_id=policy_id,
+                            amount=premium_amount,
+                            bills_paid=[str(bill_id)],
+                            source_tx_id=str(payment_tx.get('id') or ''),
+                            bill_payments={str(bill_id): float(premium_amount)},
+                        )
 
                     doc_bundle = generate_action_accounting_documents(
                         action_type='bill_payment' if payment_method != 'health_wallet' else 'premium_payment',
@@ -69572,7 +69584,7 @@ For claims or questions, please contact:
 
                     if savings_pipeline_enabled and savings_pipeline_service and policy_id:
                         try:
-                            savings_amount = _premium_savings_cash(amount, POLICIES.get(policy_id))
+                            savings_amount = _premium_savings_cash(premium_amount, POLICIES.get(policy_id))
                             if savings_amount > 0:
                                 savings_pipeline_service.deposit_to_pipeline(
                                     customer_id=customer_id,
@@ -69615,7 +69627,9 @@ For claims or questions, please contact:
                         'nft_token_id': payment_tx.get('nft_token_id'),
                         'payment_method': payment_method,
                         'amount_paid': amount,
-                        'revenue_recorded': True
+                        'premium_amount': premium_amount,
+                        'overpayment_amount': overpayment_amount,
+                        'revenue_recorded': premium_amount > 0
                     }
                     if doc_bundle.get('documents'):
                         response_data['documents_generated'] = doc_bundle['documents']
@@ -69624,9 +69638,6 @@ For claims or questions, please contact:
                         response_data['message'] = f'Bill paid from health wallet. New wallet balance: ${wallet_deduction_info["new_balance"]:,.2f}'
                     if generated_bill_documents:
                         response_data['documents_generated'] = generated_bill_documents
-
-                    self._set_json_headers(200)
-                    self.wfile.write(json.dumps(response_data, default=str).encode('utf-8'))
                 finally:
                     if _unit_durable:
                         # The transaction was rolled back: the wallet copy
@@ -69653,6 +69664,25 @@ For claims or questions, please contact:
                         BILLING[bill_id] = bill
                         _bill_before = None
                     _bill_lock.release()
+                if response_data is not None:
+                    # The excess is credit, issued after the bill lock is
+                    # released. A failed issue leaves the overpayment on the
+                    # bill for the next check; the payment itself stands.
+                    if overpayment_amount > 0 and billing_credit_enabled and billing_credit_service:
+                        try:
+                            checked = billing_credit_service.validate_customer_billing(
+                                customer_id, auto_create_credits=True)
+                            issued = sum(
+                                safe_float(row.get('issued'), 0.0)
+                                for row in (checked.to_dict().get('credits_detected') or [])
+                            )
+                            if issued > 0:
+                                save_ledger_data()
+                            response_data['overpayment_credit'] = issued
+                        except Exception as credit_err:
+                            print(f"[BILLING] Overpayment credit not issued: {credit_err}")
+                    self._set_json_headers(200)
+                    self.wfile.write(json.dumps(response_data, default=str).encode('utf-8'))
             except _MoneyUnitAnswer as _answer:
                 self._set_json_headers(_answer.status)
                 self.wfile.write(json.dumps(_answer.body).encode('utf-8'))
@@ -70861,6 +70891,9 @@ For claims or questions, please contact:
                         'error': 'Admin or accountant role required for system-wide notifications'
                     }).encode('utf-8'))
                     return
+            elif not self._enforce_customer_write(customer_id, 'billing notice'):
+                # A named notice is a write on that customer's billing.
+                return
             
             if not billing_credit_enabled or not billing_credit_service:
                 self._set_json_headers(503)
@@ -70907,6 +70940,10 @@ For claims or questions, please contact:
                         'error': 'Admin or accountant role required for full ledger report'
                     }).encode('utf-8'))
                     return
+            elif not self._enforce_customer_write(customer_id, 'billing credit'):
+                # The default refresh can issue credit, so a named report is
+                # a write on that customer's billing.
+                return
             
             if not billing_credit_enabled or not billing_credit_service:
                 self._set_json_headers(503)

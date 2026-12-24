@@ -92,6 +92,24 @@ def _tx_amount(tx: Dict[str, Any]) -> Decimal:
     return money(tx.get("amount", 0)).copy_abs()
 
 
+def _tx_metadata(tx: Dict[str, Any]) -> Dict[str, Any]:
+    meta = tx.get("metadata")
+    return meta if isinstance(meta, dict) else {}
+
+
+def _premium_cash_amount(tx: Dict[str, Any]) -> Decimal:
+    """Premium cash on a collection row.
+
+    A bill payment may collect more than the bill still owes. The row keeps
+    the cash that moved. ``premium_amount`` is the portion that settled the
+    bill; the rest is an overpayment and is not premium cash.
+    """
+    meta = _tx_metadata(tx)
+    if meta.get("premium_amount") is not None:
+        return money(meta.get("premium_amount")).copy_abs()
+    return _tx_amount(tx)
+
+
 def ledger_cash_total(
     transactions: Iterable[Dict[str, Any]],
     types: Iterable[str],
@@ -119,7 +137,7 @@ def ledger_cash_total(
             continue
         if exclude_customer and cid and exclude_customer(cid):
             continue
-        amount = _tx_amount(tx)
+        amount = _premium_cash_amount(tx) if kind in PREMIUM_CASH_TYPES else _tx_amount(tx)
         if amount <= 0:
             continue
         total += amount
@@ -1260,11 +1278,6 @@ def premium_cash_position(
     return position
 
 
-def _tx_metadata(tx: Dict[str, Any]) -> Dict[str, Any]:
-    meta = tx.get("metadata")
-    return meta if isinstance(meta, dict) else {}
-
-
 def premium_cash_by_bill_id(
     transactions: Iterable[Dict[str, Any]],
 ) -> Dict[str, Decimal]:
@@ -1279,7 +1292,7 @@ def premium_cash_by_bill_id(
         bill_id = str(meta.get("bill_id") or tx.get("bill_id") or "").strip()
         if not bill_id:
             continue
-        totals[bill_id] = totals.get(bill_id, Decimal("0.00")) + _tx_amount(tx)
+        totals[bill_id] = totals.get(bill_id, Decimal("0.00")) + _premium_cash_amount(tx)
     return totals
 
 
@@ -1435,7 +1448,7 @@ def kernel_savings_cash_from_ledger(
         cid = str(tx.get("customer_id") or "")
         if exclude_customer and cid and exclude_customer(cid):
             continue
-        amount = _tx_amount(tx)
+        amount = _premium_cash_amount(tx)
         if amount <= 0:
             continue
         policy = _policy_for_tx(tx, policies, billing)
@@ -1645,7 +1658,15 @@ def reconcile_financial_books(
         cid = str(bill.get("customer_id") or "")
         if exclude_customer and cid and exclude_customer(cid):
             continue
-        bills_collected += money(bill.get("amount_paid", 0))
+        paid = money(bill.get("amount_paid", 0))
+        due_raw = bill.get("amount", bill.get("amount_due"))
+        if due_raw is not None:
+            due = money(due_raw)
+            # An overpayment sits on amount_paid until it is credited. It is
+            # not premium collected on the bill.
+            if due > 0 and paid > due:
+                paid = due
+        bills_collected += paid
 
     claims_records = Decimal("0.00")
     claims_missing_ledger = []
@@ -2022,7 +2043,7 @@ def reconstruct_accounting_book_from_ledger(
         cid = str(tx.get("customer_id") or "")
         if exclude_customer and cid and exclude_customer(cid):
             continue
-        amount = _tx_amount(tx)
+        amount = _premium_cash_amount(tx)
         if amount <= 0:
             continue
         source_tx_id = str(tx.get("id") or tx.get("tx_id") or "").strip()
@@ -2163,7 +2184,7 @@ def resplit_accounting_book_premiums(
         cid = str(tx.get("customer_id") or "")
         if exclude_customer and cid and exclude_customer(cid):
             continue
-        amount = _tx_amount(tx)
+        amount = _premium_cash_amount(tx)
         if amount <= 0:
             continue
         policy = _policy_for_tx(tx, policies, billing)
