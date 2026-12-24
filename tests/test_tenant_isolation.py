@@ -487,6 +487,40 @@ def test_owner_can_pay_own_bill_proves_guard_not_overbroad():
     )
 
 
+def test_customer_cannot_read_another_customers_wallet_via_post():
+    """Customer A must not read customer B's health wallet through POST."""
+    _seed_two_customers()
+
+    status, body = _http_post(
+        "/api/health-wallet",
+        {"customer_id": CUST_B},
+        token=TOKEN_A,
+    )
+    assert B_SENTINEL not in body, (
+        f"Customer A read customer B's wallet (HTTP {status}): {body[:300]}"
+    )
+    assert status == 403, (
+        f"Customer A was allowed to name customer B's wallet (HTTP {status}): {body[:300]}"
+    )
+
+    status, body = _http_post(
+        "/api/health-wallet",
+        {"customer_id": CUST_B},
+        token=TOKEN_B,
+    )
+    assert status == 200, body
+    assert B_SENTINEL in body
+
+
+def test_unsigned_health_wallet_post_is_refused_outside_test_mode(monkeypatch):
+    """POST /api/health-wallet requires a session when test mode is off."""
+    _seed_two_customers()
+    monkeypatch.setattr(portal, "PHINS_TEST_MODE", False)
+    status, body = _http_post("/api/health-wallet", {"customer_id": CUST_B})
+    assert status == 401, body
+    assert B_SENTINEL not in body
+
+
 def test_customer_cannot_deposit_to_another_customers_wallet():
     """Customer A must not deposit into / mutate customer B's health wallet."""
     _seed_two_customers()
