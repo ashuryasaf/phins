@@ -849,9 +849,9 @@ class TestProjectionRouteEmptyState:
         own_policy = requests.get(self.URL, headers=customer, params={'policy_id': 'POL-PROJ-NOPE'})
         assert own_policy.status_code == 404 and 'error' in own_policy.json()
 
-    @pytest.mark.parametrize('role', ['admin', 'accountant', 'agent', 'supplier'])
+    @pytest.mark.parametrize('role', ['admin', 'accountant'])
     def test_only_the_customer_can_tell_their_empty_schedule_from_an_unknown_customer(self, portal, role):
-        """Another signed-in role gets the same 404 for a customer on record with no policy and for nobody."""
+        """Staff who read a customer's book get the same 404 for a customer on record with no policy and for nobody."""
         import requests
         headers = self._session(portal, role, f'projection-{role}')
         for method, by in (('get', 'params'), ('post', 'json')):
@@ -863,12 +863,154 @@ class TestProjectionRouteEmptyState:
             by_email = call(self.URL, headers=headers, **{by: {'customer_email': 'noa.empty@example.com'}})
             assert by_email.status_code == 404, (method, by_email.text)
 
+    @pytest.mark.parametrize('role', ['agent', 'supplier'])
+    def test_an_agent_or_supplier_cannot_read_another_customers_schedule(self, portal, role):
+        import requests
+        headers = self._session(portal, role, f'projection-{role}')
+        for method, by in (('get', 'params'), ('post', 'json')):
+            call = getattr(requests, method)
+            refused = call(self.URL, headers=headers, **{by: {'customer_id': 'CUST-PROJ-EMPTY'}})
+            assert refused.status_code == 403, (method, refused.text)
+
     def test_a_caller_with_no_session_cannot_tell_a_customer_on_record_from_an_unknown_one(self, portal):
         import requests
         on_record = requests.get(self.URL, params={'customer_email': 'noa.empty@example.com'})
         unknown = requests.get(self.URL, params={'customer_email': 'nobody@example.com'})
         assert on_record.status_code == unknown.status_code == 404
         assert set(on_record.json()) == set(unknown.json())
+
+
+class TestProjectionRoutesAreClosed:
+    """Projection, summary, integrity, prepaid discount, and next-due stay on the named customer or staff."""
+
+    BASE_URL = os.environ.get('TEST_BASE_URL') or f"http://127.0.0.1:{os.environ.get('TEST_PORT', '8000')}"
+
+    @pytest.fixture
+    def books(self):
+        import web_portal.server as portal
+        owner, other = 'CUST-PROJ-GATE-1', 'CUST-PROJ-GATE-2'
+        policy, other_policy = 'POL-PROJ-GATE-1', 'POL-PROJ-GATE-2'
+        bill, other_bill = 'BILL-PROJ-GATE-1', 'BILL-PROJ-GATE-2'
+        for customer_id, policy_id, bill_id, email in (
+            (owner, policy, bill, 'owner.gate@example.com'),
+            (other, other_policy, other_bill, 'other.gate@example.com'),
+        ):
+            portal.CUSTOMERS[customer_id] = {'id': customer_id, 'name': customer_id, 'email': email}
+            portal.POLICIES[policy_id] = {
+                'id': policy_id, 'customer_id': customer_id, 'status': 'active',
+                'monthly_premium': 120.0, 'annual_premium': 1440.0, 'start_date': '2026-01-01'}
+            portal.BILLING[bill_id] = {
+                'id': bill_id, 'bill_id': bill_id, 'policy_id': policy_id, 'customer_id': customer_id,
+                'amount_due': 120.0, 'amount_paid': 0.0, 'status': 'outstanding',
+                'due_date': '2026-12-01T00:00:00'}
+        marked = getattr(portal, '_TEST_PORTS_INITIALIZED', None)
+        if isinstance(marked, set):
+            marked.add(int(os.environ.get('TEST_PORT', '8000')))
+        tokens = {}
+        for name, role, customer_id in (
+            ('owner', 'customer', owner),
+            ('other', 'customer', other),
+            ('agent', 'agent', None),
+            ('admin', 'admin', None),
+            ('accountant', 'accountant', None),
+        ):
+            token = f'phins_proj_gate_{name}'
+            portal.SESSIONS[token] = portal._stamp_session_payload(
+                {'username': token, 'role': role, 'customer_id': customer_id,
+                 'expires': '2099-01-01T00:00:00'})
+            portal.USERS[token] = {**portal.hash_password('does-not-matter'), 'role': role,
+                                   'customer_id': customer_id}
+            tokens[name] = {'Authorization': f'Bearer {token}'}
+        try:
+            yield portal, owner, other, policy, tokens
+        finally:
+            for token in [f'phins_proj_gate_{name}' for name in tokens]:
+                portal.SESSIONS.pop(token, None)
+                portal.USERS.pop(token, None)
+            for key in (bill, other_bill):
+                portal.BILLING.pop(key, None)
+            for key in (policy, other_policy):
+                portal.POLICIES.pop(key, None)
+            for key in (owner, other):
+                portal.CUSTOMERS.pop(key, None)
+
+    def _call(self, method, path, headers=None, payload=None):
+        import requests
+        url = self.BASE_URL + path
+        if method == 'get':
+            response = requests.get(url, headers=headers or {})
+        else:
+            response = requests.post(url, headers=headers or {}, json=payload or {})
+        try:
+            body = response.json()
+        except ValueError:
+            body = {'error': response.text}
+        return response.status_code, body
+
+    def test_named_projection_reads_stay_on_the_customer_or_staff(self, books):
+        portal, owner, other, policy, tokens = books
+        reads = (
+            ('get', f'/api/billing/projections?customer_id={owner}'),
+            ('post', '/api/billing/projections'),
+            ('get', f'/api/billing/projections/summary?customer_id={owner}'),
+            ('get', f'/api/billing/projections/integrity?customer_id={owner}'),
+            ('post', '/api/billing/projections/integrity'),
+            ('post', '/api/billing/projections/prepaid-discount'),
+        )
+        post_bodies = {
+            '/api/billing/projections': {'customer_id': owner},
+            '/api/billing/projections/integrity': {'customer_id': owner},
+            '/api/billing/projections/prepaid-discount': {
+                'customer_id': owner, 'policy_id': policy, 'prepaid_months': 3},
+        }
+        for method, path in reads:
+            route = path.split('?')[0]
+            payload = post_bodies.get(route)
+            status, body = self._call(method, path, headers=tokens['other'], payload=payload)
+            assert status in (200, 403), (path, status, body)
+            if status == 200:
+                text = json.dumps(body)
+                assert owner not in text and policy not in text, (path, body)
+            status, body = self._call(method, path, headers=tokens['agent'], payload=payload)
+            assert status == 403, (path, status, body)
+            status, body = self._call(method, path, headers=tokens['owner'], payload=payload)
+            assert status == 200, (path, status, body)
+            status, body = self._call(method, path, headers=tokens['accountant'], payload=payload)
+            assert status == 200, (path, status, body)
+
+        status, body = self._call('get', '/api/billing/next-due', headers=tokens['owner'])
+        assert status == 200 and body['next_due']['customer_id'] == owner, body
+        status, body = self._call('get', '/api/billing/next-due', headers=tokens['other'])
+        assert status == 200 and (body['next_due'] or {}).get('customer_id') in (None, other), body
+        status, body = self._call('get', '/api/billing/next-due', headers=tokens['agent'])
+        assert status == 403, body
+        status, body = self._call('get', '/api/billing/next-due', headers=tokens['admin'])
+        assert status == 200 and body['next_due'], body
+
+        status, body = self._call('get', '/api/billing/projections/integrity', headers=tokens['owner'])
+        assert status == 200, body
+        status, body = self._call('get', '/api/billing/projections/integrity', headers=tokens['agent'])
+        assert status == 403, body
+        status, body = self._call('get', '/api/billing/projections/integrity', headers=tokens['accountant'])
+        assert status == 200, body
+
+    def test_unsigned_projection_reads_are_refused_outside_test_mode(self, books, monkeypatch):
+        portal, owner, other, policy, tokens = books
+        monkeypatch.setattr(portal, 'PHINS_TEST_MODE', False)
+        for method, path, payload in (
+            ('get', f'/api/billing/projections?customer_id={owner}', None),
+            ('get', f'/api/billing/projections?customer_email=owner.gate@example.com', None),
+            ('post', '/api/billing/projections', {'customer_id': owner}),
+            ('get', f'/api/billing/projections/summary?customer_id={owner}', None),
+            ('get', f'/api/billing/projections/integrity?customer_id={owner}', None),
+            ('get', '/api/billing/projections/integrity', None),
+            ('post', '/api/billing/projections/integrity', {'customer_id': owner}),
+            ('post', '/api/billing/projections/prepaid-discount',
+             {'customer_id': owner, 'policy_id': policy, 'prepaid_months': 3}),
+            ('get', '/api/billing/next-due', None),
+        ):
+            status, body = self._call(method, path, payload=payload)
+            assert status == 401, (path, status, body)
 
 
 def main():

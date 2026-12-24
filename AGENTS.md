@@ -2005,6 +2005,14 @@ referenced files, commands, paths, and ports still exist.
   `GET`/`POST /api/billing/stats` and `POST /api/billing/fraud-alerts` stay
   admin or accountant. `GET`/`POST /api/billing/transactions` require a
   session outside test mode; a customer sees only their own rows.
+  `GET`/`POST /api/billing/projections`, `GET /api/billing/projections/summary`,
+  named `GET`/`POST /api/billing/projections/integrity`, and
+  `POST /api/billing/projections/prepaid-discount` call
+  `_enforce_customer_read` after a customer, agent, or supplier is forced
+  onto their own row. A system-wide integrity check stays admin or
+  accountant. `GET /api/billing/next-due` still requires a session; a
+  customer, agent, or supplier sees only their own unpaid bills, and staff
+  who read a customer's book see the next unpaid bill on the book.
   `POST /api/billing/pay` collects the amount paid and books premium cash,
   revenue, and savings only for the portion that settles the bill. The
   excess stays on `amount_paid` and is issued as overpayment credit.
