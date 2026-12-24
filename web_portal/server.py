@@ -64724,7 +64724,51 @@ For claims or questions, please contact:
         if path == '/api/health-wallet':
             try:
                 data = json.loads(body) if body else {}
-                customer_id = data.get('customer_id', 'CUST001')
+                if not isinstance(data, dict):
+                    self._set_json_headers(400)
+                    self.wfile.write(json.dumps({'error': 'Invalid request body'}).encode('utf-8'))
+                    return
+                requested_customer_id = data.get('customer_id')
+                session = self._get_session()
+                if not session and not PHINS_TEST_MODE:
+                    self._set_json_headers(401)
+                    self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+                    return
+
+                user = get_session_user(session) or {}
+                role = (
+                    user.get('role')
+                    or (session.get('role') if session else '')
+                    or ''
+                ).lower()
+                session_customer_id = (
+                    user.get('customer_id')
+                    or (session.get('customer_id') if session else None)
+                )
+
+                # The wallet is the customer's own. A named foreign id is
+                # refused; a missing id uses the session row. Tokenless
+                # test-mode probes keep the historical CUST001 default.
+                if session:
+                    if role != 'customer':
+                        self._set_json_headers(403)
+                        self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
+                        return
+                    if not session_customer_id:
+                        self._set_json_headers(403)
+                        self.wfile.write(json.dumps({
+                            'error': 'Customer session invalid - no customer_id'
+                        }).encode('utf-8'))
+                        return
+                    if requested_customer_id and str(requested_customer_id) != str(session_customer_id):
+                        self._set_json_headers(403)
+                        self.wfile.write(json.dumps({
+                            'error': 'Access denied - can only view your own wallet'
+                        }).encode('utf-8'))
+                        return
+                    customer_id = session_customer_id
+                else:
+                    customer_id = requested_customer_id or 'CUST001'
                 
                 # Get or create wallet
                 if customer_id not in HEALTH_WALLETS:

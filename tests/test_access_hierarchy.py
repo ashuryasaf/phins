@@ -45,6 +45,8 @@ def test_customer_cannot_open_staff_pages_or_admin_apis():
     assert api_denial("customer", "POST", "/api/admin/pipeline-process-all") == ACCESS_DENIED
     assert api_denial("customer", "GET", "/api/pipeline/summary") == ACCESS_DENIED
     assert api_denial("supplier", "GET", "/api/admin/customers") == ACCESS_DENIED
+    assert api_denial("customer", "POST", "/api/health-wallet") is None
+    assert api_denial("agent", "POST", "/api/health-wallet") == ACCESS_DENIED
     assert api_denial("agent", "POST", "/api/health-wallet/purchase") == ACCESS_DENIED
 
 
@@ -57,6 +59,7 @@ def test_staff_cannot_open_customer_private_surfaces():
         assert surface_decision(role, "/mislaka-report.html")["allowed"] is False
         assert surface_decision(role, "/mislaka-report.html")["redirect"] == home_for_role(role)
         assert api_denial(role, "GET", "/api/health-wallet") == ACCESS_DENIED
+        assert api_denial(role, "POST", "/api/health-wallet") == ACCESS_DENIED
         assert api_denial(role, "POST", "/api/health-wallet/purchase") == ACCESS_DENIED
         assert api_denial(role, "POST", "/api/pipeline/deposit") == ACCESS_DENIED
         assert api_denial(role, "POST", "/api/savings/invest") == ACCESS_DENIED
@@ -106,10 +109,12 @@ def test_development_desk_reaches_its_api_and_not_the_rest_of_admin():
     assert api_denial("development", "POST", "/api/admin/pipeline-process-all") == ACCESS_DENIED
     assert api_denial("development", "GET", "/api/pipeline/summary") == ACCESS_DENIED
     assert api_denial("development", "GET", "/api/health-wallet") == ACCESS_DENIED
+    assert api_denial("development", "POST", "/api/health-wallet") == ACCESS_DENIED
 
 
 def test_anonymous_api_gate_does_not_invent_a_role():
     assert api_denial("", "GET", "/api/admin/customers") is None
+    assert api_denial(None, "POST", "/api/health-wallet") is None
     assert api_denial(None, "POST", "/api/health-wallet/purchase") is None
     assert surface_decision("", "/admin.html")["allowed"] is True
 
@@ -202,6 +207,15 @@ def test_http_customer_is_blocked_from_admin_and_other_customers():
         status, body = _get("/api/customers?id=CUST-HIER-B", token)
         assert status == 403
 
+        status, own_wallet = _post("/api/health-wallet", {"customer_id": "CUST-HIER-A"}, token)
+        assert status == 200, own_wallet
+        assert (own_wallet.get("wallet") or {}).get("customer_id") == "CUST-HIER-A"
+
+        status, body = _post("/api/health-wallet", {"customer_id": "CUST-HIER-B"}, token)
+        assert status == 403
+        assert "wallet" not in body
+        assert "CUST-HIER-B" not in portal.HEALTH_WALLETS
+
         status, body = _get("/api/pipeline/analytics?customer_id=CUST-HIER-B", token)
         assert status == 403
 
@@ -223,6 +237,8 @@ def test_http_customer_is_blocked_from_admin_and_other_customers():
         portal.POLICIES.pop("POL-HIER-A", None)
         portal.POLICIES.pop("POL-HIER-B", None)
         portal.CUSTOMERS.pop("CUST-HIER-B", None)
+        portal.HEALTH_WALLETS.pop("CUST-HIER-A", None)
+        portal.HEALTH_WALLETS.pop("CUST-HIER-B", None)
 
 
 def test_http_development_desk_loads_and_shares_without_an_admin_denial():
@@ -266,6 +282,10 @@ def test_http_admin_keeps_operations_and_loses_customer_private_actions():
         assert "error" not in body or "customers" in body
 
         status, body = _get("/api/health-wallet?customer_id=CUST-HIER-A", token)
+        assert status == 403
+        assert body.get("error") == ACCESS_DENIED
+
+        status, body = _post("/api/health-wallet", {"customer_id": "CUST-HIER-A"}, token)
         assert status == 403
         assert body.get("error") == ACCESS_DENIED
 

@@ -1970,6 +1970,8 @@ referenced files, commands, paths, and ports still exist.
   cannot open the customer dashboard (`/dashboard.html`,
   `/savings-portfolio.html`, `/algo-trading.html`) or move that customer's
   private money (health wallet, savings trades, pipeline deposit/settings).
+  `GET` and `POST /api/health-wallet` are customer-private: a customer reads
+  only their own wallet, and a staff, agent, or unsigned caller is refused.
   Assessments, reports, billing, documents, and claims review stay shared;
   row scope is still the caller's own customer id unless the role is
   operational staff. `/api/access/surface` is what the injected

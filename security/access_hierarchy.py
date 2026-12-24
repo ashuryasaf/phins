@@ -290,9 +290,9 @@ _CUSTOMER_PERSONAL_MISLAKA = "/api/assessment-center/mislaka/personal"
 def _customer_private_api(method: str, path: str) -> bool:
     if path == _CUSTOMER_PERSONAL_MISLAKA or path.startswith(_CUSTOMER_PERSONAL_MISLAKA + "/"):
         return method in ("GET", "POST")
+    if path == "/api/health-wallet" and method in ("GET", "POST"):
+        return True
     if method == "GET":
-        if path == "/api/health-wallet":
-            return True
         if path.startswith("/api/health-wallet/") and not path.startswith("/api/health-wallet/purchases"):
             return True
         return False
