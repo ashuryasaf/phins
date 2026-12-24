@@ -27315,6 +27315,63 @@ class PortalHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _enforce_billing_platform_book(self, action: str) -> bool:
+        """Guard a billing read of the whole book (stats, fraud alerts).
+
+        Admin or accountant only, the same pair that reads an unnamed ledger
+        report. Authentication is required outside test mode; a tokenless
+        test-mode probe stays allowed.
+
+        Returns ``True`` if the request may proceed. On denial the 401/403
+        JSON response has been written.
+        """
+        session = self._get_session()
+        if not session:
+            if PHINS_TEST_MODE:
+                return True
+            self._set_json_headers(401)
+            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+            return False
+        if get_effective_role(session) in ('admin', 'accountant'):
+            return True
+        self._set_json_headers(403)
+        self.wfile.write(json.dumps({
+            'error': f'Admin or accountant role required for {action}'
+        }).encode('utf-8'))
+        return False
+
+    def _billing_transactions_scope(self) -> Tuple[bool, Optional[str]]:
+        """Scope a billing-transactions list.
+
+        Returns ``(True, None)`` for the full book, ``(True, customer_id)``
+        when the caller may only see their own rows, or ``(False, None)``
+        after the 401/403 JSON response has been written. A tokenless
+        test-mode probe keeps the full book so existing probes stay green.
+        """
+        session = self._get_session()
+        if not session:
+            if PHINS_TEST_MODE:
+                return True, None
+            self._set_json_headers(401)
+            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+            return False, None
+        role = get_effective_role(session)
+        if role in CUSTOMER_BOOK_READ_ROLES:
+            return True, None
+        if role in _CUSTOMER_BOOK_OWN_ROLES:
+            user = get_session_user(session) or {}
+            customer_id = user.get('customer_id') or session.get('customer_id')
+            if not customer_id:
+                self._set_json_headers(403)
+                self.wfile.write(json.dumps({
+                    'error': 'Customer session invalid - no customer_id'
+                }).encode('utf-8'))
+                return False, None
+            return True, str(customer_id)
+        self._set_json_headers(403)
+        self.wfile.write(json.dumps({'error': 'Access denied'}).encode('utf-8'))
+        return False, None
+
     def _resolve_reports_user_context(
         self,
         session: Dict[str, Any]
@@ -37200,6 +37257,8 @@ For claims or questions, please contact:
         
         # Billing stats for admin dashboard (fallback when billing_engine unavailable)
         if path == '/api/billing/stats':
+            if not self._enforce_billing_platform_book('billing stats'):
+                return
             self._set_json_headers()
             self.wfile.write(json.dumps(billing_stats_payload()).encode('utf-8'))
             return
@@ -37378,6 +37437,9 @@ For claims or questions, please contact:
         # Billing transactions for admin dashboard (fallback)
         if path == '/api/billing/transactions':
             try:
+                scoped, scope_customer_id = self._billing_transactions_scope()
+                if not scoped:
+                    return
                 transactions = []
                 now_str = datetime.now().isoformat()
                 
@@ -37647,25 +37709,13 @@ For claims or questions, please contact:
                         continue
                 
                 # SECURITY (premortem risk #1): this endpoint builds transactions
-                # from the entire BILLING/CLAIMS stores. Without scoping it returns
-                # every customer's billing + claim activity to any caller, so a
-                # customer must be restricted to their own transactions.
-                _bt_session = self._get_session()
-                _bt_user = get_session_user(_bt_session) or {}
-                _bt_role = (
-                    _bt_user.get('role')
-                    or (_bt_session.get('role') if _bt_session else '')
-                    or ''
-                ).lower()
-                if _bt_role == 'customer':
-                    _bt_cid = str(
-                        _bt_user.get('customer_id')
-                        or (_bt_session.get('customer_id') if _bt_session else '')
-                        or ''
-                    )
+                # from the entire BILLING/CLAIMS stores. A customer, agent, or
+                # supplier sees only their own rows; staff who read a book see
+                # the list. An unsigned caller is refused outside test mode.
+                if scope_customer_id:
                     transactions = [
                         t for t in transactions
-                        if str(t.get('customer_id') or '') == _bt_cid
+                        if str(t.get('customer_id') or '') == scope_customer_id
                     ]
 
                 # Sort by date desc and limit
@@ -37860,10 +37910,12 @@ For claims or questions, please contact:
         
         # Get refundable (paid) bills for a customer
         if path == '/api/billing/refundable':
-            customer_id_param = query_params.get('customer_id', [''])[0] if query_params else ''
+            customer_id_param = qs.get('customer_id', [''])[0] if qs else ''
             if not customer_id_param:
                 self._set_json_headers(400)
                 self.wfile.write(json.dumps({'error': 'customer_id query parameter is required'}).encode('utf-8'))
+                return
+            if not self._enforce_customer_read(customer_id_param, 'billing refunds'):
                 return
             refundable_bills = []
             for bid, bill in BILLING.items():
@@ -62953,6 +63005,8 @@ For claims or questions, please contact:
                         self._set_json_headers(400)
                         self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
                         return
+                    if not self._enforce_customer_write(customer_id, 'billing payment method'):
+                        return
                     
                     result = billing_engine.add_payment_method(customer_id, data)
                     self._set_json_headers(200 if result['success'] else 400)
@@ -62978,6 +63032,8 @@ For claims or questions, please contact:
                     if not customer_id or not policy_id:
                         self._set_json_headers(400)
                         self.wfile.write(json.dumps({'error': 'customer_id and policy_id required'}).encode('utf-8'))
+                        return
+                    if not self._enforce_customer_write(customer_id, 'billing charge'):
                         return
 
                     fx_rate = None
@@ -63055,6 +63111,8 @@ For claims or questions, please contact:
                         self._set_json_headers(400)
                         self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
                         return
+                    if not self._enforce_customer_read(customer_id, 'billing history'):
+                        return
                     
                     transactions = billing_engine.get_customer_transactions(customer_id)
                     self._set_json_headers()
@@ -63073,6 +63131,8 @@ For claims or questions, please contact:
                     if not customer_id:
                         self._set_json_headers(400)
                         self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
+                        return
+                    if not self._enforce_customer_read(customer_id, 'billing statement'):
                         return
                     
                     statement = billing_engine.get_billing_statement(
@@ -63102,8 +63162,21 @@ For claims or questions, please contact:
                         return
 
                     transaction_id = str(transaction_id).strip()
-                    print(f"[REFUND_API] Processing refund for transaction_id={transaction_id!r}, amount={amount}, reason={reason!r}")
 
+                    transaction = billing_engine.get_transaction(transaction_id)
+                    if transaction:
+                        if not self._enforce_customer_write(
+                            transaction.get('customer_id'), 'billing refund'
+                        ):
+                            return
+                    else:
+                        session = self._get_session()
+                        if not session and not PHINS_TEST_MODE:
+                            self._set_json_headers(401)
+                            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+                            return
+
+                    print(f"[REFUND_API] Processing refund for transaction_id={transaction_id!r}, amount={amount}, reason={reason!r}")
                     result = billing_engine.refund_payment(transaction_id, amount, reason)
                     print(f"[REFUND_API] Refund result for transaction_id={transaction_id!r}: success={result.get('success')}, error={result.get('error')!r}")
                     self._set_json_headers(200 if result['success'] else 400)
@@ -63125,6 +63198,8 @@ For claims or questions, please contact:
                     if not bill_id or not customer_id:
                         self._set_json_headers(400)
                         self.wfile.write(json.dumps({'error': 'bill_id and customer_id are required'}).encode('utf-8'))
+                        return
+                    if not self._enforce_customer_write(customer_id, 'billing refund'):
                         return
 
                     bill = BILLING.get(bill_id)
@@ -63280,6 +63355,8 @@ For claims or questions, please contact:
             # Get fraud alerts (admin only)
             if path == '/api/billing/fraud-alerts':
                 try:
+                    if not self._enforce_billing_platform_book('billing fraud alerts'):
+                        return
                     data = json.loads(body) if body else {}
                     alerts = billing_engine.get_fraud_alerts(
                         severity=data.get('severity'),
@@ -63301,6 +63378,8 @@ For claims or questions, please contact:
                     if not customer_id:
                         self._set_json_headers(400)
                         self.wfile.write(json.dumps({'error': 'customer_id required'}).encode('utf-8'))
+                        return
+                    if not self._enforce_customer_read(customer_id, 'billing payment methods'):
                         return
                     
                     methods = billing_engine.get_payment_methods(customer_id)
@@ -63331,6 +63410,8 @@ For claims or questions, please contact:
             # Get billing stats for dashboard
             if path == '/api/billing/stats':
                 try:
+                    if not self._enforce_billing_platform_book('billing stats'):
+                        return
                     self._set_json_headers()
                     self.wfile.write(json.dumps(billing_stats_payload()).encode('utf-8'))
                 except Exception as e:
@@ -63341,6 +63422,9 @@ For claims or questions, please contact:
             # Get recent transactions (enhanced with payment method details)
             if path == '/api/billing/transactions':
                 try:
+                    scoped, scope_customer_id = self._billing_transactions_scope()
+                    if not scoped:
+                        return
                     # Helper function to format payment method
                     def format_pm_display(bill, policy=None):
                         raw_method = bill.get('payment_method') or ''
@@ -63374,6 +63458,8 @@ For claims or questions, please contact:
                     # Get recent transactions from billing history
                     transactions = []
                     for bill_id, bill in BILLING.items():
+                        if scope_customer_id and str(bill.get('customer_id') or '') != scope_customer_id:
+                            continue
                         policy = POLICIES.get(bill.get('policy_id', ''), {})
                         customer = CUSTOMERS.get(bill.get('customer_id', ''), {})
                         pm = format_pm_display(bill, policy)
@@ -69977,6 +70063,8 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'customer_id and policy_id required'}).encode('utf-8'))
                     return
+                if not self._enforce_customer_write(customer_id, 'auto-pay settings'):
+                    return
                 
                 # Verify policy exists and belongs to customer
                 policy = POLICIES.get(policy_id)
@@ -70158,11 +70246,26 @@ For claims or questions, please contact:
                     self._set_json_headers(400)
                     self.wfile.write(json.dumps({'error': 'policy_id required'}).encode('utf-8'))
                     return
+
+                session = self._get_session()
+                if not session and not PHINS_TEST_MODE:
+                    self._set_json_headers(401)
+                    self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode('utf-8'))
+                    return
                 
                 policy = POLICIES.get(policy_id)
                 if not policy:
                     self._set_json_headers(404)
                     self.wfile.write(json.dumps({'error': 'Policy not found'}).encode('utf-8'))
+                    return
+                policy_customer_id = policy.get('customer_id')
+                if not self._enforce_customer_read(policy_customer_id, 'auto-pay settings'):
+                    return
+                if customer_id and str(customer_id) != str(policy_customer_id or ''):
+                    self._set_json_headers(403)
+                    self.wfile.write(json.dumps({
+                        'error': 'Access denied - you can only access your own auto-pay settings'
+                    }).encode('utf-8'))
                     return
                 
                 # Get auto-pay settings from policy
