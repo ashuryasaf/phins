@@ -1,24 +1,24 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-21T06:03:14Z",
-  "latest": "20261221T060257Z",
+  "updated_at": "2026-12-28T06:02:25Z",
+  "latest": "20261228T060211Z",
   "count": 1,
   "backups": [
     {
-      "backup_id": "20261221T060257Z",
-      "created_at": "2026-12-21T06:03:13Z",
-      "git_commit": "882b08fe199dca7895f5bcf4ec92ddd473305e4f",
+      "backup_id": "20261228T060211Z",
+      "created_at": "2026-12-28T06:02:24Z",
+      "git_commit": "6ede655b71314e6c858e35041c5fa51bc409b17f",
       "git_status_dirty": false,
       "has_db_dump": false,
-      "snapshot_sha256": "2b3f861a824ae8f1c5bbd587a311469e44de78b3d9883a3eec7af4f5f60d11cb",
-      "snapshot_bytes": 24791080,
-      "repository_bundle_sha256": "a289def35fc0455bbc20ad2c0363e7f1ddf6842db8723d4ea7c17938aa456b2e",
-      "repository_bundle_bytes": 452172860,
-      "repository_ref_count": 940,
-      "repository_head": "882b08fe199dca7895f5bcf4ec92ddd473305e4f",
-      "backup_dir": "/agent/repos/phins/backups/20261221T060257Z",
-      "verify_command": "scripts/backup_platform.sh --verify /agent/repos/phins/backups/20261221T060257Z",
-      "restore_code": "git checkout 882b08fe199dca7895f5bcf4ec92ddd473305e4f"
+      "snapshot_sha256": "2cc7df486de163a14fd8362b1bdae5dfee414cbdf2912adfaae0fba8d6be36af",
+      "snapshot_bytes": 24916350,
+      "repository_bundle_sha256": "be40e21fbb5b6d3bfd0aa0dc93e910e1d964f6e3c6a22ce739f889ded4ea4108",
+      "repository_bundle_bytes": 453910069,
+      "repository_ref_count": 964,
+      "repository_head": "6ede655b71314e6c858e35041c5fa51bc409b17f",
+      "backup_dir": "/agent/repos/phins/backups/20261228T060211Z",
+      "verify_command": "scripts/backup_platform.sh --verify /agent/repos/phins/backups/20261228T060211Z",
+      "restore_code": "git checkout 6ede655b71314e6c858e35041c5fa51bc409b17f"
     }
   ]
 }
