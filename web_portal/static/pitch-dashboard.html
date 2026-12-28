@@ -11710,7 +11710,10 @@
           if (version === DIARY_VERSION) return saved;
           if (version === 10) insertMissing(saved, "2026-11-22", NBA_22NOV_COUNTERPARTY);
           if (version === 10 || version === 11) saved = reschedule(saved);
-          insertMissing(saved, "2026-12-13", FRISHMAN_COUNTERPARTY);
+          // v13 was the previous authoritative diary. Replaying the Frishman
+          // insert on that snapshot would restore a meeting the user deleted,
+          // moved, or renamed. Older snapshots still receive that insert.
+          if (version < 13) insertMissing(saved, "2026-12-13", FRISHMAN_COUNTERPARTY);
           insertMissing(saved, "2026-12-28", VERITAS_COUNTERPARTY);
           return saved;
         }

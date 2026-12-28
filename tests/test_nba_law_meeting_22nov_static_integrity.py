@@ -330,6 +330,15 @@ def test_saved_v13_diary_inserts_only_the_veritas_meeting():
     assert len(rows) == 2 and rows[1]["counterparty"] == VERITAS and rows[1]["date"] == "2026-12-28"
     manual = dict(rows[1], counterparty="Shay Shafir", time="13:30", purpose="My private agenda")
     assert _run_diary_load({"phins.il.meeting.diary.v13": json.dumps([saved[0], manual])}) == [saved[0], manual]
+    deleted = [{"date": "2026-12-16", "counterparty": "kept"}]
+    deleted_rows = _run_diary_load({"phins.il.meeting.diary.v13": json.dumps(deleted)})
+    assert deleted_rows[0] == deleted[0]
+    assert all(r.get("counterparty") != FRISHMAN for r in deleted_rows)
+    assert deleted_rows[-1]["counterparty"] == VERITAS
+    moved = {"date": "2026-12-14", "counterparty": FRISHMAN, "purpose": "moved"}
+    moved_rows = _run_diary_load({"phins.il.meeting.diary.v13": json.dumps([moved])})
+    assert moved_rows[0] == moved
+    assert [r for r in moved_rows if r.get("date") == "2026-12-13"] == []
 
 
 def test_diary_editor_picker_and_export_follow_edits_and_deletion(tmp_path):
