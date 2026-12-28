@@ -8,7 +8,7 @@ override this document.
 
 PHINS is a Python platform built around:
 
-- a large `BaseHTTPRequestHandler` app in `web_portal/server.py` (~72k lines)
+- a large `BaseHTTPRequestHandler` app in `web_portal/server.py` (~74k lines)
 - optional extension routing in `web_portal/api_extensions.py` (~5150 lines)
   and domain-specific API modules (`api_bi_analytics.py`,
   `api_delivery_bidding.py`, `api_agent_ecosystem.py`,
@@ -578,6 +578,7 @@ Preferred file-by-task:
 | Business rule/workflow | `services/`, then the route or engine that calls it |
 | Database/schema/repository | `database/models.py`, `database/manager.py`, `database/repositories/`, `database/config.py` |
 | Billing/accounting behavior | `billing_engine.py`, `accounting_engine.py`, related tests |
+| Billing credit book | `services/billing_credit_service.py`; sealed snapshot sections `billing_credits` and `billing_credit_transactions`; `GET /api/admin/billing/stamped-credits` and `POST /api/admin/billing/restore-stamped-credits`; tests in `tests/test_billing_credits.py` |
 | Security/auth/tokens | `security/`, `web_portal/server.py` (session/login routes) |
 | Scheduled jobs | `scheduler/runner.py`, `scripts/run_monthly_auto_pay.py` |
 | Test harness/debugging | root `conftest.py`, affected `tests/test_*.py`, root `test_*.py` |
@@ -2029,11 +2030,15 @@ referenced files, commands, paths, and ports still exist.
   excess stays on `amount_paid` and is issued as overpayment credit.
   `POST /api/billing/create` is for operational staff
   (`_enforce_staff_billing_write`): a customer or an agent is refused, and a
-  caller with no session is served only in test mode.
+  caller with no session is served only in test mode. The new bill is saved
+  with the ledger before the route answers.
   A bill is credited once for an overpayment or a future-period charge
   (`validate_customer_billing`): the amount issued is recorded on the bill
-  as `credit_issued` by credit type, a later check issues only what is
-  above it, and a record that cannot be read issues nothing. The credit
+  as `credit_issued` by credit type, a later check counts the larger of
+  that stamp and the credits already on the book for that bill and issues
+  only what is above it, and a record that cannot be read issues nothing.
+  A credit the book already holds and the bill does not stamp is stamped
+  on that check, and a deleted bill is not put back. The credit
   book (`services/billing_credit_service.py`) is two sections of the ledger
   snapshot, `billing_credits` and `billing_credit_transactions`, one sealed
   record each (`seal_book_record`, the savings-account pattern). The
@@ -2161,4 +2166,4 @@ If you update this file again:
 
 ---
 
-Last updated: December 22, 2026
+Last updated: December 28, 2026
