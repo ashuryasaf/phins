@@ -212,6 +212,7 @@ def _run_diary_load(saved: dict) -> list:
 
 SWISS_RE = "Mr. Hillel Damelin — Regional CEO Israel, Swiss Re"
 FRISHMAN = "Dr. Udi Frishman"
+VERITAS = "Mr. Shay Shafir — CEO, Veritas Insurance Agencies Ltd."
 
 
 def test_saved_v10_rows_carry_forward_with_only_the_new_rows():
@@ -222,13 +223,14 @@ def test_saved_v10_rows_carry_forward_with_only_the_new_rows():
          "location": "TBC", "purpose": "kept", "status": "Scheduled"},
     ]
     rows = _run_diary_load({"phins.il.meeting.diary.v10": json.dumps(edited)})
-    assert len(rows) == 4
+    assert len(rows) == 5
     assert rows[0] == edited[0]
     # The Swiss Re row keeps everything the browser saved except the meeting date.
     assert rows[3] == dict(edited[1], date="2026-12-16")
     assert rows[2]["counterparty"] == FRISHMAN
     assert rows[1]["date"] == "2026-11-22" and rows[1]["counterparty"] == COUNTERPARTY
     assert rows[1]["time"] == "12:00–13:00 · 60 min" and rows[1]["status"] == "Scheduled"
+    assert rows[4]["date"] == "2026-12-28" and rows[4]["counterparty"] == VERITAS
 
     again = _run_diary_load({"phins.il.meeting.diary.v12": json.dumps(rows)})
     assert again == rows
@@ -238,7 +240,7 @@ def test_saved_v10_rows_carry_forward_with_only_the_new_rows():
         "phins.il.meeting.diary.v12": json.dumps(v12),
         "phins.il.meeting.diary.v11": json.dumps(edited),
         "phins.il.meeting.diary.v10": json.dumps(edited),
-    }) == [*v12, rows[2]]
+    }) == [*v12, rows[2], rows[4]]
 
 
 def test_saved_v11_rows_move_the_swiss_re_date_and_insert_frishman():
@@ -254,7 +256,7 @@ def test_saved_v11_rows_move_the_swiss_re_date_and_insert_frishman():
          "purpose": "A different meeting on 8 December", "status": "Scheduled"},
     ]
     rows = _run_diary_load({"phins.il.meeting.diary.v11": json.dumps(saved)})
-    assert len(rows) == 4
+    assert len(rows) == 5
     assert rows[0] == dict(saved[0], purpose=(
         "My notes, including the Swiss Re papers before 16 December. 8 December is also a birthday."))
     assert rows[1]["counterparty"] == FRISHMAN
@@ -263,6 +265,7 @@ def test_saved_v11_rows_move_the_swiss_re_date_and_insert_frishman():
         "/investor-docs/swiss-re-israel-meeting-16dec2026-deck.pdf (+ .he.pdf)."))
     # Another meeting on the old date is not this meeting and stays where it is.
     assert rows[3] == saved[2]
+    assert rows[4]["date"] == "2026-12-28" and rows[4]["counterparty"] == VERITAS
     # The saved v11 rows are read, not written: the same input gives the same rows again.
     assert _run_diary_load({"phins.il.meeting.diary.v11": json.dumps(saved)}) == rows
 
@@ -272,7 +275,15 @@ def test_fresh_browser_gets_the_full_seed():
     dates = [r["date"] for r in rows]
     assert dates.count("2026-11-22") == 1
     assert dates.count("2026-12-13") == 1
-    assert dates.index("2026-11-12") < dates.index("2026-11-22") < dates.index("2026-12-13") < dates.index("2026-12-16")
+    assert dates.count("2026-12-28") == 1
+    assert dates.index("2026-11-12") < dates.index("2026-11-22") < dates.index("2026-12-13") < dates.index("2026-12-16") < dates.index("2026-12-28")
+    veritas = rows[dates.index("2026-12-28")]
+    assert veritas["time"] == "13:00 Israel time" and veritas["status"] == "Scheduled"
+    assert veritas["counterparty"] == VERITAS and veritas["location"] == "TBC"
+    for text in ("Investment sell meeting", "technology sale to Veritas", "local distribution partner",
+                 "canonical seed ILS 6,000,000 / 24,000,000 / 30,000,000", "Harel Insurance",
+                 "Outcome not recorded", "#veritas-shafir-meeting-28dec"):
+        assert text in veritas["purpose"]
     frishman = rows[dates.index("2026-12-13")]
     assert frishman["time"] == "12:00 Israel time" and frishman["status"] == "Scheduled"
     assert frishman["counterparty"] == FRISHMAN and frishman["location"] == "Dr. Frishman’s office, Ramat Gan"
@@ -290,20 +301,44 @@ def test_legacy_export_adds_only_frishman_and_preserves_a_manual_entry(version):
     before = {"date": "2026-11-20", "purpose": "User notes", "legacy_field": "keep me"}
     after = {"date": "2026-12-16", "counterparty": "My edited row"}
     rows = _run_diary_load({key: json.dumps([before, after])})
-    assert [r["date"] for r in rows] == ["2026-11-20", "2026-12-13", "2026-12-16"]
-    assert rows[0] == before and rows[-1] == after and rows[1]["counterparty"] == FRISHMAN
+    assert [r["date"] for r in rows] == ["2026-11-20", "2026-12-13", "2026-12-16", "2026-12-28"]
+    assert rows[0] == before and rows[2] == after and rows[1]["counterparty"] == FRISHMAN
+    assert rows[3]["counterparty"] == VERITAS
     manual = dict(rows[1], counterparty="Udi Frishman", time="09:30", purpose="My private agenda")
-    assert _run_diary_load({key: json.dumps([after, manual, before])}) == [after, manual, before]
+    migrated = _run_diary_load({key: json.dumps([after, manual, before])})
+    assert migrated[:-1] == [after, manual, before]
+    assert migrated[-1]["counterparty"] == VERITAS
     hebrew = dict(manual, counterparty="ד״ר אודי פרישמן")
-    assert _run_diary_load({key: json.dumps([before, hebrew])}) == [before, hebrew]
+    hebrew_rows = _run_diary_load({key: json.dumps([before, hebrew])})
+    assert hebrew_rows[:-1] == [before, hebrew]
+    assert hebrew_rows[-1]["counterparty"] == VERITAS
 
 
 @pytest.mark.parametrize("current", [[], [{"date": "2026-12-14", "time": "14:00", "counterparty": "New name"}]])
 def test_newest_diary_keeps_edits_or_deletion_without_replaying_old_seeds(current):
     assert _run_diary_load({
-        "phins.il.meeting.diary.v13": json.dumps(current),
-        "phins.il.meeting.diary.v12": json.dumps([{"counterparty": FRISHMAN}]),
+        "phins.il.meeting.diary.v14": json.dumps(current),
+        "phins.il.meeting.diary.v13": json.dumps([{"counterparty": FRISHMAN}]),
     }) == current
+
+
+def test_saved_v13_diary_inserts_only_the_veritas_meeting():
+    saved = [{"date": "2026-12-13", "time": "12:00 Israel time", "counterparty": FRISHMAN,
+              "location": "Dr. Frishman’s office, Ramat Gan", "purpose": "kept", "status": "Held"}]
+    rows = _run_diary_load({"phins.il.meeting.diary.v13": json.dumps(saved)})
+    assert rows[0] == saved[0]
+    assert len(rows) == 2 and rows[1]["counterparty"] == VERITAS and rows[1]["date"] == "2026-12-28"
+    manual = dict(rows[1], counterparty="Shay Shafir", time="13:30", purpose="My private agenda")
+    assert _run_diary_load({"phins.il.meeting.diary.v13": json.dumps([saved[0], manual])}) == [saved[0], manual]
+    deleted = [{"date": "2026-12-16", "counterparty": "kept"}]
+    deleted_rows = _run_diary_load({"phins.il.meeting.diary.v13": json.dumps(deleted)})
+    assert deleted_rows[0] == deleted[0]
+    assert all(r.get("counterparty") != FRISHMAN for r in deleted_rows)
+    assert deleted_rows[-1]["counterparty"] == VERITAS
+    moved = {"date": "2026-12-14", "counterparty": FRISHMAN, "purpose": "moved"}
+    moved_rows = _run_diary_load({"phins.il.meeting.diary.v13": json.dumps([moved])})
+    assert moved_rows[0] == moved
+    assert [r for r in moved_rows if r.get("date") == "2026-12-13"] == []
 
 
 def test_diary_editor_picker_and_export_follow_edits_and_deletion(tmp_path):
@@ -329,12 +364,12 @@ def test_diary_editor_picker_and_export_follow_edits_and_deletion(tmp_path):
       const exported = phinsDiaryRows();
       const result = {
         exportedName: exported[index].counterparty, selectedName: byId("note-counterparty").value,
-        selectedDate: byId("note-date").value, persisted: JSON.parse(localStorage.getItem("phins.il.meeting.diary.v13"))
+        selectedDate: byId("note-date").value,         persisted: JSON.parse(localStorage.getItem("phins.il.meeting.diary.v14"))
       };
       row.querySelector("button").click();
       result.afterDelete = phinsDiaryRows();
       result.remainingOptions = Array.from(picker.options, o => o.textContent);
-      result.savedAfterDelete = JSON.parse(localStorage.getItem("phins.il.meeting.diary.v13"));
+      result.savedAfterDelete = JSON.parse(localStorage.getItem("phins.il.meeting.diary.v14"));
       byId("result").textContent = JSON.stringify(result);
     """
     page = tmp_path / "diary.html"
@@ -356,5 +391,7 @@ def test_diary_editor_picker_and_export_follow_edits_and_deletion(tmp_path):
     assert result["selectedDate"] == "2026-12-13"
     assert result["persisted"][1]["counterparty"] == "Edited name"
     original = {"date": "2026-12-01", "counterparty": "Mine", "extra": "kept"}
-    assert result["savedAfterDelete"] == result["afterDelete"] == [original]
-    assert len(result["remainingOptions"]) == 2 and result["remainingOptions"][1] == "2026-12-01 — Mine"
+    veritas = next(r for r in result["afterDelete"] if r["date"] == "2026-12-28")
+    assert result["savedAfterDelete"] == result["afterDelete"] == [original, veritas]
+    assert veritas["counterparty"] == VERITAS
+    assert len(result["remainingOptions"]) == 3 and result["remainingOptions"][1] == "2026-12-01 — Mine"

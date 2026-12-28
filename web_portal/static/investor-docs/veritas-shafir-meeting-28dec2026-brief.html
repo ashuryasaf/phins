@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PHINS — Veritas Introduction Brief (28 December 2026) · Mr. Shay Shafir, CEO, Veritas Insurance Agencies Ltd.</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+/* Shared letterhead for generated PHINS documents (claim notice, processing
+   record, probability report, risk reports). Self-contained: no external
+   assets except the inlined emblem. */
+:root {
+  --phins-navy: #0e2f63;
+  --phins-navy-deep: #060d1f;
+  --phins-navy-mid: #123f82;
+  --phins-gold: #c9a04e;
+  --phins-gold-strong: #f7e2a0;
+  --phins-ink: #12284c;
+  --phins-muted: #5b6b82;
+  --phins-ice: #f3f7fd;
+  --phins-line: #d5deea;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #e8eef6;
+  color: var(--phins-ink);
+  font-family: Inter, "Segoe UI", sans-serif;
+  line-height: 1.5;
+}
+.phins-doc {
+  max-width: 920px;
+  margin: 24px auto;
+  background: #fff;
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 16px 40px rgba(6, 13, 31, 0.12);
+}
+.phins-doc-banner {
+  background: linear-gradient(135deg, #060d1f 0%, #0e2f63 46%, #123f82 100%);
+  color: #fff;
+  padding: 22px 28px;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: center;
+}
+.phins-doc-brand { display: flex; gap: 12px; align-items: center; }
+.phins-doc-logo { width: 52px; height: 52px; flex: 0 0 52px; }
+.phins-doc-logo svg, .phins-doc-logo img { width: 52px; height: 52px; display: block; }
+.phins-doc-body iframe.phins-file-frame { width: 100%; min-height: 72vh; border: 0; background: #fff; }
+.phins-doc-wordmark {
+  font-family: "Space Grotesk", Inter, "Segoe UI", sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  font-size: 20px;
+}
+.phins-doc-tagline { font-size: 11px; letter-spacing: 0.03em; opacity: 0.84; }
+.phins-doc-kicker {
+  text-align: right;
+  font-family: "Space Grotesk", Inter, "Segoe UI", sans-serif;
+  font-weight: 600;
+  font-size: 15px;
+}
+.phins-doc-kicker span {
+  display: block;
+  margin-top: 2px;
+  font-weight: 400;
+  font-size: 12px;
+  opacity: 0.82;
+  font-family: Inter, "Segoe UI", sans-serif;
+}
+.phins-doc-gold {
+  height: 4px;
+  background: linear-gradient(90deg, #b8893b 0%, #f7e2a0 42%, #e3bf6f 100%);
+}
+.phins-doc-body { padding: 24px 28px 8px; }
+.phins-doc h1, .phins-doc h2, .phins-doc h3 {
+  font-family: "Space Grotesk", Inter, "Segoe UI", sans-serif;
+  color: var(--phins-navy);
+  margin: 0 0 8px;
+}
+.phins-doc h1 { font-size: 22px; }
+.phins-doc h2 { font-size: 16px; margin-top: 8px; }
+.phins-doc .gold { color: var(--phins-gold); }
+.phins-doc .sub { color: var(--phins-muted); margin: 0 0 16px; font-size: 13px; }
+.phins-doc table { width: 100%; border-collapse: collapse; margin: 12px 0 18px; }
+.phins-doc th, .phins-doc td {
+  border: 1px solid var(--phins-line);
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+  font-size: 14px;
+}
+.phins-doc th {
+  background: var(--phins-ice);
+  color: var(--phins-navy);
+  font-weight: 600;
+}
+.phins-doc td code, .phins-doc code {
+  font-size: 12px;
+  word-break: break-all;
+  color: var(--phins-navy-mid);
+}
+.phins-doc .seal, .phins-doc-foot {
+  font-size: 12px;
+  color: var(--phins-muted);
+}
+.phins-doc-foot {
+  padding: 14px 28px 20px;
+  border-top: 1px solid var(--phins-line);
+}
+.phins-doc .metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin: 0 0 18px;
+}
+.phins-doc .metric {
+  background: var(--phins-ice);
+  border: 1px solid var(--phins-line);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.phins-doc .metric strong {
+  display: block;
+  font-family: "Space Grotesk", Inter, sans-serif;
+  font-size: 1.45rem;
+  color: var(--phins-navy);
+}
+.phins-doc .metric.ok strong { color: #0f6b45; }
+.phins-doc .metric.warn strong { color: #8a5a12; }
+.phins-doc .metric.alert strong { color: #9b2c2c; }
+.phins-doc .metric span { color: var(--phins-muted); font-size: 12px; }
+.phins-doc .bar { height: 8px; background: #e5e7eb; border-radius: 4px; margin-top: 8px; }
+.phins-doc .bar-fill { height: 100%; border-radius: 4px; background: var(--phins-navy-mid); }
+.phins-doc .note {
+  background: var(--phins-ice);
+  border-left: 4px solid var(--phins-gold);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin: 0 0 16px;
+}
+.phins-doc .summary-box {
+  background: var(--phins-ice);
+  border: 1px solid var(--phins-line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin: 0 0 16px;
+}
+.phins-doc .metric-value { font-weight: 700; color: var(--phins-navy); font-size: 18px; }
+.phins-doc .metric-label { font-size: 11px; color: var(--phins-muted); }
+.phins-doc iframe.phins-file-frame {
+  width: 100%;
+  min-height: 70vh;
+  border: 1px solid var(--phins-line);
+  border-radius: 8px;
+  background: #fff;
+}
+/* Leave-document bar. Hidden in print so a saved PDF stays a document. */
+.phins-doc-return {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  background: #fff;
+  border-bottom: 4px solid transparent;
+  border-image: linear-gradient(90deg, #b8893b 0%, #f7e2a0 42%, #e3bf6f 100%) 1;
+  font-family: Inter, "Segoe UI", sans-serif;
+  color: var(--phins-ink);
+}
+/* The bar sets display, which would otherwise outrank the hidden attribute
+   the return script sets when the document is framed. */
+.phins-doc-return[hidden] { display: none !important; }
+.phins-doc-return-note {
+  font-family: "Space Grotesk", Inter, "Segoe UI", sans-serif;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  font-size: 12px;
+  color: var(--phins-navy);
+}
+.phins-doc-return-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.phins-doc-return button {
+  font-family: Inter, "Segoe UI", sans-serif;
+  font-weight: 600;
+  font-size: 13px;
+  border-radius: 8px;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+.phins-doc-back {
+  background: #fff;
+  color: var(--phins-navy);
+  border: 1px solid var(--phins-line);
+}
+.phins-doc-close {
+  background: linear-gradient(135deg, #060d1f 0%, #0e2f63 46%, #123f82 100%);
+  color: #fff;
+  border: 0;
+}
+/* Right-to-left editions (html[dir="rtl"]): the letterhead keeps its logo on
+   the leading side, tables and callouts mirror, figures stay as rendered. */
+[dir="rtl"] .phins-doc-kicker { text-align: left; }
+[dir="rtl"] .phins-doc th, [dir="rtl"] .phins-doc td { text-align: right; }
+[dir="rtl"] .phins-doc .note { border-left: 0; border-right: 4px solid var(--phins-gold); }
+[dir="rtl"] .phins-doc code, [dir="rtl"] .phins-doc pre { direction: ltr; unicode-bidi: isolate; }
+@media print {
+  body { background: #fff; }
+  .phins-doc { box-shadow: none; margin: 0; max-width: none; border-radius: 0; }
+  .phins-doc-return { display: none !important; }
+  .phins-doc-body button { display: none !important; }
+}
+
+</style>
+</head>
+<body>
+<nav class="phins-doc-return" aria-label="Leave this document"><span class="phins-doc-return-note">PHINS document</span><span class="phins-doc-return-actions"><button type="button" class="phins-doc-back">Go back</button><button type="button" class="phins-doc-close">Close</button></span></nav>
+<script>
+/* PHINS document return bar.
+   Every report, file, or document a person can open must include this script
+   (or the markup from services/phins_document.py, which inlines it) so the
+   page is never a dead end. Chrome only: it does not read or rewrite document
+   data. Future generated documents call PhinsDocument.printReport /
+   render_phins_document, or load /phins-doc-return.js with a script tag.
+   This file is also inlined inside a script element, so it must never
+   contain a literal script tag: the HTML parser would close the element
+   there and print the rest of this source as page text.
+   Set data-phins-return="off" on <body> when the page already has its own
+   Go back and Close controls that call phinsDocGoBack / phinsDocClose.
+   That page keeps its own layout: the return bar and the letterhead wrap
+   are both skipped. Set data-phins-letterhead="off" on <html> to keep the
+   return bar and skip only the wrap, for a live page that is not a document. */
+(function (global) {
+    'use strict';
+
+    if (global.__phinsDocReturnInstalled) return;
+    global.__phinsDocReturnInstalled = true;
+
+    /* Role homes for the cross-pipeline checkout. Keep in sync with
+       PIPELINE_DOCUMENT_HOMES in services/phins_document.py. */
+    var PHINS_DOCUMENT_HOMES = {
+        admin: '/admin.html',
+        manager: '/admin.html',
+        compliance: '/admin.html',
+        founder: '/admin.html',
+        development: '/admin-desk.html',
+        underwriter: '/underwriter-dashboard.html',
+        claims_agent: '/chat-process-review.html',
+        claims_manager: '/chat-process-review.html',
+        claims: '/claims-adjuster-dashboard.html',
+        claims_adjuster: '/claims-adjuster-dashboard.html',
+        adjuster: '/claims-adjuster-dashboard.html',
+        accountant: '/accountant-dashboard.html',
+        actuary: '/actuary-dashboard.html',
+        supplier: '/supplier-portal.html',
+        regulator: '/regulator-dashboard.html',
+        customer: '/dashboard.html',
+        foundation: '/foundation-dashboard.html',
+        community: '/foundation-dashboard.html'
+    };
+
+    function framed() {
+        try { return global.top !== global.self; } catch (e) { return true; }
+    }
+
+    function sameOriginPath(value) {
+        if (!value || value.charAt(0) !== '/' || value.charAt(1) === '/' || value.indexOf('\\') !== -1) {
+            return '';
+        }
+        if (value.indexOf('..') !== -1) return '';
+        return value;
+    }
+
+    function phinsDocReturnTarget() {
+        try {
+            var q = new URLSearchParams(global.location.search || '');
+            var explicit = sameOriginPath(q.get('return') || '');
+            if (explicit) return explicit;
+        } catch (e) { /* keep going */ }
+        if (global.document.referrer) {
+            try {
+                var ref = new URL(global.document.referrer);
+                if (ref.origin === global.location.origin && ref.pathname !== global.location.pathname) {
+                    return ref.pathname + ref.search + ref.hash;
+                }
+            } catch (e2) { /* ignore */ }
+        }
+        var role = '';
+        try {
+            var raw = global.localStorage.getItem('session') || global.sessionStorage.getItem('session') || '';
+            if (raw) role = String((JSON.parse(raw) || {}).role || '').toLowerCase();
+        } catch (e3) { /* ignore */ }
+        return PHINS_DOCUMENT_HOMES[role] || '/documents.html';
+    }
+
+    function phinsDocGoBack() {
+        if (framed()) return;
+        try {
+            if (global.history.length > 1) {
+                global.history.back();
+                return;
+            }
+        } catch (e) { /* fall through */ }
+        global.location.href = phinsDocReturnTarget();
+    }
+
+    function phinsDocClose() {
+        if (framed()) return;
+        var target = phinsDocReturnTarget();
+        try { global.close(); } catch (e) { /* blocked */ }
+        global.setTimeout(function () {
+            if (!global.closed) global.location.href = target;
+        }, 180);
+    }
+
+    function ensureStyle() {
+        if (global.document.getElementById('phins-doc-return-style')) return;
+        var style = global.document.createElement('style');
+        style.id = 'phins-doc-return-style';
+        style.textContent = ''
+            + '.phins-doc-return{position:sticky;top:0;z-index:80;display:flex;justify-content:space-between;'
+            + 'align-items:center;gap:12px;padding:10px 16px;background:#fff;color:#12284c;'
+            + 'border-bottom:4px solid #c9a04e;font-family:Inter,"Segoe UI",sans-serif;}'
+            + '.phins-doc-return-note{font-family:"Space Grotesk",Inter,"Segoe UI",sans-serif;font-weight:600;'
+            + 'letter-spacing:.06em;font-size:12px;color:#0e2f63;}'
+            + '.phins-doc-return-actions{display:flex;gap:8px;flex-wrap:wrap;}'
+            + '.phins-doc-return button{font:600 13px Inter,"Segoe UI",sans-serif;border-radius:8px;padding:8px 14px;cursor:pointer;}'
+            + '.phins-doc-back{background:#fff;color:#0e2f63;border:1px solid #d5deea;}'
+            + '.phins-doc-close{background:linear-gradient(135deg,#060d1f 0%,#0e2f63 46%,#123f82 100%);color:#fff;border:0;}'
+            + '.phins-doc-return[hidden]{display:none !important;}'
+            + '@media print{.phins-doc-return{display:none !important;}}';
+        (global.document.head || global.document.documentElement).appendChild(style);
+    }
+
+    function buildBar() {
+        var bar = global.document.createElement('nav');
+        bar.className = 'phins-doc-return';
+        bar.setAttribute('aria-label', 'Leave this document');
+        bar.innerHTML = '<span class="phins-doc-return-note">PHINS document</span>'
+            + '<span class="phins-doc-return-actions">'
+            + '<button type="button" class="phins-doc-back">Go back</button>'
+            + '<button type="button" class="phins-doc-close">Close</button>'
+            + '</span>';
+        return bar;
+    }
+
+    function mount() {
+        ensureStyle();
+        var existing = global.document.querySelector('.phins-doc-return');
+        var off = global.document.body && global.document.body.getAttribute('data-phins-return') === 'off';
+        if (framed()) {
+            if (existing) existing.hidden = true;
+            return;
+        }
+        if (!existing && !off && global.document.body) {
+            global.document.body.insertBefore(buildBar(), global.document.body.firstChild);
+        }
+        mountLetterhead();
+    }
+
+    function loadScript(src, marker) {
+        if (global.document.querySelector('script[src="' + src + '"]')) return;
+        var script = global.document.createElement('script');
+        script.src = src;
+        script.setAttribute(marker, '1');
+        (global.document.head || global.document.documentElement).appendChild(script);
+    }
+
+    function mountLetterhead() {
+        if (global.document.querySelector('.phins-doc-banner')) return;
+        if (global.document.documentElement.getAttribute('data-phins-letterhead') === 'off') return;
+        if (global.document.body && global.document.body.getAttribute('data-phins-return') === 'off') return;
+        loadScript('/phins-doc-open.js', 'data-phins-doc-open');
+        function run() {
+            if (global.PhinsDocument && global.PhinsDocument.adoptPage) {
+                global.PhinsDocument.adoptPage();
+            }
+        }
+        if (global.PhinsDocument && global.PhinsDocument.adoptPage) {
+            run();
+            return;
+        }
+        var existingDoc = global.document.querySelector('script[src="/phins-document.js"]');
+        if (existingDoc) {
+            existingDoc.addEventListener('load', run);
+            return;
+        }
+        var script = global.document.createElement('script');
+        script.src = '/phins-document.js';
+        script.setAttribute('data-phins-document-js', '1');
+        script.onload = run;
+        (global.document.head || global.document.documentElement).appendChild(script);
+    }
+
+    global.phinsDocGoBack = phinsDocGoBack;
+    global.phinsDocClose = phinsDocClose;
+    global.PHINS_DOCUMENT_HOMES = PHINS_DOCUMENT_HOMES;
+
+    global.document.addEventListener('click', function (event) {
+        var node = event.target && event.target.closest
+            ? event.target.closest('.phins-doc-back, .phins-doc-close')
+            : null;
+        if (!node || framed()) return;
+        event.preventDefault();
+        if (node.classList.contains('phins-doc-close')) phinsDocClose();
+        else phinsDocGoBack();
+    });
+
+    if (global.document.readyState === 'loading') {
+        global.document.addEventListener('DOMContentLoaded', mount);
+    } else {
+        mount();
+    }
+})(window);
+
+/* PHINS brand mark: "PHINS©" with "All rights reserved" set underneath.
+   The reserved line is tracked so it spans exactly the width of the
+   wordmark, in letters smaller than the wordmark, wherever the logo appears
+   (dashboard headers, login, documents, decks). The host element keeps its
+   own classes and styles; only its leading "PHINS" text is replaced, so a
+   page's gradient, colour and responsive rules still apply. Add
+   data-phins-mark="off" to an element to leave its subtree alone.
+   Never put a literal script end tag in this file: it is inlined into
+   generated documents. */
+(function () {
+    'use strict';
+
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (window.__phinsBrandMark) return;
+
+    var STYLE_ID = 'phins-brand-mark-style';
+    var RIGHTS = 'All rights reserved';
+    var HOSTS = [
+        '.phins-logo-text', '.logo-text', '.brand-wordmark', '.lh-name',
+        '.phins-doc-wordmark', '.deck-word', '.cover-logo-text', '.bc-brand',
+        '.splash-text', '.bp-wordmark', '.wordmark', '.sol-theater-wordmark',
+        '.auth-wordmark', '.ld-logo-text', '.brand', '.cyber-logo > span',
+        '.cover-wordmark', '.lp-wordmark', '.supplier-detail-wordmark',
+        '.hero-logo + h1', '[class*="wordmark"]', '[class*="logo-text"]',
+        '[data-phins-mark-host]'
+    ].join(',');
+    var LEADING = /^(\s*)PHINS(?![A-Za-z0-9_\u00A9])/;
+    var TRACKING_EM = 0.08;
+    var MIN_TRACKING_EM = -0.04;
+    var MAX_SIZE_RATIO = 0.34;
+
+    var CSS = ''
+        + '.phins-mark{display:inline-grid;grid-template-columns:max-content;'
+        + 'row-gap:0.12em;line-height:1;direction:ltr;unicode-bidi:isolate;'
+        + 'text-align:left;vertical-align:baseline;white-space:nowrap;}'
+        + '.phins-mark-word{display:block;white-space:nowrap;}'
+        + '.phins-mark-c{font-size:0.42em;line-height:0;letter-spacing:0;'
+        + 'vertical-align:0.92em;margin-left:0.06em;font-weight:600;'
+        + 'font-family:Inter,"Segoe UI",Arial,sans-serif;}'
+        + '.phins-mark-rights{display:block;width:0;min-width:100%;overflow:visible;'
+        + 'white-space:nowrap;font-family:Inter,"Segoe UI",Arial,sans-serif;'
+        + 'font-weight:600;font-style:normal;text-transform:uppercase;line-height:1;'
+        + 'font-size:0.26em;letter-spacing:0.04em;text-align:justify;'
+        + 'text-align-last:justify;text-shadow:none;}'
+        + '.phins-mark-rights.is-fitted{text-align:left;text-align-last:auto;}'
+        + '.phins-mark-measure{position:absolute;visibility:hidden;left:-9999px;top:0;'
+        + 'width:auto;min-width:0;font-size:100px;letter-spacing:0;}';
+
+    function ensureStyle() {
+        if (document.getElementById(STYLE_ID)) return;
+        var style = document.createElement('style');
+        style.id = STYLE_ID;
+        style.textContent = CSS;
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function skipped(el) {
+        return !!(el.closest && el.closest(
+            '[data-phins-mark="off"],[contenteditable="true"],textarea,input,select,svg,script,style,title'
+        ));
+    }
+
+    function buildMark() {
+        var mark = document.createElement('span');
+        mark.className = 'phins-mark';
+        mark.setAttribute('data-phins-mark', 'on');
+        mark.setAttribute('aria-label', 'PHINS \u00A9 ' + RIGHTS);
+        mark.setAttribute('role', 'img');
+        var word = document.createElement('span');
+        word.className = 'phins-mark-word';
+        word.appendChild(document.createTextNode('PHINS'));
+        var c = document.createElement('span');
+        c.className = 'phins-mark-c';
+        c.setAttribute('aria-hidden', 'true');
+        c.textContent = '\u00A9';
+        word.appendChild(c);
+        var rights = document.createElement('span');
+        rights.className = 'phins-mark-rights';
+        rights.setAttribute('aria-hidden', 'true');
+        rights.textContent = RIGHTS;
+        mark.appendChild(word);
+        mark.appendChild(rights);
+        return mark;
+    }
+
+    function decorate(host) {
+        if (!host || host.nodeType !== 1 || skipped(host)) return null;
+        if (host.querySelector('.phins-mark')) return null;
+        for (var node = host.firstChild; node; node = node.nextSibling) {
+            if (node.nodeType !== 3) continue;
+            var text = node.nodeValue || '';
+            if (!text.trim()) continue;
+            var m = LEADING.exec(text);
+            if (!m) return null;
+            var mark = buildMark();
+            var before = m[1];
+            var after = text.slice(m[0].length);
+            var parent = node.parentNode;
+            if (before) parent.insertBefore(document.createTextNode(before), node);
+            parent.insertBefore(mark, node);
+            if (after) {
+                parent.insertBefore(document.createTextNode(after), node);
+                host.style.whiteSpace = 'nowrap';
+            }
+            parent.removeChild(node);
+            return mark;
+        }
+        return null;
+    }
+
+    function px(value) {
+        var n = parseFloat(value);
+        return isFinite(n) ? n : 0;
+    }
+
+    // Widths come back in layout px: a logo inside a scaled container (a deck
+    // in Present mode) reports transformed rects, and the CSS set here is
+    // applied before that transform.
+    function measure(rights) {
+        var probe = rights.cloneNode(true);
+        probe.className = 'phins-mark-rights phins-mark-measure';
+        probe.removeAttribute('style');
+        rights.parentNode.appendChild(probe);
+        var rect = probe.getBoundingClientRect().width;
+        var layout = probe.offsetWidth;
+        probe.parentNode.removeChild(probe);
+        var scale = rect > 0 && layout > 0 ? rect / layout : 1;
+        return { perPx: rect / scale / 100, scale: scale };
+    }
+
+    function fit(mark) {
+        var word = mark.querySelector('.phins-mark-word');
+        var c = mark.querySelector('.phins-mark-c');
+        var rights = mark.querySelector('.phins-mark-rights');
+        if (!word || !rights) return;
+        var wordStyle = window.getComputedStyle(word);
+        var hostSize = px(wordStyle.fontSize);
+        var hostTracking = px(wordStyle.letterSpacing);
+        if (c && hostTracking > 0) {
+            c.style.marginLeft = (0.06 * hostSize * 0.42 - hostTracking * 0.6).toFixed(2) + 'px';
+        }
+        var rect = word.getBoundingClientRect().width;
+        if (!(rect > 0) || !(hostSize > 0)) return;
+        var m = measure(rights);
+        var k = m.perPx;
+        if (!(k > 0)) return;
+        var target = rect / m.scale;
+        var gaps = RIGHTS.length - 1;
+        var size = target / (k + TRACKING_EM * gaps);
+        size = Math.min(size, hostSize * MAX_SIZE_RATIO, hostSize * 0.18 + 4);
+        var tracking = (target - k * size) / gaps;
+        if (tracking < MIN_TRACKING_EM * size) {
+            size = target / (k + MIN_TRACKING_EM * gaps);
+            tracking = MIN_TRACKING_EM * size;
+        }
+        rights.style.fontSize = size.toFixed(3) + 'px';
+        rights.style.letterSpacing = tracking.toFixed(3) + 'px';
+        rights.style.marginRight = (-tracking).toFixed(3) + 'px';
+        rights.classList.add('is-fitted');
+        mark.style.rowGap = Math.max(1, hostSize * 0.1).toFixed(2) + 'px';
+    }
+
+    var resizeObserver = null;
+    if (typeof window.ResizeObserver === 'function') {
+        resizeObserver = new window.ResizeObserver(function (entries) {
+            for (var i = 0; i < entries.length; i++) {
+                var mark = entries[i].target.closest && entries[i].target.closest('.phins-mark');
+                if (mark) fit(mark);
+            }
+        });
+    }
+
+    function track(mark) {
+        fit(mark);
+        if (resizeObserver) {
+            var word = mark.querySelector('.phins-mark-word');
+            if (word) resizeObserver.observe(word);
+        }
+    }
+
+    function scan(root) {
+        if (!root || !root.querySelectorAll) return;
+        var hosts = [];
+        if (root.matches && root.matches(HOSTS)) hosts.push(root);
+        var found = root.querySelectorAll(HOSTS);
+        for (var i = 0; i < found.length; i++) hosts.push(found[i]);
+        for (var j = 0; j < hosts.length; j++) {
+            var mark = decorate(hosts[j]);
+            if (mark) track(mark);
+        }
+    }
+
+    function refitAll() {
+        var marks = document.querySelectorAll('.phins-mark');
+        for (var i = 0; i < marks.length; i++) fit(marks[i]);
+    }
+
+    var pending = [];
+    var scheduled = false;
+    function schedule(node) {
+        pending.push(node);
+        if (scheduled) return;
+        scheduled = true;
+        var run = function () {
+            scheduled = false;
+            var batch = pending;
+            pending = [];
+            for (var i = 0; i < batch.length; i++) {
+                if (batch[i].isConnected !== false) scan(batch[i]);
+            }
+        };
+        if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+        else setTimeout(run, 16);
+    }
+
+    function start() {
+        ensureStyle();
+        scan(document.body || document.documentElement);
+        if (document.fonts && document.fonts.ready) {
+            document.fonts.ready.then(refitAll).catch(function () {});
+        }
+        window.addEventListener('load', refitAll);
+        window.addEventListener('beforeprint', refitAll);
+        if (typeof window.MutationObserver === 'function' && document.body) {
+            new window.MutationObserver(function (mutations) {
+                for (var i = 0; i < mutations.length; i++) {
+                    var mu = mutations[i];
+                    if (mu.type === 'characterData') {
+                        if (mu.target.parentNode) schedule(mu.target.parentNode);
+                        continue;
+                    }
+                    for (var j = 0; j < mu.addedNodes.length; j++) {
+                        var n = mu.addedNodes[j];
+                        if (n.nodeType === 1) schedule(n);
+                        else if (n.nodeType === 3 && n.parentNode) schedule(n.parentNode);
+                    }
+                }
+            }).observe(document.body, { childList: true, subtree: true, characterData: true });
+        }
+    }
+
+    window.__phinsBrandMark = { scan: scan, refit: refitAll, text: RIGHTS };
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', start, { once: true });
+    } else {
+        start();
+    }
+})();
+
+</script>
+<article class="phins-doc">
+  <header class="phins-doc-banner">
+    <div class="phins-doc-brand">
+      <div class="phins-doc-logo"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" role="img" aria-label="PHINS emblem">
+  <defs>
+    <linearGradient id="phinsShield" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0e2f63"/>
+      <stop offset="55%" stop-color="#123f82"/>
+      <stop offset="100%" stop-color="#081c3f"/>
+    </linearGradient>
+    <linearGradient id="phinsGold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f7e2a0"/>
+      <stop offset="45%" stop-color="#e3bf6f"/>
+      <stop offset="100%" stop-color="#b8893b"/>
+    </linearGradient>
+    <linearGradient id="phinsFin" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4fd8ff"/>
+      <stop offset="55%" stop-color="#6ea8ff"/>
+      <stop offset="100%" stop-color="#b7d9ff"/>
+    </linearGradient>
+    <linearGradient id="phinsWave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4fd8ff" stop-opacity="0.15"/>
+      <stop offset="50%" stop-color="#7fe3ff"/>
+      <stop offset="100%" stop-color="#4fd8ff" stop-opacity="0.15"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Shield body -->
+  <path d="M60 6 L106 22 V57 C106 88 86 108 60 116 C34 108 14 88 14 57 V22 Z"
+        fill="url(#phinsShield)"/>
+  <!-- Gold rim -->
+  <path d="M60 6 L106 22 V57 C106 88 86 108 60 116 C34 108 14 88 14 57 V22 Z"
+        fill="none" stroke="url(#phinsGold)" stroke-width="4" stroke-linejoin="round"/>
+  <!-- Inner keyline -->
+  <path d="M60 14 L98 27.5 V56.5 C98 83 81 100.5 60 107.5 C39 100.5 22 83 22 56.5 V27.5 Z"
+        fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <!-- Guiding star -->
+  <path d="M60 22 L62.2 28.2 L68.5 28.4 L63.5 32.2 L65.3 38.3 L60 34.7 L54.7 38.3 L56.5 32.2 L51.5 28.4 L57.8 28.2 Z"
+        fill="url(#phinsGold)"/>
+
+  <!-- Dolphin fin -->
+  <path d="M40 76 C44.5 57 57 44 80 38.5 C72.5 50.5 70.5 61 73 73.5 C61.5 66.5 49 69 40 76 Z"
+        fill="url(#phinsFin)"/>
+  <!-- Fin highlight -->
+  <path d="M46 70 C51 58 60 49 72 44.5 C67 53 65.5 61 66.8 69.5 C59.5 65.5 52 66.5 46 70 Z"
+        fill="#ffffff" fill-opacity="0.16"/>
+
+  <!-- Waves -->
+  <path d="M32 84 Q42 77.5 52 84 T72 84 T92 84" fill="none"
+        stroke="url(#phinsWave)" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M40 93 Q49 87.5 58 93 T76 93" fill="none"
+        stroke="url(#phinsWave)" stroke-width="2.4" stroke-linecap="round" opacity="0.7"/>
+</svg></div>
+      <div>
+        <div class="phins-doc-wordmark">PHINS</div>
+        <div class="phins-doc-tagline">Personal Health Insurance &amp; Savings</div>
+      </div>
+    </div>
+    <div class="phins-doc-kicker">Investment sell meeting · 28 December 2026 · 13:00 Israel time<span>Mr. Shay Shafir · CEO · Veritas Insurance Agencies Ltd. · introduction</span></div>
+  </header>
+  <div class="phins-doc-gold"></div>
+  <div class="phins-doc-body">
+<h1>PHINS — Veritas Introduction Brief (28 December 2026)</h1>
+<blockquote><p><strong>Internal · Confidential.</strong> Monday 28 December 2026, 13:00 Israel time, meeting with Mr. Shay Shafir, CEO of Veritas Insurance Agencies Ltd. (www.veritas-ins.co.il). The Veritas site states that the agency is wholly owned by Harel Insurance Company Ltd. This room is set as an <strong>investment sell</strong> meeting. Four tracks are on the table, and none of them is agreed: selling PHINS technology to Veritas; Veritas as a local distribution partner; Veritas as a PHINS Technologies investor; and tagging Harel Insurance as a fronting partner. Veritas is an agency. It is not the designated carrier and it does not take the insurance risk. Harel Insurance Company Ltd. is a separate licensed insurer. Ownership of the agency is not a fronting agreement.</p></blockquote>
+<h2>Meeting facts</h2>
+<table><thead><tr><th>Item</th><th>Detail</th></tr></thead><tbody><tr><td>Date</td><td>Monday 28 December 2026</td></tr><tr><td>Time</td><td>13:00 Israel time. Duration was not stated on the invitation. The working timebox is 60 minutes, the same hard stop used in the equivalent rooms.</td></tr><tr><td>Format</td><td>Investment sell meeting</td></tr><tr><td>Counterparty</td><td>Mr. Shay Shafir — CEO, Veritas Insurance Agencies Ltd.</td></tr><tr><td>House</td><td>Veritas Insurance Agencies Ltd. · https://www.veritas-ins.co.il/ · company no. 51-055869-5 · the Veritas site states wholly owned by Harel Insurance Company Ltd. · listed at 100% on the Harel Investments related-parties list at 31 December 2025 (holding directly or indirectly) · agency, not a carrier · published office address on the site privacy policy: HaHilazon 12, Ramat Gan. The meeting venue was not stated.</td></tr><tr><td>Interest set for this room</td><td>Investment sell. Technology licence, local distribution, and a Harel fronting introduction are additional tracks, not substitutes for the seed.</td></tr><tr><td>Lineage</td><td>Equivalent rooms: Mr. Meir Uzan, 11 June 2026 and 28 October 2026 (local investor); Mr. Yosi Ben Zvi, D.N.R., 12 November 2026 (agency distribution, potential investor); Dr. Udi Frishman, 13 December 2026 (pilot, possible co-founder, possible investment). Do not merge those counterparties with Veritas or with Harel.</td></tr><tr><td>One standard</td><td>Unified Business Plan · Investor Deck · Appendices (<code>#unified-business-plan-card</code>)</td></tr><tr><td>Status</td><td>Scheduled. No outcome is recorded.</td></tr><tr><td>Pack</td><td>Pitch dashboard — Veritas 28.12 section. Introduction: this brief. Summary: <a href="/investor-docs/veritas-shafir-meeting-28dec2026-summary.html">meeting summary</a></td></tr></tbody></table>
+<p><strong>Purpose.</strong> Introduce PHINS on one standard, sell the company on the canonical seed, and leave four named tracks open without recording a term that has not been agreed.</p>
+<h2>Introduction — what to say first</h2>
+<p>PHINS is an AI-operated insurance platform. It builds technology and does not carry insurance risk. The first Israel product is the unified contract: pure-risk life, face ILS 1,000,000, disability ILS 250,000 below age 65, trigger permanent loss of three or more activities of daily living, age-42 specimen premium <strong>ILS 4,518</strong> a year. Draft 3.1. Not approved for sale. PHINS is not a licensed insurer. Sales are modelled from <strong>1 June 2027</strong>, and only after Gate 5, on a licensed carrier&#x27;s paper. Plan years run 1 June to 31 May. The platform take is <strong>25%</strong>. The carrier share is <strong>75%</strong>. That split is the economic identity. It is not a signed fronting agreement.</p>
+<p>The investment ask is the same seed every investor room has seen: <strong>ILS 6,000,000 on ILS 24,000,000 pre-money (ILS 30,000,000 post)</strong>. There is no Veritas price and no Harel price.</p>
+<h2>Four tracks</h2>
+<h3>1. Selling technologies to Veritas</h3>
+<p>The Veritas site says the agency handles underwriting, collection, and claims settlement for agents, and that it works with Harel, Phoenix, Menora, Clal, Migdal, Shlomo Insurance, Shirbit, Ayalon, and Shomera. The technology conversation is a platform licence or operating service: intake, underwriting support, billing, claims triage, and the evidence record. No technology licence fee is set in the unified plan. Do not quote a software price in the room. A licence does not move the 75% insurance take onto Veritas, and it does not make Veritas the carrier.</p>
+<h3>2. Veritas as local distribution partner</h3>
+<p>This is the D.N.R. pattern, applied to a different house. Veritas is an agency. Adif, 16 April 2024, described the agency as having 200 agents in a beit-sochen model, with underwriting and claims at the house, and gross premiums above ILS 250 million in 2023. Those figures are the published 2023 profile, not a 2026 count. Distribution is digital-first, with a tooled agent ecosystem. A house of agents is a channel on that rail. It is not a second platform. No Veritas commission is set. Do not invent a split, an override, or an equity sweetener.</p>
+<h3>3. Veritas as PHINS Technologies investor</h3>
+<p>This is the lead of an investment sell meeting. The round is the canonical seed. Use of seed: technology ILS 2,400,000, regulatory and actuarial ILS 1,200,000, distribution and local partnerships ILS 1,500,000, operations and reserve ILS 900,000. The Israel-anchor appraisal is ILS 264,575,328; the ILS 24,000,000 pre-money is 9.07% of it. Group 2027 EBITDA is ILS -18,846,000. The seed does not, by itself, fund the company to break-even. Say that plainly. An agency investor sees the same book a financial investor sees. There is no separate agency round and no Veritas side letter in this pack.</p>
+<h3>4. Tagging Harel Insurance as a fronting partner</h3>
+<p>Harel Insurance Company Ltd. is a licensed Israeli insurer. The Veritas site states that Veritas is wholly owned by that company. The Harel Investments related-parties list at 31 December 2025 lists Veritas at 100%, held directly or indirectly. The ask in this room is whether Mr. Shafir will introduce or tag Harel Insurance as a candidate fronting partner. Tagging is a request for an introduction. It is not an agreement by Harel, and it is not an agreement by Veritas. The designated insurer is still unnamed. Swiss Re remains the reinsurer conversation of 16 December 2026; that room is a different counterparty. Do not tell Mr. Shafir that Harel has been approached, and do not tell him that a fronting term exists.</p>
+<h2>Point of view — investment sell, with three adjacent tracks</h2>
+<ul><li><strong>Who he is.</strong> Public sources name Shay Shafir (שי שפיר) as CEO of Veritas, including Adif on 16 April 2024 and a Harel LinkedIn note of 18 January 2024. The Veritas site describes the agency as wholly owned by Harel Insurance Company Ltd. and as a house that underwrites, collects, and settles claims for agents. That operating role is why a technology sale and a distribution partnership can sit in the same hour as the seed.</li><li><strong>What Veritas is not.</strong> Veritas is not the licensed carrier. The 75% insurance take stays with a designated insurer.</li><li><strong>What Harel is not, today.</strong> Harel Insurance is not recorded as the PHINS fronting partner. Ownership of the agency does not write that agreement.</li><li><strong>Local book.</strong> Israel anchor, plan years 2027 / 2028 / 2029: in-force <strong>24,000 / 94,080 / 230,554</strong>, PHINS net <strong>ILS 13,554,000 / 66,685,680 / 183,337,052</strong>. Carrier share is the other 75% and is not PHINS revenue.</li><li><strong>Equivalent rooms, used as method, not as outcomes.</strong> Uzan: local investor, same seed, price unmoved. Ben Zvi: agency distribution, investment only if asked, no commission. Frishman: three conversations, none a commitment. This room is classified as investment sell, so the seed is opened in the hour rather than held back until asked. The other three tracks stay named and unbound.</li></ul>
+<h2>PHINS strength for this point of view</h2>
+<ul><li><strong>One product an agency CEO can repeat.</strong> One contract. ILS 4,518. 3+ ADL. Not approved yet.</li><li><strong>The house keeps its role.</strong> PHINS does not ask Veritas to become a carrier, a reinsurer, or the owner of the PHINS codebase. Planning benchmarks: underwriting about 92%, billing about 96%, claims about 88%. A person still decides the edge case.</li><li><strong>The record is auditable.</strong> Every recommendation has evidence. The ledger is hash-chained.</li><li><strong>Integrity of the offer.</strong> One plan, one price, one product. Technology, distribution, investment, and fronting are four tracks. They are not four prices.</li></ul>
+<h2>60-minute run of show</h2>
+<table><thead><tr><th>Minutes</th><th>Segment</th><th>Talking points</th></tr></thead><tbody><tr><td>00–05</td><td>The room</td><td>CEO of a Harel-owned agency. This is an investment sell meeting. Hard stop at 60:00 if the 60-minute timebox is kept. Veritas is not the carrier. Harel is not in the room unless he brought Harel.</td></tr><tr><td>05–15</td><td>Introduction</td><td>Platform, not insurer. One contract. ILS 4,518. Sales 1 June 2027 only after Gate 5.</td></tr><tr><td>15–25</td><td>Technology sale</td><td>What Veritas could license. No licence fee is set. A licence is not a risk transfer.</td></tr><tr><td>25–35</td><td>Local distribution</td><td>Veritas as a distribution partner. No commission figure. Do not ask to migrate the agency book.</td></tr><tr><td>35–48</td><td>The seed</td><td>ILS 6,000,000 / 24,000,000 / 30,000,000. Use of funds in one sentence. 2027 loss ILS 18,846,000. Same book as Uzan, Ben Zvi, and Frishman.</td></tr><tr><td>48–55</td><td>Harel fronting</td><td>Ask whether he will tag Harel as a candidate fronting partner. No fronting agreement is signed. 25/75 is not that agreement.</td></tr><tr><td>55–60</td><td>Close</td><td>His step on each track: diligence, NDA, an introduction, or a pass. Log the Meeting Diary. No term is agreed.</td></tr></tbody></table>
+<h2>Do not open</h2>
+<ul><li>A technology licence fee, commission, override, or equity sweetener that is not in the unified plan.</li><li>Moving the 75% insurance take onto Veritas.</li><li>Treating Harel&#x27;s ownership of Veritas as a fronting agreement.</li><li>Treating this meeting as the D.N.R. meeting, the Uzan meeting, the Frishman meeting, or the Swiss Re meeting.</li><li>Customer data, agent lists, or a claim that Veritas or Harel has agreed to anything.</li><li>The 1 January 2027 sales date used in the November agency and investor briefs. The current plan sales start is 1 June 2027.</li></ul>
+<h2>Decision outputs</h2>
+<ul><li>Whether Veritas will review a technology licence, with no fee recorded today.</li><li>Whether Veritas will review local distribution, with no commission recorded today.</li><li>Whether Mr. Shafir wants the investor materials on the canonical seed.</li><li>Whether he will tag Harel Insurance as a candidate fronting partner.</li><li>Diary note. No ledger entry. No commercial term recorded as agreed.</li></ul>
+<h2>The one standard this meeting addresses</h2>
+<table><thead><tr><th>Piece</th><th>Address</th></tr></thead><tbody><tr><td>Unified business plan</td><td><a href="/business-plan.html">Open the unified plan</a></td></tr><tr><td>Investor deck</td><td><a href="/business-plan.html#part-deck">Open the investor deck</a></td></tr><tr><td>Appendices A–H</td><td><a href="/business-plan.html#part-appendices">Open appendices A–H</a></td></tr><tr><td>Pitch-dashboard bar</td><td><a href="/pitch-dashboard.html#unified-business-plan-card">Unified Business Plan bar</a></td></tr><tr><td>Equivalent agency bar</td><td><a href="/pitch-dashboard.html#dnr-benzvi-meeting-12nov">D.N.R. 12 November</a></td></tr><tr><td>Equivalent investor bar</td><td><a href="/pitch-dashboard.html#uzan-followup-meeting-28oct">Uzan 28 October</a></td></tr><tr><td>Equivalent later bar</td><td><a href="/pitch-dashboard.html#frishman-meeting-13dec">Frishman 13 December</a></td></tr><tr><td>Plan identity</td><td><code>unified-2026.10-v1</code></td></tr></tbody></table>
+<h2>Sources for the counterparty</h2>
+<ul><li>Veritas site, https://www.veritas-ins.co.il/: wholly owned by Harel Insurance Company Ltd.; underwriting, collection, and claims settlement for agents; works with Harel, Phoenix, Menora, Clal, Migdal, Shlomo Insurance, Shirbit, Ayalon, and Shomera. Site privacy policy updated 8 September 2025: office HaHilazon 12, Ramat Gan.</li><li>Harel Investments related-parties list at 31 December 2025: Veritas Insurance Agencies Ltd., company no. 51-055869-5, 100%, held directly or indirectly.</li><li>Harel Insurance Investments periodic report for 2023: Veritas Insurance Agencies Ltd. (100%) named as a key agency controlled by the Group.</li><li>Adif, 16 April 2024, Agency of the Year 2023 in general insurance: Shay Shafir named as CEO; 200 agents; 2023 gross premiums above ILS 250 million. Those operating figures are cited above as the 2023 published profile only.</li></ul>
+<h2>Data integrity</h2>
+<p>Every PHINS figure in this brief is a canonical default of plan identity <code>unified-2026.10-v1</code> (content hash <code>9128223e1c222388…</code>). Israel anchor, plan years 2027 / 2028 / 2029: annual risk premium ILS 4,518; PHINS take 25% and carrier share 75%; new issues 25,000 / 75,000 / 150,000; end-of-year in-force 24,000 / 94,080 / 230,554; average in-force 12,000 / 59,040 / 162,317; risk GWP ILS 54,216,000 / 266,742,720 / 733,348,206; PHINS net revenue ILS 13,554,000 / 66,685,680 / 183,337,052; insurance take ILS 40,662,000 / 200,057,040 / 550,011,154. Checks: 12,000 × 4,518 = 54,216,000; 59,040 × 4,518 = 266,742,720; 162,317 × 4,518 = 733,348,206. Seed ILS 6,000,000; pre-money ILS 24,000,000; post-money ILS 30,000,000. Use of seed sums to ILS 6,000,000. Group 2027 EBITDA ILS -18,846,000. Appraisal ILS 264,575,328. Sales start 1 June 2027. No Veritas commission and no technology licence fee are stated because none is set. No Harel fronting agreement is stated because none is signed. These are planning assumptions, not commitments. This brief does not write the platform ledger.</p>
+  </div>
+  <footer class="phins-doc-foot">PHINS · Confidential · Veritas introduction brief · 28 December 2026 · canonical defaults of unified-2026.10-v1</footer>
+</article>
+</body>
+</html>
