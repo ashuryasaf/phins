@@ -195,6 +195,14 @@ DOCUMENTS = [
      'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.pdf',
      'PHINS × Swiss Re ישראל — מצגת הפגישה ותסריט הסרט (16 בדצמבר 2026) · '
      'מר הלל דמלין, מנכ"ל אזורי ישראל'),
+    ('investor-docs/veritas-shafir-meeting-28dec2026-brief.md',
+     'investor-docs/veritas-shafir-meeting-28dec2026-brief.pdf',
+     'PHINS — Veritas Introduction Brief (28 December 2026) · '
+     'Mr. Shay Shafir, CEO, Veritas Insurance Agencies Ltd.'),
+    ('investor-docs/veritas-shafir-meeting-28dec2026-summary.md',
+     'investor-docs/veritas-shafir-meeting-28dec2026-summary.pdf',
+     'PHINS — Veritas Meeting Summary (28 December 2026) · '
+     'Investment sell meeting · Mr. Shay Shafir, CEO, Veritas'),
     ('investor-docs/phins-platform-one-pager.md',
      'investor-docs/phins-platform-one-pager.pdf',
      'PHINS — The Platform in One Page'),
@@ -261,6 +269,18 @@ DESIGNED_BRIEFS = {
         'eyebrow': 'Meeting deck and film script · 16 December 2026',
         'subtitle': 'Mr. Hillel Damelin · Regional CEO Israel · Swiss Re · Israel pilot and the five-year plan',
         'footer': 'PHINS · Confidential · Swiss Re Israel meeting deck · 16 December 2026 · canonical defaults of unified-2026.10-v1 · scenarios labelled',
+    },
+    'investor-docs/veritas-shafir-meeting-28dec2026-brief.md': {
+        'html': 'investor-docs/veritas-shafir-meeting-28dec2026-brief.html',
+        'eyebrow': 'Investment sell meeting · 28 December 2026 · 13:00 Israel time',
+        'subtitle': 'Mr. Shay Shafir · CEO · Veritas Insurance Agencies Ltd. · introduction',
+        'footer': 'PHINS · Confidential · Veritas introduction brief · 28 December 2026 · canonical defaults of unified-2026.10-v1',
+    },
+    'investor-docs/veritas-shafir-meeting-28dec2026-summary.md': {
+        'html': 'investor-docs/veritas-shafir-meeting-28dec2026-summary.html',
+        'eyebrow': 'Meeting summary · 28 December 2026 · 13:00 Israel time · outcome not recorded',
+        'subtitle': 'Mr. Shay Shafir · CEO · Veritas · investment sell · equivalent rooms Uzan, Ben Zvi, Frishman',
+        'footer': 'PHINS · Confidential · Veritas meeting summary · 28 December 2026 · outcome not recorded · canonical defaults of unified-2026.10-v1',
     },
     'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.md': {
         'html': 'investor-docs/swiss-re-israel-meeting-16dec2026-deck.he.html',

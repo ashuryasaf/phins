@@ -32,6 +32,7 @@ SECTION_IDS = [
     "reinsurer-ceo-assessment-nov2026",
     "nba-law-meeting-22nov",
     "frishman-meeting-13dec",
+    "veritas-shafir-meeting-28dec",
     "exec-summary-section",
     "scenario-assessment-section",
     "techno-yes-section",
@@ -82,6 +83,7 @@ def test_pitch_fold_script_registers_sections():
         "reinsurer-ceo-assessment-nov2026",
         "nba-law-meeting-22nov",
         "frishman-meeting-13dec",
+        "veritas-shafir-meeting-28dec",
         "scenario-assessment-section",
         "techno-yes-section",
     ):
